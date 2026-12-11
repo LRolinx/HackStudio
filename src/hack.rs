@@ -717,7 +717,7 @@ fn scan_matrix_region(
     end: usize,
     module: &ModuleInfo,
     player_position: Option<[f32; 3]>,
-    best: &mut Option<MatrixCandidate>,
+    candidates: &mut Vec<MatrixCandidate>,
     scanned: &mut usize,
 ) {
     if end <= start || *scanned >= MATRIX_SCAN_LIMIT {
@@ -762,11 +762,20 @@ fn scan_matrix_region(
                     score,
                     camera_error,
                 };
-                if best
-                    .as_ref()
-                    .is_none_or(|current| candidate_is_better(&candidate, current, player_position))
+                if !candidates
+                    .iter()
+                    .any(|current| current.matrix_address == candidate.matrix_address)
                 {
-                    *best = Some(candidate);
+                    candidates.push(candidate);
+                    if candidates.len() > 5000 {
+                        candidates.sort_by(|left, right| {
+                            left.camera_error
+                                .unwrap_or(f32::INFINITY)
+                                .total_cmp(&right.camera_error.unwrap_or(f32::INFINITY))
+                                .then_with(|| left.score.total_cmp(&right.score))
+                        });
+                        candidates.truncate(2000);
+                    }
                 }
             }
             offset += 4;
@@ -782,7 +791,7 @@ fn scan_module_for_matrix(
     handle: HANDLE,
     module: &ModuleInfo,
     player_position: Option<[f32; 3]>,
-    best: &mut Option<MatrixCandidate>,
+    candidates: &mut Vec<MatrixCandidate>,
     scanned: &mut usize,
 ) {
     let module_end = module.base.saturating_add(module.size);
@@ -805,7 +814,15 @@ fn scan_module_for_matrix(
         if info.State == MEM_COMMIT && readable_protection(info.Protect.0) {
             let start = region_base.max(module.base);
             let end = region_end.min(module_end);
-            scan_matrix_region(handle, start, end, module, player_position, best, scanned);
+            scan_matrix_region(
+                handle,
+                start,
+                end,
+                module,
+                player_position,
+                candidates,
+                scanned,
+            );
         }
         if region_end <= cursor {
             break;
@@ -814,10 +831,10 @@ fn scan_module_for_matrix(
     }
 }
 
-pub fn find_view_matrix(
+fn collect_view_matrices(
     pid: u32,
     player_position: Option<[f32; 3]>,
-) -> Result<MatrixCandidate, String> {
+) -> Result<Vec<MatrixCandidate>, String> {
     let handle =
         HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
     let mut modules = enumerate_modules(pid);
@@ -837,49 +854,185 @@ pub fn find_view_matrix(
             3
         }
     });
-    let mut best = None;
+    let mut candidates = Vec::new();
     let mut scanned = 0usize;
     for module in &modules {
-        scan_module_for_matrix(handle, module, player_position, &mut best, &mut scanned);
+        scan_module_for_matrix(
+            handle,
+            module,
+            player_position,
+            &mut candidates,
+            &mut scanned,
+        );
         if scanned >= MATRIX_SCAN_LIMIT {
             break;
         }
     }
     let _ = unsafe { CloseHandle(handle) };
-    best.ok_or_else(|| {
+    candidates.sort_by(|left, right| {
+        left.camera_error
+            .unwrap_or(f32::INFINITY)
+            .total_cmp(&right.camera_error.unwrap_or(f32::INFINITY))
+            .then_with(|| left.score.total_cmp(&right.score))
+    });
+    candidates.dedup_by_key(|candidate| candidate.matrix_address);
+    if candidates.is_empty() {
         if player_position.is_some() {
-            "没有找到与自身坐标一致的相机矩阵".to_owned()
+            Err("没有找到与自身坐标一致的相机矩阵".to_owned())
         } else {
-            "没有找到符合视角矩阵特征的 4×4 f32 数据".to_owned()
+            Err("没有找到符合视角矩阵特征的 4×4 f32 数据".to_owned())
         }
-    })
+    } else {
+        Ok(candidates)
+    }
+}
+
+pub fn find_view_matrix(
+    pid: u32,
+    player_position: Option<[f32; 3]>,
+) -> Result<MatrixCandidate, String> {
+    collect_view_matrices(pid, player_position)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "没有找到相机矩阵".to_owned())
 }
 
 pub fn begin_matrix_calibration(
     pid: u32,
     player_position: [f32; 3],
     rotate_ms: u64,
-) -> Result<MatrixCandidate, String> {
-    let mut candidate = find_view_matrix(pid, Some(player_position))?;
+) -> Result<Vec<MatrixCandidate>, String> {
+    let mut candidates = collect_view_matrices(pid, Some(player_position))?;
     let handle =
         HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
     let result = (|| {
-        let before = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)?;
+        let before = candidates
+            .iter()
+            .map(|candidate| {
+                read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
+                    .map(|bytes| (candidate.matrix_address, bytes))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         std::thread::sleep(std::time::Duration::from_millis(rotate_ms));
-        let after = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)?;
-        if before == after {
+        let mut changed = Vec::new();
+        for (candidate, (_, before_bytes)) in candidates.drain(..).zip(before) {
+            let Ok(after) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
+            else {
+                continue;
+            };
+            if before_bytes == after {
+                continue;
+            }
+            let Some(matrix) = matrix_values(&after) else {
+                continue;
+            };
+            let Some(score) = view_matrix_score(&matrix) else {
+                continue;
+            };
+            let camera_error = matrix_camera_error(&matrix, player_position);
+            if camera_error <= 5.0 {
+                let mut candidate = candidate;
+                candidate.score = score;
+                candidate.camera_error = Some(camera_error);
+                changed.push(candidate);
+            }
+        }
+        if changed.is_empty() {
             return Err("转动视角期间矩阵没有变化，请确认相机在移动".to_owned());
         }
-        let matrix = matrix_values(&after).ok_or_else(|| "矩阵数据不是有效浮点数".to_owned())?;
-        let score =
-            view_matrix_score(&matrix).ok_or_else(|| "矩阵已不符合视角矩阵特征".to_owned())?;
-        let camera_error = matrix_camera_error(&matrix, player_position);
-        if camera_error > 5.0 {
-            return Err("矩阵反推的摄像机位置与自身坐标不一致".to_owned());
+        changed.sort_by(|left, right| {
+            left.camera_error
+                .unwrap_or(f32::INFINITY)
+                .total_cmp(&right.camera_error.unwrap_or(f32::INFINITY))
+                .then_with(|| left.score.total_cmp(&right.score))
+        });
+        Ok(changed)
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+pub fn filter_matrix_candidates(
+    pid: u32,
+    candidates: &[MatrixCandidate],
+    original_position: [f32; 3],
+    current_position: [f32; 3],
+    expected_screen: (f32, f32),
+) -> Result<Vec<MatrixCandidate>, String> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let handle =
+        HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+    let result = (|| {
+        let hwnd =
+            find_winhwnd_by_pid(pid).ok_or_else(|| format!("进程 {pid} 没有可见游戏窗口"))?;
+        let info = get_window_info(Some(hwnd)).ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
+        let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
+        let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
+        let expected_x = width * expected_screen.0;
+        let expected_y = height * expected_screen.1;
+        let mut remaining = Vec::new();
+        for candidate in candidates {
+            let Ok(bytes) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
+            else {
+                continue;
+            };
+            let Some(matrix) = matrix_values(&bytes) else {
+                continue;
+            };
+            let Some(score) = view_matrix_score(&matrix) else {
+                continue;
+            };
+            let camera_error = matrix_camera_error(&matrix, current_position);
+            if camera_error > 5.0 {
+                continue;
+            }
+            let Some([screen_x, screen_y]) =
+                world_to_screen(original_position, matrix, width, height)
+            else {
+                continue;
+            };
+            if (screen_x - expected_x).abs() <= width * 0.08
+                && (screen_y - expected_y).abs() <= height * 0.08
+            {
+                let mut candidate = candidate.clone();
+                candidate.score = score;
+                candidate.camera_error = Some(camera_error);
+                remaining.push(candidate);
+            }
         }
-        candidate.score = score;
-        candidate.camera_error = Some(camera_error);
-        Ok(candidate)
+        Ok(remaining)
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+pub fn project_matrix_candidate(
+    pid: u32,
+    candidate: &MatrixCandidate,
+    world_position: [f32; 3],
+) -> Result<(f32, f32, f32, f32), String> {
+    let handle =
+        HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+    let result = (|| {
+        let bytes = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)?;
+        let matrix = matrix_values(&bytes).ok_or_else(|| "矩阵数据不是有效浮点数".to_owned())?;
+        let hwnd =
+            find_winhwnd_by_pid(pid).ok_or_else(|| format!("进程 {pid} 没有可见游戏窗口"))?;
+        let info = get_window_info(Some(hwnd)).ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
+        let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
+        let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
+        let [screen_x, screen_y] = world_to_screen(world_position, matrix, width, height)
+            .ok_or_else(|| "原始站立点不在当前相机前方".to_owned())?;
+        let (screen_width, screen_height) =
+            get_screen_size().ok_or_else(|| "读取桌面尺寸失败".to_owned())?;
+        Ok((
+            info.rcClient.left as f32 + screen_x,
+            info.rcClient.top as f32 + screen_y,
+            screen_width as f32,
+            screen_height as f32,
+        ))
     })();
     let _ = unsafe { CloseHandle(handle) };
     result
