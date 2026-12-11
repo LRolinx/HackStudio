@@ -195,6 +195,11 @@ const WORLD_IN: Port = Port {
     label: "世界坐标",
     kind: PortKind::Value,
 };
+const CAMERA_IN: Port = Port {
+    name: Cow::Borrowed("camera"),
+    label: "自身坐标",
+    kind: PortKind::Value,
+};
 const MATRIX_IN: Port = Port {
     name: Cow::Borrowed("matrix"),
     label: "相机矩阵",
@@ -528,7 +533,9 @@ impl NodeKind {
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => {
                 vec![FLOW_IN, HANDLE_IN, BASE_IN]
             }
-            Self::WorldToScreen { .. } => vec![FLOW_IN, WORLD_IN, MATRIX_IN, WINDOW_IN],
+            Self::WorldToScreen { .. } => {
+                vec![FLOW_IN, WORLD_IN, CAMERA_IN, MATRIX_IN, WINDOW_IN]
+            }
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
             Self::FillRect { .. }
@@ -1456,8 +1463,9 @@ mod tests {
             height: 100.0,
         };
         assert_eq!(projection.inputs()[1].name, "world");
-        assert_eq!(projection.inputs()[2].name, "matrix");
-        assert_eq!(projection.inputs()[3].kind, PortKind::Window);
+        assert_eq!(projection.inputs()[2].name, "camera");
+        assert_eq!(projection.inputs()[3].name, "matrix");
+        assert_eq!(projection.inputs()[4].kind, PortKind::Window);
         assert_eq!(projection.outputs()[1].kind, PortKind::Value);
         assert!(PortKind::Window.accepts(PortKind::Window));
         assert!(!PortKind::Value.accepts(PortKind::Window));

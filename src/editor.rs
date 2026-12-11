@@ -3903,6 +3903,72 @@ impl Editor {
             .map(|edge| edge.from)
     }
 
+    fn read_camera_position(&self, source_node: u64, pid: u32) -> Result<[f32; 3], String> {
+        let Some(node) = self.graph.node(source_node) else {
+            return Err("自身坐标节点不存在".to_owned());
+        };
+        let NodeKind::ReadMemory {
+            address,
+            offsets,
+            value_type,
+            count,
+            ..
+        } = &node.kind
+        else {
+            return Err("自身坐标输入必须来自读取内存链节点".to_owned());
+        };
+        if *value_type != ValueType::F32 || *count < 3 {
+            return Err("自身坐标读取节点必须使用 f32，数量至少为 3".to_owned());
+        }
+        let offsets = parse_memory_offsets(offsets)?;
+        let base = if self.input_node(source_node, "handle").is_some() {
+            0
+        } else if let Some(base_node) = self.input_node(source_node, "base") {
+            match self.graph.node(base_node).map(|node| &node.kind) {
+                Some(NodeKind::Module { module }) => {
+                    crate::hack::get_module_base_address(pid, module)
+                        .ok_or_else(|| format!("进程 {pid} 中未找到模块 {module}"))?
+                }
+                _ => 0,
+            }
+        } else {
+            return Err("自身坐标读取节点缺少句柄或模块地址输入".to_owned());
+        };
+        let address = usize::try_from(*address).map_err(|_| "自身坐标地址超出范围")?;
+        let handle =
+            crate::hack::get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))?;
+        let mut chain = Vec::with_capacity(offsets.len() + 1);
+        chain.push(address);
+        chain.extend(offsets);
+        let result = crate::hack::read_memory_chain_bytes(
+            windows::Win32::Foundation::HANDLE(handle as *mut _),
+            base,
+            &chain,
+            Some(12),
+        );
+        let _ = unsafe {
+            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                handle as *mut _,
+            ))
+        };
+        let (_, bytes) = result?;
+        let position = (0..3)
+            .map(|index| {
+                let start = index * 4;
+                f32::from_le_bytes([
+                    bytes[start],
+                    bytes[start + 1],
+                    bytes[start + 2],
+                    bytes[start + 3],
+                ])
+            })
+            .collect::<Vec<_>>();
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err("自身坐标不是有效浮点数".to_owned());
+        }
+        Ok([position[0], position[1], position[2]])
+    }
+
     fn start_matrix_lookup(&mut self, projection_node: u64, cx: &mut Context<Self>) {
         if self.matrix_job.is_some() {
             self.status = "矩阵扫描正在进行".to_owned();
@@ -3939,6 +4005,19 @@ impl Editor {
             self.status = format!("未找到进程 {name}");
             cx.notify();
             return;
+        };
+        let Some(camera_node) = self.input_node(projection_node, "camera") else {
+            self.status = "请先把读取自身坐标的节点连接到自身坐标输入".to_owned();
+            cx.notify();
+            return;
+        };
+        let camera_position = match self.read_camera_position(camera_node, pid) {
+            Ok(position) => position,
+            Err(error) => {
+                self.status = format!("读取自身坐标失败：{error}");
+                cx.notify();
+                return;
+            }
         };
         let matrix_node = if let Some(matrix_node) = self.input_node(projection_node, "matrix") {
             if !self
@@ -3990,7 +4069,7 @@ impl Editor {
         self.overlay.update_graph(&self.graph);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(crate::hack::find_view_matrix(pid));
+            let _ = sender.send(crate::hack::find_view_matrix(pid, Some(camera_position)));
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
@@ -4106,7 +4185,14 @@ impl Editor {
         } else {
             format!(" + 0x{address:X} → {chain}")
         };
-        Ok(format!("已找到矩阵：{}{}", candidate.module, suffix))
+        let match_text = candidate
+            .camera_error
+            .map(|error| format!(" · 自身坐标误差 {error:.2}"))
+            .unwrap_or_default();
+        Ok(format!(
+            "已找到矩阵：{}{}{}",
+            candidate.module, suffix, match_text
+        ))
     }
 
     fn choose_process(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -6726,6 +6812,18 @@ fn parse_u64(text: &str) -> Option<u64> {
     } else {
         text.parse().ok()
     }
+}
+
+fn parse_memory_offsets(text: &str) -> Result<Vec<usize>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(',')
+        .map(|part| {
+            let value = parse_u64(part).ok_or_else(|| format!("无效偏移 {}", part.trim()))?;
+            usize::try_from(value).map_err(|_| format!("偏移超出范围 {}", part.trim()))
+        })
+        .collect()
 }
 
 fn set_f32_field(text: &str, minimum: f32, maximum: f32, target: &mut f32) -> bool {

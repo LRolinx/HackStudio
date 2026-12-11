@@ -711,7 +711,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
-- world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
+- world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、camera、matrix、window；输出 next、value。camera 是自身世界坐标，用于自动查找矩阵。\
 value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\
 输入 flow、base，输出 next。\n\
@@ -724,7 +724,7 @@ value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_
 - image：绘制图片 {\"x\":40,\"y\":20,\"width\":20,\"height\":20,\"path\":\"C:\\\\img\\\\logo.png\",\"alpha\":100}。输入 flow。\n\
 - crosshair：绘制准星 {\"size\":18,\"color\":\"#59C98E\"}。输入 flow。\n\
 - comment：画布注释 {\"text\":\"说明文字\"}，不参与运行。\n\
-端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。窗口输入/输出都叫 window；基址输入/输出都叫 base；普通数值输入/输出都叫 value。world_to_screen 的数值输入为 world、matrix。\n";
+端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。窗口输入/输出都叫 window；基址输入/输出都叫 base；普通数值输入/输出都叫 value。world_to_screen 的数值输入为 world、camera、matrix。\n";
 
 /// AI 指令应用到流程图后的结果。
 #[derive(Debug, Default)]

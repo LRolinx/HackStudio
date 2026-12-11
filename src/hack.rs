@@ -557,6 +557,7 @@ pub struct MatrixCandidate {
     pub offsets: Vec<usize>,
     pub matrix_address: usize,
     pub score: f32,
+    pub camera_error: Option<f32>,
 }
 
 const MATRIX_BYTES: usize = std::mem::size_of::<f32>() * 16;
@@ -584,11 +585,6 @@ fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Result<Vec
         return Err(format!("读取不完整: {bytes_read}/{size} 字节"));
     }
     Ok(buffer)
-}
-
-fn read_usize_at(handle: HANDLE, address: usize) -> Option<usize> {
-    let bytes = read_process_bytes(handle, address, std::mem::size_of::<usize>()).ok()?;
-    Some(usize::from_le_bytes(bytes.try_into().ok()?))
 }
 
 fn matrix_values(bytes: &[u8]) -> Option<[f32; 16]> {
@@ -659,50 +655,45 @@ fn view_matrix_score(matrix: &[f32; 16]) -> Option<f32> {
     Some(score)
 }
 
-fn known_engine_matrix(handle: HANDLE, modules: &[ModuleInfo]) -> Option<MatrixCandidate> {
-    let engine = modules
-        .iter()
-        .find(|module| module.name.eq_ignore_ascii_case("engine.dll"))?;
-    if let Some(pointer_address) = engine.base.checked_add(0x0069_8F18)
-        && let Some(pointer) = read_usize_at(handle, pointer_address)
-        && pointer != 0
-        && let Some(matrix_address) = pointer.checked_add(0x2D4)
-        && let Ok(bytes) = read_process_bytes(handle, matrix_address, MATRIX_BYTES)
-        && let Some(matrix) = matrix_values(&bytes)
-        && let Some(score) = view_matrix_score(&matrix)
-    {
-        return Some(MatrixCandidate {
-            module: engine.name.clone(),
-            module_offset: 0x0069_8F18,
-            absolute_base: pointer_address,
-            offsets: vec![0x2D4],
-            matrix_address,
-            score,
-        });
+fn row_camera_position(matrix: &[f32; 16]) -> [f32; 3] {
+    [
+        -(matrix[0] * matrix[3] + matrix[4] * matrix[7] + matrix[8] * matrix[11]),
+        -(matrix[1] * matrix[3] + matrix[5] * matrix[7] + matrix[9] * matrix[11]),
+        -(matrix[2] * matrix[3] + matrix[6] * matrix[7] + matrix[10] * matrix[11]),
+    ]
+}
+
+fn column_camera_position(matrix: &[f32; 16]) -> [f32; 3] {
+    [
+        -(matrix[0] * matrix[12] + matrix[4] * matrix[13] + matrix[8] * matrix[14]),
+        -(matrix[1] * matrix[12] + matrix[5] * matrix[13] + matrix[9] * matrix[14]),
+        -(matrix[2] * matrix[12] + matrix[6] * matrix[13] + matrix[10] * matrix[14]),
+    ]
+}
+
+fn horizontal_distance(left: [f32; 3], right: [f32; 3]) -> f32 {
+    (left[0] - right[0]).hypot(left[1] - right[1])
+}
+
+fn matrix_camera_error(matrix: &[f32; 16], player_position: [f32; 3]) -> f32 {
+    horizontal_distance(row_camera_position(matrix), player_position).min(horizontal_distance(
+        column_camera_position(matrix),
+        player_position,
+    ))
+}
+
+fn candidate_is_better(
+    candidate: &MatrixCandidate,
+    best: &MatrixCandidate,
+    player_position: Option<[f32; 3]>,
+) -> bool {
+    if player_position.is_none() {
+        return candidate.score < best.score;
     }
-    for offset in [0x0069_9E54, 0x006A_116C] {
-        let Some(matrix_address) = engine.base.checked_add(offset) else {
-            continue;
-        };
-        let Ok(bytes) = read_process_bytes(handle, matrix_address, MATRIX_BYTES) else {
-            continue;
-        };
-        let Some(matrix) = matrix_values(&bytes) else {
-            continue;
-        };
-        let Some(score) = view_matrix_score(&matrix) else {
-            continue;
-        };
-        return Some(MatrixCandidate {
-            module: engine.name.clone(),
-            module_offset: offset,
-            absolute_base: matrix_address,
-            offsets: Vec::new(),
-            matrix_address,
-            score,
-        });
-    }
-    None
+    let candidate_error = candidate.camera_error.unwrap_or(f32::INFINITY);
+    let best_error = best.camera_error.unwrap_or(f32::INFINITY);
+    candidate_error < best_error - 0.0001
+        || ((candidate_error - best_error).abs() <= 0.0001 && candidate.score < best.score)
 }
 
 fn readable_protection(protection: u32) -> bool {
@@ -725,6 +716,7 @@ fn scan_matrix_region(
     start: usize,
     end: usize,
     module: &ModuleInfo,
+    player_position: Option<[f32; 3]>,
     best: &mut Option<MatrixCandidate>,
     scanned: &mut usize,
 ) {
@@ -753,19 +745,29 @@ fn scan_matrix_region(
             }
             if matrix.iter().all(|value| value.is_finite())
                 && let Some(score) = view_matrix_score(&matrix)
-                && best
-                    .as_ref()
-                    .is_none_or(|candidate| score < candidate.score)
             {
+                let camera_error =
+                    player_position.map(|position| matrix_camera_error(&matrix, position));
+                if camera_error.is_some_and(|error| error > 5.0) {
+                    offset += 4;
+                    continue;
+                }
                 let matrix_address = address + offset;
-                *best = Some(MatrixCandidate {
+                let candidate = MatrixCandidate {
                     module: module.name.clone(),
                     module_offset: matrix_address.saturating_sub(module.base),
                     absolute_base: matrix_address,
                     offsets: Vec::new(),
                     matrix_address,
                     score,
-                });
+                    camera_error,
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|current| candidate_is_better(&candidate, current, player_position))
+                {
+                    *best = Some(candidate);
+                }
             }
             offset += 4;
         }
@@ -779,6 +781,7 @@ fn scan_matrix_region(
 fn scan_module_for_matrix(
     handle: HANDLE,
     module: &ModuleInfo,
+    player_position: Option<[f32; 3]>,
     best: &mut Option<MatrixCandidate>,
     scanned: &mut usize,
 ) {
@@ -802,7 +805,7 @@ fn scan_module_for_matrix(
         if info.State == MEM_COMMIT && readable_protection(info.Protect.0) {
             let start = region_base.max(module.base);
             let end = region_end.min(module_end);
-            scan_matrix_region(handle, start, end, module, best, scanned);
+            scan_matrix_region(handle, start, end, module, player_position, best, scanned);
         }
         if region_end <= cursor {
             break;
@@ -811,17 +814,16 @@ fn scan_module_for_matrix(
     }
 }
 
-pub fn find_view_matrix(pid: u32) -> Result<MatrixCandidate, String> {
+pub fn find_view_matrix(
+    pid: u32,
+    player_position: Option<[f32; 3]>,
+) -> Result<MatrixCandidate, String> {
     let handle =
         HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
     let mut modules = enumerate_modules(pid);
     if modules.is_empty() {
         let _ = unsafe { CloseHandle(handle) };
         return Err(format!("进程 {pid} 没有可扫描模块"));
-    }
-    if let Some(candidate) = known_engine_matrix(handle, &modules) {
-        let _ = unsafe { CloseHandle(handle) };
-        return Ok(candidate);
     }
     modules.sort_by_key(|module| {
         let name = module.name.to_ascii_lowercase();
@@ -838,13 +840,19 @@ pub fn find_view_matrix(pid: u32) -> Result<MatrixCandidate, String> {
     let mut best = None;
     let mut scanned = 0usize;
     for module in &modules {
-        scan_module_for_matrix(handle, module, &mut best, &mut scanned);
+        scan_module_for_matrix(handle, module, player_position, &mut best, &mut scanned);
         if scanned >= MATRIX_SCAN_LIMIT {
             break;
         }
     }
     let _ = unsafe { CloseHandle(handle) };
-    best.ok_or_else(|| "没有找到符合视角矩阵特征的 4×4 f32 数据".to_owned())
+    best.ok_or_else(|| {
+        if player_position.is_some() {
+            "没有找到与自身坐标一致的相机矩阵".to_owned()
+        } else {
+            "没有找到符合视角矩阵特征的 4×4 f32 数据".to_owned()
+        }
+    })
 }
 
 // pub fn read_memory_u32(process_handle: HANDLE, address: usize, size: Option<usize>) -> Option<String> {
@@ -1022,8 +1030,8 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
-        list_processes, read_memory_chain_bytes, resolve_memory_chain_address, view_matrix_score,
-        world_to_screen, write_memory_bytes, write_memory_chain,
+        list_processes, matrix_camera_error, read_memory_chain_bytes, resolve_memory_chain_address,
+        view_matrix_score, world_to_screen, write_memory_bytes, write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -1070,6 +1078,15 @@ mod tests {
         let mut overflowed = matrix;
         overflowed[3] = f32::MAX / 4.0;
         assert!(view_matrix_score(&overflowed).is_none());
+    }
+
+    #[test]
+    fn matrix_camera_position_matches_player_coordinates() {
+        let matrix = [
+            1.0, 0.0, 0.0, -10.0, 0.0, 1.0, 0.0, -20.0, 0.0, 0.0, 1.0, -30.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        assert!(matrix_camera_error(&matrix, [10.0, 20.0, 999.0]) < 0.001);
+        assert!(matrix_camera_error(&matrix, [200.0, 300.0, 30.0]) > 100.0);
     }
 
     #[test]
