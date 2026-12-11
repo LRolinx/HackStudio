@@ -68,10 +68,12 @@ pub struct RuntimeHandle {
 
 impl RuntimeHandle {
     pub fn start(graph: Graph, overlay: Arc<SharedOverlay>) -> Self {
-        let tracks_reads = graph
-            .nodes
-            .iter()
-            .any(|node| matches!(node.kind, NodeKind::ReadMemory { .. }));
+        let tracks_reads = graph.nodes.iter().any(|node| {
+            matches!(
+                node.kind,
+                NodeKind::ReadMemory { .. } | NodeKind::MatrixFinder { .. }
+            )
+        });
         let running = Arc::new(AtomicBool::new(true));
         let status = Arc::new(Mutex::new("运行中".to_owned()));
         let reads = Arc::new(Mutex::new(HashMap::new()));
@@ -626,6 +628,7 @@ impl RuntimeEvaluator<'_> {
                     &combine_offsets(address, &offsets),
                     Some(64),
                 )?;
+                self.reads.insert(id, bytes.clone());
                 Some(RuntimeValue::Bytes(bytes))
             }
             NodeKind::WriteMemory {

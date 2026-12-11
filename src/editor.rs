@@ -107,6 +107,8 @@ enum NodeField {
     ReadAddress,
     ReadOffsets,
     ReadCount,
+    MatrixAddress,
+    MatrixOffsets,
     WriteAddress,
     WriteOffsets,
     WriteValue,
@@ -652,6 +654,18 @@ impl Editor {
                     false
                 }
             }
+            (NodeKind::MatrixFinder { address, .. }, NodeField::MatrixAddress) => {
+                if let Some(value) = parse_u64(&text) {
+                    *address = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => {
+                *offsets = text.trim().to_owned();
+                true
+            }
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 if let Some(value) = parse_u64(&text) {
                     *address = value;
@@ -821,6 +835,10 @@ impl Editor {
             }
             (NodeKind::ReadMemory { offsets, .. }, NodeField::ReadOffsets) => offsets.clone(),
             (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => count.to_string(),
+            (NodeKind::MatrixFinder { address, .. }, NodeField::MatrixAddress) => {
+                format!("0x{address:X}")
+            }
+            (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => offsets.clone(),
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 format!("0x{address:X}")
             }
@@ -2980,7 +2998,7 @@ impl Editor {
         detail.into_any_element()
     }
 
-    fn render_node_detail(&self, node: &Node, _active: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_node_detail(&self, node: &Node, active: bool, cx: &mut Context<Self>) -> AnyElement {
         let zoom = self.zoom;
         let detail_node_id = node.id;
         let mut detail = div()
@@ -3269,9 +3287,21 @@ impl Editor {
             }
             NodeKind::MatrixFinder { address, offsets } => {
                 detail = detail
-                    .child(parameter_row("地址", &format!("0x{address:X}"), zoom))
-                    .child(parameter_row("偏移", offsets, zoom))
-                    .child(self.matrix_finder_controls(node, cx));
+                    .child(self.address_field_row(
+                        node.id,
+                        NodeField::MatrixAddress,
+                        &format!("0x{address:X}"),
+                        cx,
+                    ))
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::MatrixOffsets,
+                        "偏移",
+                        offsets,
+                        cx,
+                    ))
+                    .child(self.matrix_finder_controls(node, cx))
+                    .child(self.matrix_finder_result_view(node, active));
             }
             NodeKind::WriteMemory {
                 address,
@@ -4567,6 +4597,119 @@ impl Editor {
                 },
             ))
             .into_any_element()
+    }
+
+    fn matrix_finder_result_view(&self, node: &Node, active: bool) -> AnyElement {
+        let runtime_bytes = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.read_bytes(node.id));
+        let direct_result = if active && runtime_bytes.is_none() {
+            Some(self.read_matrix_finder_bytes(node))
+        } else {
+            None
+        };
+        let bytes = runtime_bytes.or_else(|| direct_result.clone().and_then(Result::ok));
+        let mut view = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0 * self.zoom))
+            .rounded(px(4.0 * self.zoom))
+            .bg(rgb(COLOR_BG))
+            .px(px(5.0 * self.zoom))
+            .py(px(3.0 * self.zoom))
+            .child(
+                div()
+                    .text_size(px((9.0 * self.zoom).clamp(7.0, 9.0)))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child("矩阵结果"),
+            );
+        if let Some(bytes) = bytes.filter(|bytes| bytes.len() >= 64) {
+            for row in 0..4 {
+                let values = (0..4)
+                    .map(|column| {
+                        let start = (row * 4 + column) * 4;
+                        f32::from_le_bytes([
+                            bytes[start],
+                            bytes[start + 1],
+                            bytes[start + 2],
+                            bytes[start + 3],
+                        ])
+                    })
+                    .map(|value| format!("{value:.3}"))
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                view = view.child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
+                        .text_color(rgb(0xD8E1EE))
+                        .child(values),
+                );
+            }
+        } else if let Some(Err(error)) = direct_result {
+            view = view.child(
+                div()
+                    .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
+                    .text_color(rgb(COLOR_ERROR))
+                    .child(error),
+            );
+        } else {
+            view = view.child(
+                div()
+                    .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child(if active {
+                        "读取中或地址无效"
+                    } else {
+                        "运行或选中节点后显示"
+                    }),
+            );
+        }
+        view.into_any_element()
+    }
+
+    fn read_matrix_finder_bytes(&self, node: &Node) -> Result<Vec<u8>, String> {
+        let NodeKind::MatrixFinder { address, offsets } = &node.kind else {
+            return Err("节点不是相机矩阵查找".to_owned());
+        };
+        if *address == 0 {
+            return Err("尚未设置矩阵地址".to_owned());
+        }
+        let process_node = self
+            .upstream_process_node(node.id)
+            .ok_or_else(|| "未连接进程句柄".to_owned())?;
+        let Some(NodeKind::Process { name, .. }) =
+            self.graph.node(process_node).map(|node| node.kind.clone())
+        else {
+            return Err("进程输入无效".to_owned());
+        };
+        let pid =
+            crate::hack::find_pid_by_name(&name).ok_or_else(|| format!("未找到进程 {name}"))?;
+        let handle =
+            crate::hack::get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {name}"))?;
+        let address = usize::try_from(*address).map_err(|_| "矩阵地址超出当前架构范围")?;
+        let offsets = parse_memory_offsets(offsets)?;
+        let mut chain = Vec::with_capacity(offsets.len() + 1);
+        chain.push(address);
+        chain.extend(offsets);
+        let result = crate::hack::read_memory_chain_bytes(
+            windows::Win32::Foundation::HANDLE(handle as *mut _),
+            0,
+            &chain,
+            Some(64),
+        );
+        let _ = unsafe {
+            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                handle as *mut _,
+            ))
+        };
+        let (_, bytes) = result?;
+        if bytes.len() < 64 {
+            return Err(format!("矩阵读取不完整：{}/64 字节", bytes.len()));
+        }
+        Ok(bytes)
     }
 
     fn stop_matrix_lookup(&mut self, cx: &mut Context<Self>) {

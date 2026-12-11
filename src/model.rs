@@ -760,7 +760,7 @@ impl NodeKind {
             Self::GameWindow => "读取进程客户区在桌面上的位置和尺寸",
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
-            Self::MatrixFinder { .. } => "自动查找的矩阵地址和偏移",
+            Self::MatrixFinder { .. } => "可编辑的矩阵地址、偏移链和读取结果",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
             Self::Crosshair { .. } => "尺寸, 颜色",
@@ -1526,7 +1526,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
             }
         }
         NodeKind::WorldToScreen { .. } => 230.0,
-        NodeKind::MatrixFinder { .. } => 300.0,
+        NodeKind::MatrixFinder { .. } => 440.0,
         NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
         NodeKind::Crosshair { .. } => 230.0,
