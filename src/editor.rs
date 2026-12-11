@@ -346,6 +346,19 @@ fn announce_matrix_lookup_failure(
     voice::play_blocking(VoicePrompt::MatrixRetry);
 }
 
+fn wait_for_fresh_key_press(virtual_key: i32) {
+    let mut released = false;
+    loop {
+        let down = unsafe { GetAsyncKeyState(virtual_key) } as u16 & 0x8000 != 0;
+        if !down {
+            released = true;
+        } else if released {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 struct MatrixCalibrationState {
     target_node: u64,
     camera_node: u64,
@@ -4339,7 +4352,7 @@ impl Editor {
                     match job.stage {
                         MatrixJobStage::Prepare => "等待小键盘±开始扫描…",
                         MatrixJobStage::Manual => "等待手动筛选：+变化 / -未变化",
-                        MatrixJobStage::Validate => "正在窗口预筛并验证四角…",
+                        MatrixJobStage::Validate => "逐象限验证 · 按 + 确认…",
                     }
                 } else if let Some(state) = self.matrix_calibration.as_ref() {
                     if state.preview_ready {
@@ -4383,7 +4396,9 @@ impl Editor {
                         MatrixJobStage::Manual => {
                             "按 +/- 继续筛选；达到候选条件后同时按 -/+ 生成候选".to_owned()
                         }
-                        MatrixJobStage::Validate => "正在预筛游戏窗口并验证四角".to_owned(),
+                        MatrixJobStage::Validate => {
+                            "每个象限对准后按小键盘 + 读取并过滤".to_owned()
+                        }
                     }
                 } else if let Some(state) = self.matrix_calibration.as_ref() {
                     if state.preview_ready {
@@ -4683,7 +4698,7 @@ impl Editor {
         }
         let overlay = Arc::clone(&self.overlay);
         overlay.set_shapes(matrix_quad_guide_shapes(
-            "按新旧坐标筛选游戏窗口",
+            "四角验证 · 将原站位放入当前象限",
             candidates.len(),
             candidates.first().map(|candidate| candidate.matrix_address),
             Some(current_position),
@@ -4691,42 +4706,42 @@ impl Editor {
         overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut remaining = match crate::hack::filter_matrix_candidates_in_game_window(
-                pid,
-                &candidates,
-                original_position,
-                current_position,
-            ) {
-                Ok(remaining) => remaining,
-                Err(error) => {
-                    announce_matrix_lookup_failure(&overlay, &error, current_position);
-                    let _ = sender.send(Err(error));
-                    return;
-                }
-            };
-            overlay.set_shapes(matrix_quad_guide_shapes(
-                "窗口预筛剩余地址",
-                remaining.len(),
-                remaining.first().map(|candidate| candidate.matrix_address),
-                Some(current_position),
-            ));
+            let mut remaining = candidates;
             voice::announce_blocking(
-                "已根据新旧坐标和游戏窗口完成预筛。现在开始四角验证，请将视角保持在原站立位置",
+                "开始四角验证。请将原站立位置依次放入屏幕四个象限，对准后按小键盘加号确认",
             );
-            for (prompt, screen) in [
-                (VoicePrompt::MatrixQuadTopLeft, (0.25, 0.25)),
-                (VoicePrompt::MatrixQuadTopRight, (0.75, 0.25)),
-                (VoicePrompt::MatrixQuadBottomRight, (0.75, 0.75)),
-                (VoicePrompt::MatrixQuadBottomLeft, (0.25, 0.75)),
+            for (prompt, quadrant) in [
+                (
+                    VoicePrompt::MatrixQuadTopLeft,
+                    crate::hack::ScreenQuadrant::LeftTop,
+                ),
+                (
+                    VoicePrompt::MatrixQuadTopRight,
+                    crate::hack::ScreenQuadrant::RightTop,
+                ),
+                (
+                    VoicePrompt::MatrixQuadBottomRight,
+                    crate::hack::ScreenQuadrant::RightBottom,
+                ),
+                (
+                    VoicePrompt::MatrixQuadBottomLeft,
+                    crate::hack::ScreenQuadrant::LeftBottom,
+                ),
             ] {
                 voice::play_blocking(prompt);
-                std::thread::sleep(std::time::Duration::from_millis(3500));
+                overlay.set_shapes(matrix_quad_guide_shapes(
+                    "对准后按小键盘 + 确认",
+                    remaining.len(),
+                    remaining.first().map(|candidate| candidate.matrix_address),
+                    Some(current_position),
+                ));
+                voice::announce_blocking("调整到当前象限后，按小键盘加号确认");
+                wait_for_fresh_key_press(VK_ADD as i32);
                 match crate::hack::filter_matrix_candidates(
                     pid,
                     &remaining,
                     original_position,
-                    current_position,
-                    screen,
+                    quadrant,
                 ) {
                     Ok(next) if !next.is_empty() => remaining = next,
                     Ok(_) => {
@@ -4765,7 +4780,7 @@ impl Editor {
             receiver,
             stage: MatrixJobStage::Validate,
         });
-        self.status = "正在预筛旧站立点，然后验证四角".to_owned();
+        self.status = "逐象限验证：对准后按小键盘 + 确认".to_owned();
         self.poll_matrix_lookup(cx);
         cx.notify();
     }

@@ -560,8 +560,23 @@ pub struct MatrixCandidate {
     pub absolute_base: usize,
     pub offsets: Vec<usize>,
     pub matrix_address: usize,
+    pub layout: MatrixLayout,
     pub score: f32,
     pub camera_error: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixLayout {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenQuadrant {
+    LeftTop,
+    RightTop,
+    RightBottom,
+    LeftBottom,
 }
 
 const MATRIX_BYTES: usize = std::mem::size_of::<f32>() * 16;
@@ -995,13 +1010,10 @@ impl UnknownFloatScan {
             let Some(matrix) = matrix_values(&bytes) else {
                 continue;
             };
-            let Some(score) = view_matrix_score(&matrix) else {
+            let Some((layout, score)) = preferred_matrix_layout(&matrix) else {
                 continue;
             };
             let camera_error = matrix_camera_error(&matrix, player_position);
-            if !camera_error.is_finite() || camera_error > 5.0 {
-                continue;
-            }
             let module = modules.iter().find(|module| {
                 address >= module.base
                     && address.saturating_add(MATRIX_BYTES)
@@ -1016,8 +1028,9 @@ impl UnknownFloatScan {
                 absolute_base: address,
                 offsets: Vec::new(),
                 matrix_address: address,
+                layout,
                 score,
-                camera_error: Some(camera_error),
+                camera_error: camera_error.is_finite().then_some(camera_error),
             });
         }
         candidates.sort_by(|left, right| {
@@ -1079,26 +1092,40 @@ fn orthonormal_score(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
         + dot3(b, c).abs()
 }
 
-fn view_matrix_score(matrix: &[f32; 16]) -> Option<f32> {
+fn matrix_layout_scores(matrix: &[f32; 16]) -> Option<(f32, f32)> {
     if matrix
         .iter()
         .any(|value| !value.is_finite() || value.abs() > 10_000_000.0)
     {
         return None;
     }
-    let row_score = orthonormal_score(
+    let vertical_score = orthonormal_score(
         [matrix[0], matrix[1], matrix[2]],
         [matrix[4], matrix[5], matrix[6]],
         [matrix[8], matrix[9], matrix[10]],
     ) + vector_length([matrix[12], matrix[13], matrix[14]])
         + (matrix[15] - 1.0).abs();
-    let column_score = orthonormal_score(
+    let horizontal_score = orthonormal_score(
         [matrix[0], matrix[4], matrix[8]],
         [matrix[1], matrix[5], matrix[9]],
         [matrix[2], matrix[6], matrix[10]],
     ) + vector_length([matrix[3], matrix[7], matrix[11]])
         + (matrix[15] - 1.0).abs();
-    let mut score = row_score.min(column_score);
+    Some((horizontal_score, vertical_score))
+}
+
+fn preferred_matrix_layout(matrix: &[f32; 16]) -> Option<(MatrixLayout, f32)> {
+    let (horizontal, vertical) = matrix_layout_scores(matrix)?;
+    if horizontal <= vertical {
+        Some((MatrixLayout::Horizontal, horizontal))
+    } else {
+        Some((MatrixLayout::Vertical, vertical))
+    }
+}
+
+fn view_matrix_score(matrix: &[f32; 16]) -> Option<f32> {
+    let (horizontal, vertical) = matrix_layout_scores(matrix)?;
+    let mut score = horizontal.min(vertical);
     if !score.is_finite() || score > 0.35 {
         return None;
     }
@@ -1199,14 +1226,11 @@ fn scan_matrix_region(
                 ]);
             }
             if matrix.iter().all(|value| value.is_finite())
-                && let Some(score) = view_matrix_score(&matrix)
+                && let Some((layout, score)) = preferred_matrix_layout(&matrix)
             {
                 let camera_error =
                     player_position.map(|position| matrix_camera_error(&matrix, position));
-                if camera_error.is_some_and(|error| error > 5.0) {
-                    offset += 4;
-                    continue;
-                }
+                let camera_error = camera_error.filter(|error| error.is_finite());
                 let matrix_address = address + offset;
                 let candidate = MatrixCandidate {
                     module: module.name.clone(),
@@ -1214,6 +1238,7 @@ fn scan_matrix_region(
                     absolute_base: matrix_address,
                     offsets: Vec::new(),
                     matrix_address,
+                    layout,
                     score,
                     camera_error,
                 };
@@ -1399,16 +1424,15 @@ fn filter_matrix_candidates_by_value_change(
             let Some(matrix) = matrix_values(&after) else {
                 continue;
             };
-            let Some(score) = view_matrix_score(&matrix) else {
+            let Some((layout, score)) = preferred_matrix_layout(&matrix) else {
                 continue;
             };
             let camera_error = matrix_camera_error(&matrix, player_position);
-            if camera_error <= 5.0 {
-                let mut candidate = candidate;
-                candidate.score = score;
-                candidate.camera_error = Some(camera_error);
-                filtered.push(candidate);
-            }
+            let mut candidate = candidate;
+            candidate.layout = layout;
+            candidate.score = score;
+            candidate.camera_error = camera_error.is_finite().then_some(camera_error);
+            filtered.push(candidate);
         }
         if filtered.is_empty() {
             return Err(if retain_changed {
@@ -1447,12 +1471,37 @@ pub fn filter_stable_matrix_candidates(
     filter_matrix_candidates_by_value_change(pid, candidates, player_position, stable_ms, false)
 }
 
+fn screen_in_quadrant(
+    screen_x: f32,
+    screen_y: f32,
+    width: f32,
+    height: f32,
+    quadrant: ScreenQuadrant,
+) -> bool {
+    if !screen_x.is_finite()
+        || !screen_y.is_finite()
+        || screen_x <= 0.0
+        || screen_y <= 0.0
+        || screen_x >= width
+        || screen_y >= height
+    {
+        return false;
+    }
+    let center_x = width / 2.0;
+    let center_y = height / 2.0;
+    match quadrant {
+        ScreenQuadrant::LeftTop => screen_x < center_x && screen_y < center_y,
+        ScreenQuadrant::RightTop => screen_x > center_x && screen_y < center_y,
+        ScreenQuadrant::RightBottom => screen_x > center_x && screen_y > center_y,
+        ScreenQuadrant::LeftBottom => screen_x < center_x && screen_y > center_y,
+    }
+}
+
 pub fn filter_matrix_candidates(
     pid: u32,
     candidates: &[MatrixCandidate],
     original_position: [f32; 3],
-    current_position: [f32; 3],
-    expected_screen: (f32, f32),
+    expected_quadrant: ScreenQuadrant,
 ) -> Result<Vec<MatrixCandidate>, String> {
     if candidates.is_empty() {
         return Err("没有候选矩阵地址".to_owned());
@@ -1465,8 +1514,6 @@ pub fn filter_matrix_candidates(
         let info = get_window_info(Some(hwnd)).ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
         let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
         let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
-        let expected_x = width * expected_screen.0;
-        let expected_y = height * expected_screen.1;
         let mut remaining = Vec::new();
         for candidate in candidates {
             let Ok(bytes) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
@@ -1476,25 +1523,17 @@ pub fn filter_matrix_candidates(
             let Some(matrix) = matrix_values(&bytes) else {
                 continue;
             };
-            let Some(score) = view_matrix_score(&matrix) else {
+            let Some([screen_x, screen_y]) = world_to_screen_for_layout(
+                original_position,
+                matrix,
+                width,
+                height,
+                candidate.layout,
+            ) else {
                 continue;
             };
-            let camera_error = matrix_camera_error(&matrix, current_position);
-            if camera_error > 5.0 {
-                continue;
-            }
-            let Some([screen_x, screen_y]) =
-                world_to_screen(original_position, matrix, width, height)
-            else {
-                continue;
-            };
-            if (screen_x - expected_x).abs() <= width * 0.08
-                && (screen_y - expected_y).abs() <= height * 0.08
-            {
-                let mut candidate = candidate.clone();
-                candidate.score = score;
-                candidate.camera_error = Some(camera_error);
-                remaining.push(candidate);
+            if screen_in_quadrant(screen_x, screen_y, width, height, expected_quadrant) {
+                remaining.push(candidate.clone());
             }
         }
         if remaining.is_empty() {
@@ -1587,8 +1626,9 @@ pub fn project_matrix_candidate(
         let info = get_window_info(Some(hwnd)).ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
         let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
         let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
-        let [screen_x, screen_y] = world_to_screen(world_position, matrix, width, height)
-            .ok_or_else(|| "原始站立点不在当前相机前方".to_owned())?;
+        let [screen_x, screen_y] =
+            world_to_screen_for_layout(world_position, matrix, width, height, candidate.layout)
+                .ok_or_else(|| "原始站立点不在当前相机前方".to_owned())?;
         let (screen_width, screen_height) =
             get_screen_size().ok_or_else(|| "读取桌面尺寸失败".to_owned())?;
         Ok((
@@ -1776,39 +1816,64 @@ pub fn world_to_screen(
     windowWidth: f32,
     windowHeight: f32,
 ) -> Option<[f32; 2]> {
-    // 裁剪坐标
-    let clipCoordsX = worldPosition[0] * viewMatrix[0]
-        + worldPosition[1] * viewMatrix[1]
-        + worldPosition[2] * viewMatrix[2]
-        + viewMatrix[3];
-    let clipCoordsY = worldPosition[0] * viewMatrix[4]
-        + worldPosition[1] * viewMatrix[5]
-        + worldPosition[2] * viewMatrix[6]
-        + viewMatrix[7];
-    let clipCoordsZ = worldPosition[0] * viewMatrix[8]
-        + worldPosition[1] * viewMatrix[9]
-        + worldPosition[2] * viewMatrix[10]
-        + viewMatrix[11];
-    let clipCoordsW = worldPosition[0] * viewMatrix[12]
-        + worldPosition[1] * viewMatrix[13]
-        + worldPosition[2] * viewMatrix[14]
-        + viewMatrix[15];
+    world_to_screen_for_layout(
+        worldPosition,
+        viewMatrix,
+        windowWidth,
+        windowHeight,
+        MatrixLayout::Vertical,
+    )
+}
 
-    // 如果 clipCoordsW <= 0，物体在视图的背面，不显示
-    if clipCoordsW <= 0.0 {
+pub fn world_to_screen_for_layout(
+    world_position: [f32; 3],
+    view_matrix: [f32; 16],
+    window_width: f32,
+    window_height: f32,
+    layout: MatrixLayout,
+) -> Option<[f32; 2]> {
+    let (clip_x, clip_y, clip_w) = match layout {
+        MatrixLayout::Horizontal => (
+            world_position[0] * view_matrix[0]
+                + world_position[1] * view_matrix[4]
+                + world_position[2] * view_matrix[8]
+                + view_matrix[12],
+            world_position[0] * view_matrix[1]
+                + world_position[1] * view_matrix[5]
+                + world_position[2] * view_matrix[9]
+                + view_matrix[13],
+            world_position[0] * view_matrix[3]
+                + world_position[1] * view_matrix[7]
+                + world_position[2] * view_matrix[11]
+                + view_matrix[15],
+        ),
+        MatrixLayout::Vertical => (
+            world_position[0] * view_matrix[0]
+                + world_position[1] * view_matrix[1]
+                + world_position[2] * view_matrix[2]
+                + view_matrix[3],
+            world_position[0] * view_matrix[4]
+                + world_position[1] * view_matrix[5]
+                + world_position[2] * view_matrix[6]
+                + view_matrix[7],
+            world_position[0] * view_matrix[12]
+                + world_position[1] * view_matrix[13]
+                + world_position[2] * view_matrix[14]
+                + view_matrix[15],
+        ),
+    };
+
+    if clip_w <= 0.0 {
         return None;
     }
 
-    // 转换为DNC坐标
-    let ndcX = clipCoordsX / clipCoordsW;
-    let ndcY = clipCoordsY / clipCoordsW;
-    let _ndc_z = clipCoordsZ / clipCoordsW;
+    let ndc_x = clip_x / clip_w;
+    let ndc_y = clip_y / clip_w;
 
-    // 转换成屏幕坐标
-    let screenX = (ndcX + 1.0) * windowWidth / 2.0;
-    let screenY = (1.0 - ndcY) * windowHeight / 2.0;
+    let screen_x = (ndc_x + 1.0) * window_width / 2.0;
+    let screen_y = (1.0 - ndc_y) * window_height / 2.0;
 
-    Some([screenX, screenY])
+    Some([screen_x, screen_y])
 }
 
 // 计算物体到摄像机的世界空间距离，并返回一个与该距离反比的大小值（距离越近，size越大）
@@ -1834,8 +1899,9 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
-        list_processes, matrix_camera_error, read_memory_chain_bytes, resolve_memory_chain_address,
-        view_matrix_score, world_to_screen, write_memory_bytes, write_memory_chain,
+        MatrixLayout, ScreenQuadrant, list_processes, matrix_camera_error, read_memory_chain_bytes,
+        resolve_memory_chain_address, screen_in_quadrant, view_matrix_score, world_to_screen,
+        world_to_screen_for_layout, write_memory_bytes, write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -1866,6 +1932,48 @@ mod tests {
             world_to_screen([0.0, 0.0, 0.0], [0.0; 16], 1920.0, 1080.0),
             None
         );
+    }
+
+    #[test]
+    fn horizontal_matrix_uses_the_reference_projection() {
+        let matrix = [
+            1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0,
+        ];
+        let screen = world_to_screen_for_layout(
+            [1.0, 1.0, 0.0],
+            matrix,
+            1920.0,
+            1080.0,
+            MatrixLayout::Horizontal,
+        )
+        .unwrap();
+        assert!((screen[0] - 1280.0).abs() < 0.01);
+        assert!((screen[1] - 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn quadrant_matching_uses_the_full_screen_quadrant() {
+        assert!(screen_in_quadrant(
+            100.0,
+            100.0,
+            1920.0,
+            1080.0,
+            ScreenQuadrant::LeftTop
+        ));
+        assert!(screen_in_quadrant(
+            900.0,
+            100.0,
+            1920.0,
+            1080.0,
+            ScreenQuadrant::LeftTop
+        ));
+        assert!(!screen_in_quadrant(
+            1100.0,
+            100.0,
+            1920.0,
+            1080.0,
+            ScreenQuadrant::LeftTop
+        ));
     }
 
     #[test]
