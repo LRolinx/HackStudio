@@ -837,7 +837,7 @@ impl Workspace {
         self.mark_graph_changed();
     }
 
-    fn has_unsaved_changes(&self) -> bool {
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
         if let Some((revision, dirty)) = self.dirty_cache.get()
             && revision == self.graph_revision
         {
@@ -847,6 +847,27 @@ impl Workspace {
         let dirty = self.graph != *self.saved_graph;
         self.dirty_cache.set(Some((self.graph_revision, dirty)));
         dirty
+    }
+
+    pub(crate) fn save_for_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_unsaved_changes() {
+            return true;
+        }
+        if let Some(path) = self.current_path.clone() {
+            return self.write_graph_to_path(path, cx);
+        }
+        let path = {
+            let _dialog = crate::ui_dialog::DialogGuard::new();
+            rfd::FileDialog::new()
+                .add_filter("KMAuto 工作流", &["kmflow"])
+                .set_file_name("workflow.kmflow")
+                .set_title("保存工作流")
+                .save_file()
+        };
+        let Some(path) = path else {
+            return false;
+        };
+        self.write_graph_to_path(path, cx)
     }
 
     fn push_undo_snapshot(&mut self, snapshot: WorkflowSnapshot) {
@@ -3596,6 +3617,9 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(100)).await;
+                if crate::ui_dialog::is_open() {
+                    continue;
+                }
                 let (message, finished, failed, active_node, cv_results, cv_revision) =
                     match progress.lock() {
                         Ok(state) => {

@@ -1,6 +1,6 @@
 # HackStudio
 
-HackStudio 是一个纯 Rust 的 Windows 内存工具与自动化工作台。界面使用 GPUI 和 GPUikit，左侧菜单可在“透视画布”和“KMAuto”之间切换，不再使用 Tauri、WebView、Vue 或 Pixi。
+HackStudio 是一个纯 Rust 的 Windows 内存工具与自动化工作台。界面使用 GPUI 和 GPUikit，左侧菜单可在“透视画布”和“KMAuto”之间切换
 
 ## 功能
 
@@ -51,7 +51,7 @@ cargo build --release --locked
 - 拖动节点标题栏：移动节点；节点主体只用于选择和编辑参数。
 - 右键画布或点击“添加”：打开与 KMAuto 同款的节点菜单（左侧分类、右侧二级菜单、顶部搜索、最近使用；悬停展开、↑↓ 选择、Enter 添加、Esc 关闭）。
 - 拖动输出端口到输入端口：建立连线。
-- “查找进程”节点里的“打开进程列表”按钮会列出当前运行进程，可按进程名或 PID 搜索并直接选择。
+- “查找进程”节点里的“打开进程列表”按钮会列出当前运行进程及程序图标，可按进程名或 PID 搜索并直接选择。
 - 点击节点里的颜色色块：打开 HDR 风格颜色选择器。
 - 点击“F5 绘制”：启动节点流程和绘制；再次点击“F5 停止”结束。
 - `F5`：启动节点流程并开始 GPU 绘制，再次按下停止流程并关闭绘制。
@@ -61,6 +61,10 @@ cargo build --release --locked
 - `Ctrl+J`：展开 / 收起右侧 AI 聊天面板。
 - `Ctrl+,`：打开 AI 设置弹窗。
 - `Esc`：取消连线、关闭菜单 / 设置弹窗 / 颜色选择器。
+
+打开或保存流程后，程序会将工程路径记录到 `%APPDATA%\HackStudio\app-state.json`。下次启动会自动恢复上一次打开的工程；文件缺失或无效时回退到默认流程。
+
+关闭主窗口时，程序会检查透视画布和 KMAuto。任一工作区存在未保存修改时会询问保存、放弃或取消退出。
 
 ## AI 助手
 
@@ -127,9 +131,11 @@ src/canvas_core.rs 两边共用的画布几何、网格与连线
 src/editor.rs    无限画布、节点、连线和节点内参数编辑
 src/ai.rs        AI 设置、主流 API 协议适配、节点图指令解析与自动排版
 src/ai_http.rs   基于 WinHTTP 的轻量 HTTP 客户端（后台线程执行）
+src/app_state.rs 最近工程与启动恢复状态
 src/overlay.rs   GPU 透明叠加层、输入穿透与图形/文字/图片绘制
 src/model.rs     流程模型、端口类型和序列化
 src/hack.rs      Windows 进程与内存读写
+src/ui_dialog.rs 原生文件对话框期间的 UI 更新保护
 src/kmauto/      KMAuto 模型、执行、视觉与完整无限画布
 ```
 

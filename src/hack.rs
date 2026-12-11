@@ -1,12 +1,21 @@
 #![allow(dead_code, non_snake_case)]
 
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::OsString;
+use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{CloseHandle, LPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
+    HBITMAP, HDC, HGDIOBJ, ReleaseDC,
+};
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Diagnostics::ToolHelp::Process32NextW;
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    DestroyIcon, EnumWindows, GetIconInfo, GetWindowThreadProcessId, ICONINFO, IsWindowVisible,
 };
 use windows::Win32::{
     Foundation::{HANDLE, HWND},
@@ -20,18 +29,27 @@ use windows::Win32::{
             },
         },
         Threading::{
-            OpenProcess, PROCESS_ALL_ACCESS, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
-            PROCESS_VM_READ, PROCESS_VM_WRITE,
+            OpenProcess, PROCESS_ALL_ACCESS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+            PROCESS_VM_WRITE, QueryFullProcessImageNameW,
         },
     },
     UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO},
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
+    pub icon: Option<ProcessIcon>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub fn get_window_info(window_handle: Option<HWND>) -> Option<WINDOWINFO> {
@@ -49,13 +67,17 @@ pub fn get_window_info(window_handle: Option<HWND>) -> Option<WINDOWINFO> {
 
 /// 通过进程名来查找进程pid
 pub fn find_pid_by_name(name: &str) -> Option<u32> {
-    list_processes()
+    enumerate_processes(false)
         .into_iter()
         .find(|process| process.name.eq_ignore_ascii_case(name))
         .map(|process| process.pid)
 }
 
 pub fn list_processes() -> Vec<ProcessInfo> {
+    enumerate_processes(true)
+}
+
+fn enumerate_processes(include_icons: bool) -> Vec<ProcessInfo> {
     let mut processes = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
@@ -77,6 +99,9 @@ pub fn list_processes() -> Vec<ProcessInfo> {
                 processes.push(ProcessInfo {
                     pid: entry.th32ProcessID,
                     name: exe,
+                    icon: include_icons
+                        .then(|| process_icon(entry.th32ProcessID))
+                        .flatten(),
                 });
 
                 if !Process32NextW(snapshot, &mut entry).is_ok() {
@@ -94,6 +119,163 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             .then_with(|| left.pid.cmp(&right.pid))
     });
     processes
+}
+
+fn process_icon(pid: u32) -> Option<ProcessIcon> {
+    let path = process_image_path(pid)?;
+    let key = OsString::from_wide(
+        &path[..path
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(path.len())],
+    )
+    .to_string_lossy()
+    .to_string();
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<ProcessIcon>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some(icon) = cache.get(&key)
+    {
+        return icon.clone();
+    }
+    let icon = icon_for_path(&path);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, icon.clone());
+    }
+    icon
+}
+
+fn process_image_path(pid: u32) -> Option<Vec<u16>> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .or_else(|_| OpenProcess(PROCESS_QUERY_INFORMATION, false, pid))
+            .ok()?;
+        let mut buffer = vec![0u16; 32_768];
+        let mut size = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(handle);
+        result.ok()?;
+        buffer.truncate(size as usize);
+        buffer.push(0);
+        Some(buffer)
+    }
+}
+
+fn icon_for_path(path: &[u16]) -> Option<ProcessIcon> {
+    unsafe {
+        let mut info = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(
+            PCWSTR(path.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if result == 0 || info.hIcon.0.is_null() {
+            return None;
+        }
+        let icon = icon_to_rgba(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        icon
+    }
+}
+
+unsafe fn icon_to_rgba(
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<ProcessIcon> {
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(icon, &mut info).ok()?;
+        let result = (|| {
+            let color_handle = (!info.hbmColor.0.is_null()).then_some(info.hbmColor);
+            let mask_handle = (!info.hbmMask.0.is_null()).then_some(info.hbmMask);
+            let size_handle = color_handle.or(mask_handle)?;
+            let mut bitmap = BITMAP::default();
+            if GetObjectW(
+                HGDIOBJ(size_handle.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bitmap as *mut _ as *mut c_void),
+            ) == 0
+            {
+                return None;
+            }
+            let width = u32::try_from(bitmap.bmWidth).ok()?;
+            let height = u32::try_from(bitmap.bmHeight).ok()?;
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let dc = GetDC(None);
+            if dc.0.is_null() {
+                return None;
+            }
+            let color = color_handle
+                .and_then(|bitmap| bitmap_pixels(dc, bitmap, width, height))
+                .unwrap_or_else(|| vec![0; width as usize * height as usize * 4]);
+            let mask = mask_handle
+                .and_then(|bitmap| bitmap_pixels(dc, bitmap, width, height))
+                .unwrap_or_default();
+            let _ = ReleaseDC(None, dc);
+
+            let mut rgba = vec![0u8; color.len()];
+            for (index, destination) in rgba.chunks_exact_mut(4).enumerate() {
+                let source = index * 4;
+                let mask_opaque = mask.get(source).is_none_or(|mask_value| *mask_value < 128);
+                let alpha = if color[source + 3] != 0 {
+                    color[source + 3]
+                } else if mask_opaque {
+                    255
+                } else {
+                    0
+                };
+                destination.copy_from_slice(&[
+                    color[source + 2],
+                    color[source + 1],
+                    color[source],
+                    alpha,
+                ]);
+            }
+            Some(ProcessIcon {
+                width,
+                height,
+                rgba,
+            })
+        })();
+        if !info.hbmColor.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+        }
+        if !info.hbmMask.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+        }
+        result
+    }
+}
+
+unsafe fn bitmap_pixels(dc: HDC, bitmap: HBITMAP, width: u32, height: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
+        info.bmiHeader.biWidth = width as i32;
+        info.bmiHeader.biHeight = -(height as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let rows = GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr() as *mut c_void),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        (rows == height as i32).then_some(pixels)
+    }
 }
 
 // /// 通过进程名获取PID 这个太慢了不建议使用
@@ -540,10 +722,11 @@ mod tests {
     fn process_list_contains_current_process() {
         let current_pid = std::process::id();
         let processes = list_processes();
-        assert!(
-            processes.iter().any(|process| process.pid == current_pid),
-            "进程 {current_pid} 未出现在进程列表中"
-        );
+        let current = processes
+            .iter()
+            .find(|process| process.pid == current_pid)
+            .unwrap_or_else(|| panic!("进程 {current_pid} 未出现在进程列表中"));
+        assert!(current.icon.is_some(), "当前进程未提取到程序图标");
     }
 
     #[test]

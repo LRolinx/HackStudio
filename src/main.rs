@@ -5,6 +5,7 @@
 
 mod ai;
 mod ai_http;
+mod app_state;
 mod canvas_core;
 mod editor;
 mod hack;

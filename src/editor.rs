@@ -1,6 +1,6 @@
 use crate::ai::{self, AiAction, AiSettings, ChatMessage};
 use crate::canvas_core::{self, CanvasViewport, PaintEdge as CorePaintEdge};
-use crate::hack::ProcessInfo;
+use crate::hack::ProcessIcon;
 use crate::model::{
     Edge, Graph, NODE_DIVIDER_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
     NodeKind, ValueType, node_height, port_color,
@@ -11,8 +11,8 @@ use crate::shell::SIDEBAR_WIDTH;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, PathBuilder, Pixels, Render, Role, ScrollHandle, ScrollWheelEvent,
-    StatefulInteractiveElement, Styled, Subscription, Window, canvas, checkerboard, div, hsla,
+    ParentElement, PathBuilder, Pixels, Render, RenderImage, Role, ScrollHandle, ScrollWheelEvent,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, checkerboard, div, hsla, img,
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, rgb, rgba,
 };
 use gpuikit::a11y::{A11y, Announce};
@@ -20,6 +20,8 @@ use gpuikit::elements::button::button;
 use gpuikit::elements::input::input;
 use gpuikit::input::bindings::{Down, Enter, Escape, SelectAll, Up};
 use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
+use image::Frame;
+use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -153,8 +155,15 @@ struct ColorPickerState {
     alpha: f32,
 }
 
+struct ProcessPickerEntry {
+    pid: u32,
+    name: String,
+    icon: Option<Arc<RenderImage>>,
+}
+
 pub struct Editor {
     graph: Graph,
+    saved_graph: Arc<Graph>,
     overlay: Arc<SharedOverlay>,
     current_path: Option<PathBuf>,
     selected: Option<u64>,
@@ -186,7 +195,7 @@ pub struct Editor {
     runtime: Option<RuntimeHandle>,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
-    process_picker_processes: Vec<ProcessInfo>,
+    process_picker_processes: Vec<ProcessPickerEntry>,
     process_picker_search: Entity<InputState>,
     process_picker_scroll: ScrollHandle,
     _process_picker_subscription: Subscription,
@@ -216,8 +225,24 @@ impl Editor {
         window.focus(&self.focus_handle, cx);
     }
 
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.graph != *self.saved_graph
+    }
+
+    pub(crate) fn save_for_close(&mut self, cx: &mut Context<Self>) -> bool {
+        !self.has_unsaved_changes() || self.save_graph_with_dialog(cx)
+    }
+
     pub fn new(overlay: Arc<SharedOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let graph = Graph::demo();
+        let (graph, current_path, startup_status) =
+            match crate::app_state::AppState::load().last_graph_path {
+                Some(path) => match load_graph_file(&path) {
+                    Ok(graph) => (graph, Some(path), "已恢复上次流程".to_owned()),
+                    Err(error) => (Graph::demo(), None, format!("上次流程打开失败：{error}")),
+                },
+                None => (Graph::demo(), None, "就绪".to_owned()),
+            };
+        let selected = graph.nodes.first().map(|node| node.id);
         overlay.update_graph(&graph);
         let property_input = cx.new(|cx| InputState::new_singleline(cx));
         let property_subscription =
@@ -262,11 +287,12 @@ impl Editor {
             .unwrap_or(0);
         let ai_auto_apply = ai_settings.auto_apply;
         let mut editor = Self {
+            saved_graph: Arc::new(graph.clone()),
             graph,
             overlay,
-            current_path: None,
-            selected: Some(1),
-            selected_nodes: [1].into_iter().collect(),
+            current_path,
+            selected,
+            selected_nodes: selected.into_iter().collect(),
             selected_edge: None,
             pending_connection: None,
             pan_x: 40.0,
@@ -283,7 +309,7 @@ impl Editor {
             menu_search_input,
             recent_menu: Vec::new(),
             _menu_search_subscription: menu_search_subscription,
-            status: "就绪".to_owned(),
+            status: startup_status,
             property_input,
             color_input: cx.new(|cx| InputState::new_singleline(cx)),
             _property_subscription: property_subscription,
@@ -915,6 +941,7 @@ impl Editor {
         stop_runtime(&mut self.runtime);
         self.overlay.set_enabled(false);
         self.graph = Graph::new();
+        self.saved_graph = Arc::new(self.graph.clone());
         self.current_path = None;
         self.selected = Some(1);
         self.selected_edge = None;
@@ -927,6 +954,10 @@ impl Editor {
     }
 
     fn save_graph(&mut self, cx: &mut Context<Self>) {
+        let _ = self.save_graph_with_dialog(cx);
+    }
+
+    fn save_graph_with_dialog(&mut self, cx: &mut Context<Self>) -> bool {
         let path = if let Some(path) = self.current_path.clone() {
             Some(path)
         } else {
@@ -937,7 +968,7 @@ impl Editor {
                 .save_file()
         };
         let Some(path) = path else {
-            return;
+            return false;
         };
         let path = ensure_flow_extension(path);
         match serde_json::to_vec_pretty(&self.graph)
@@ -945,12 +976,19 @@ impl Editor {
             .and_then(|bytes| fs::write(&path, bytes).map_err(|error| error.to_string()))
         {
             Ok(()) => {
+                let _ = crate::app_state::AppState::record_last_graph(&path);
                 self.current_path = Some(path);
+                self.saved_graph = Arc::new(self.graph.clone());
                 self.status = "流程已保存".to_owned();
+                cx.notify();
+                true
             }
-            Err(error) => self.status = format!("保存失败：{error}"),
+            Err(error) => {
+                self.status = format!("保存失败：{error}");
+                cx.notify();
+                false
+            }
         }
-        cx.notify();
     }
 
     fn open_graph(&mut self, cx: &mut Context<Self>) {
@@ -963,18 +1001,15 @@ impl Editor {
         let Some(path) = path else {
             return;
         };
-        let graph = fs::read(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<Graph>(&bytes).map_err(|error| error.to_string())
-            })
-            .and_then(|graph| graph.validate().map(|_| graph));
+        let graph = load_graph_file(&path);
         match graph {
             Ok(graph) => {
                 stop_runtime(&mut self.runtime);
                 self.overlay.set_enabled(false);
                 self.graph = graph;
+                let _ = crate::app_state::AppState::record_last_graph(&path);
                 self.current_path = Some(path);
+                self.saved_graph = Arc::new(self.graph.clone());
                 self.selected = self.graph.nodes.first().map(|node| node.id);
                 self.selected_edge = None;
                 self.pending_connection = None;
@@ -3292,7 +3327,7 @@ impl Editor {
         {
             return;
         }
-        self.process_picker_processes = crate::hack::list_processes();
+        self.process_picker_processes = load_process_picker_entries();
         self.process_picker_node = Some(node_id);
         self.process_picker_open = true;
         self.process_picker_search
@@ -3314,7 +3349,7 @@ impl Editor {
     }
 
     fn refresh_process_picker(&mut self, cx: &mut Context<Self>) {
-        self.process_picker_processes = crate::hack::list_processes();
+        self.process_picker_processes = load_process_picker_entries();
         cx.notify();
     }
 
@@ -5236,10 +5271,10 @@ impl Editor {
         let visible_processes = self
             .process_picker_processes
             .iter()
-            .filter(|process| {
+            .filter(|entry| {
                 query.is_empty()
-                    || process.name.to_ascii_lowercase().contains(&query)
-                    || process.pid.to_string().contains(&query)
+                    || entry.name.to_ascii_lowercase().contains(&query)
+                    || entry.pid.to_string().contains(&query)
             })
             .collect::<Vec<_>>();
         let mut rows = div().w_full().flex().flex_col().gap(px(2.0));
@@ -5256,10 +5291,23 @@ impl Editor {
                     .child("没有匹配的进程"),
             );
         }
-        for process in visible_processes {
-            let name = process.name.clone();
-            let pid = process.pid;
-            let selected = process.name.eq_ignore_ascii_case(&selected_name);
+        for entry in visible_processes {
+            let name = entry.name.clone();
+            let pid = entry.pid;
+            let selected = entry.name.eq_ignore_ascii_case(&selected_name);
+            let icon = entry.icon.clone().map(|image| {
+                img(image)
+                    .id(format!("process-icon-{pid}"))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_none()
+                    .into_any_element()
+            });
+            let initial = name
+                .chars()
+                .next()
+                .map(|character| character.to_uppercase().collect::<String>())
+                .unwrap_or_else(|| "?".to_owned());
             rows = rows.child(
                 div()
                     .id(format!("process-row-{pid}"))
@@ -5278,13 +5326,37 @@ impl Editor {
                     .when(!selected, |row| row.bg(rgb(COLOR_CARD)))
                     .child(
                         div()
-                            .min_w(px(0.0))
                             .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
                             .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11.0))
-                            .text_color(rgb(COLOR_TEXT))
-                            .child(process.name.clone()),
+                            .child(icon.unwrap_or_else(|| {
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(COLOR_ACCENT).opacity(0.22))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(COLOR_ACCENT))
+                                    .child(initial)
+                                    .into_any_element()
+                            }))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(COLOR_TEXT))
+                                    .child(name.clone()),
+                            ),
                     )
                     .child(
                         div()
@@ -5676,11 +5748,43 @@ impl Render for Editor {
     }
 }
 
+fn load_graph_file(path: &PathBuf) -> Result<Graph, String> {
+    fs::read(path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| {
+            serde_json::from_slice::<Graph>(&bytes).map_err(|error| error.to_string())
+        })
+        .and_then(|graph| graph.validate().map(|()| graph))
+}
+
 fn ensure_flow_extension(mut path: PathBuf) -> PathBuf {
     if path.extension().is_none() {
         path.set_extension("hackflow");
     }
     path
+}
+
+fn load_process_picker_entries() -> Vec<ProcessPickerEntry> {
+    crate::hack::list_processes()
+        .into_iter()
+        .map(|process| ProcessPickerEntry {
+            pid: process.pid,
+            name: process.name,
+            icon: process.icon.as_ref().and_then(process_icon_to_render_image),
+        })
+        .collect()
+}
+
+fn process_icon_to_render_image(icon: &ProcessIcon) -> Option<Arc<RenderImage>> {
+    let mut rgba = icon.rgba.clone();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = image::RgbaImage::from_raw(icon.width, icon.height, rgba)?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+        Frame::new(image),
+        1,
+    ))))
 }
 
 fn parameter_row(label: &str, value: &str, zoom: f32) -> AnyElement {

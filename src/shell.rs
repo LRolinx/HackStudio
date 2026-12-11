@@ -26,6 +26,7 @@ pub struct Shell {
     editor: Entity<Editor>,
     kmauto: Option<Entity<KMAutoWorkspace>>,
     overlay_window: AnyWindowHandle,
+    close_confirm_open: bool,
 }
 
 impl Shell {
@@ -40,7 +41,75 @@ impl Shell {
             editor: cx.new(|cx| Editor::new(overlay, window, cx)),
             kmauto: None,
             overlay_window,
+            close_confirm_open: false,
         }
+    }
+
+    fn confirm_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let editor_dirty = self.editor.read(cx).has_unsaved_changes();
+        let kmauto_dirty = self
+            .kmauto
+            .as_ref()
+            .is_some_and(|workspace| workspace.read(cx).has_unsaved_changes());
+        if !editor_dirty && !kmauto_dirty {
+            return true;
+        }
+        if self.close_confirm_open {
+            return false;
+        }
+        self.close_confirm_open = true;
+        let changed = match (editor_dirty, kmauto_dirty) {
+            (true, true) => "透视画布和 KMAuto",
+            (true, false) => "透视画布",
+            (false, true) => "KMAuto",
+            (false, false) => unreachable!(),
+        };
+        let window_handle = window.window_handle();
+        let overlay_window = self.overlay_window;
+        let dialog = rfd::AsyncMessageDialog::new()
+            .set_parent(window)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title("未保存的更改")
+            .set_description(format!(
+                "{changed} 中有未保存的修改。\n是：保存并退出；否：放弃修改；取消：返回编辑。"
+            ))
+            .set_buttons(rfd::MessageButtons::YesNoCancel);
+        cx.spawn(async move |this, cx| {
+            let result = dialog.show().await;
+            let should_close = match result {
+                rfd::MessageDialogResult::Yes => this
+                    .update(cx, |this, cx| {
+                        let editor_saved = !this.editor.read(cx).has_unsaved_changes()
+                            || this
+                                .editor
+                                .update(cx, |editor, cx| editor.save_for_close(cx));
+                        if !editor_saved {
+                            return false;
+                        }
+                        this.kmauto.as_ref().is_none_or(|workspace| {
+                            !workspace.read(cx).has_unsaved_changes()
+                                || workspace
+                                    .update(cx, |workspace, cx| workspace.save_for_close(cx))
+                        })
+                    })
+                    .unwrap_or(false),
+                rfd::MessageDialogResult::No => true,
+                rfd::MessageDialogResult::Cancel
+                | rfd::MessageDialogResult::Ok
+                | rfd::MessageDialogResult::Custom(_) => false,
+            };
+            if should_close {
+                let _ = overlay_window.update(cx, |_, window, _| window.remove_window());
+                let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+            } else {
+                let _ = this.update(cx, |this, cx| {
+                    this.close_confirm_open = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        false
     }
 
     fn ensure_kmauto(
@@ -129,11 +198,17 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let overlay_window = self.overlay_window;
-        window.on_window_should_close(cx, move |_, app| {
-            let _ = overlay_window.update(app, |_, window, _| {
-                window.remove_window();
-            });
-            true
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, app| {
+            let should_close = shell
+                .update(app, |this, cx| this.confirm_close(window, cx))
+                .unwrap_or(false);
+            if should_close {
+                let _ = overlay_window.update(app, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            should_close
         });
         let page = match self.page {
             Page::HackCanvas => self.editor.clone().into_any_element(),
