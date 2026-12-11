@@ -1,10 +1,14 @@
 #![allow(dead_code, non_snake_case)]
 
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions, create_dir_all, remove_file};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{CloseHandle, LPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -564,6 +568,34 @@ const MATRIX_BYTES: usize = std::mem::size_of::<f32>() * 16;
 const MATRIX_SCAN_CHUNK: usize = 64 * 1024;
 const MATRIX_SCAN_OVERLAP: usize = MATRIX_BYTES - 4;
 const MATRIX_SCAN_LIMIT: usize = 256 * 1024 * 1024;
+const UNKNOWN_FLOAT_SCAN_CHUNK: usize = 1024 * 1024;
+static UNKNOWN_FLOAT_SCAN_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct UnknownFloatRegion {
+    base: usize,
+    length: usize,
+    snapshot_offset: u64,
+    active: Option<Vec<u64>>,
+}
+
+pub struct UnknownFloatScan {
+    pid: u32,
+    handle: HANDLE,
+    regions: Vec<UnknownFloatRegion>,
+    candidate_count: usize,
+    snapshot: Option<File>,
+    snapshot_path: PathBuf,
+}
+
+impl Drop for UnknownFloatScan {
+    fn drop(&mut self) {
+        self.snapshot.take();
+        let _ = remove_file(&self.snapshot_path);
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
 
 fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Result<Vec<u8>, String> {
     if size == 0 {
@@ -585,6 +617,428 @@ fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Result<Vec
         return Err(format!("读取不完整: {bytes_read}/{size} 字节"));
     }
     Ok(buffer)
+}
+
+fn create_unknown_float_snapshot(pid: u32) -> Result<(File, PathBuf), String> {
+    let directory = PathBuf::from(r"D:\.Temp\HackStudio");
+    create_dir_all(&directory).map_err(|error| format!("创建矩阵扫描临时目录失败：{error}"))?;
+    for _ in 0..100 {
+        let id = UNKNOWN_FLOAT_SCAN_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("matrix-unknown-{pid}-{id}.bin"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("创建矩阵扫描快照失败：{error}")),
+        }
+    }
+    Err("无法分配矩阵扫描快照文件".to_owned())
+}
+
+fn full_float_mask(float_count: usize) -> Vec<u64> {
+    let mut mask = vec![u64::MAX; float_count.div_ceil(64)];
+    let remaining = float_count % 64;
+    if remaining != 0 {
+        if let Some(last) = mask.last_mut() {
+            *last = (1u64 << remaining) - 1;
+        }
+    }
+    mask
+}
+
+fn float_mask_contains(mask: &[u64], index: usize) -> bool {
+    mask.get(index / 64)
+        .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+}
+
+fn float_mask_set(mask: &mut [u64], index: usize) {
+    if let Some(word) = mask.get_mut(index / 64) {
+        *word |= 1u64 << (index % 64);
+    }
+}
+
+fn float_mask_clear_range(mask: &mut [u64], start: usize, count: usize) {
+    for index in start..start.saturating_add(count) {
+        if let Some(word) = mask.get_mut(index / 64) {
+            *word &= !(1u64 << (index % 64));
+        }
+    }
+}
+
+fn float_mask_range_has_values(mask: &[u64], start: usize, count: usize) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let end = start.saturating_add(count);
+    let first_word = start / 64;
+    let last_word = end.saturating_sub(1) / 64;
+    (first_word..=last_word).any(|index| mask.get(index).is_some_and(|word| *word != 0))
+}
+
+fn float_mask_count(mask: &[u64]) -> usize {
+    mask.iter().map(|word| word.count_ones() as usize).sum()
+}
+
+impl UnknownFloatScan {
+    pub fn scan(pid: u32, mut report_count: impl FnMut(usize)) -> Result<Self, String> {
+        let handle =
+            HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+        let (mut snapshot, snapshot_path) = match create_unknown_float_snapshot(pid) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(error);
+            }
+        };
+
+        let result = (|| {
+            let mut regions = Vec::new();
+            let mut candidate_count = 0usize;
+            let mut snapshot_offset = 0u64;
+            let mut scanned_bytes = 0usize;
+            let mut next_report = 64 * 1024 * 1024;
+            let mut cursor = 0x10000usize;
+
+            loop {
+                let mut info = MEMORY_BASIC_INFORMATION::default();
+                let queried = unsafe {
+                    VirtualQueryEx(
+                        handle,
+                        Some(cursor as *const _),
+                        &mut info,
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    )
+                };
+                if queried == 0 {
+                    break;
+                }
+
+                let region_base = info.BaseAddress as usize;
+                let region_end = region_base.saturating_add(info.RegionSize);
+                if info.State == MEM_COMMIT && readable_protection(info.Protect.0) {
+                    let mut address = cursor.max(region_base);
+                    let misalignment = address % 4;
+                    if misalignment != 0 {
+                        address = address.saturating_add(4 - misalignment);
+                    }
+                    while address.saturating_add(4) <= region_end {
+                        let available = region_end.saturating_sub(address);
+                        let length = available.min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
+                        if length < 4 {
+                            break;
+                        }
+                        if let Ok(bytes) = read_process_bytes(handle, address, length) {
+                            regions
+                                .try_reserve(1)
+                                .map_err(|error| format!("未知初始值扫描占用过多内存：{error}"))?;
+                            snapshot
+                                .write_all(&bytes)
+                                .map_err(|error| format!("保存浮点地址快照失败：{error}"))?;
+                            regions.push(UnknownFloatRegion {
+                                base: address,
+                                length,
+                                snapshot_offset,
+                                active: None,
+                            });
+                            snapshot_offset = snapshot_offset
+                                .checked_add(length as u64)
+                                .ok_or_else(|| "浮点地址快照过大".to_owned())?;
+                            candidate_count = candidate_count.saturating_add(length / 4);
+                        }
+                        address = address.saturating_add(length);
+                        scanned_bytes = scanned_bytes.saturating_add(length);
+                        if scanned_bytes >= next_report {
+                            report_count(candidate_count);
+                            next_report = scanned_bytes.saturating_add(64 * 1024 * 1024);
+                        }
+                    }
+                }
+                if region_end <= cursor {
+                    break;
+                }
+                cursor = region_end;
+            }
+
+            snapshot
+                .flush()
+                .map_err(|error| format!("写入浮点地址快照失败：{error}"))?;
+            if candidate_count == 0 {
+                return Err("进程中没有可扫描的浮点地址".to_owned());
+            }
+            report_count(candidate_count);
+            Ok((regions, candidate_count))
+        })();
+
+        match result {
+            Ok((regions, candidate_count)) => Ok(Self {
+                pid,
+                handle,
+                regions,
+                candidate_count,
+                snapshot: Some(snapshot),
+                snapshot_path,
+            }),
+            Err(error) => {
+                drop(snapshot);
+                let _ = remove_file(snapshot_path);
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn candidate_count(&self) -> usize {
+        self.candidate_count
+    }
+
+    pub fn snapshot_current_values(&mut self) -> Result<usize, String> {
+        self.refresh_active_snapshot()?;
+        Ok(self.candidate_count)
+    }
+
+    fn refresh_active_snapshot(&mut self) -> Result<(), String> {
+        let handle = self.handle;
+        let snapshot = self
+            .snapshot
+            .as_mut()
+            .ok_or_else(|| "浮点地址快照已关闭".to_owned())?;
+        let mut active_count = 0usize;
+
+        for region in &mut self.regions {
+            let float_count = region.length / 4;
+            let mut active = region
+                .active
+                .take()
+                .unwrap_or_else(|| full_float_mask(float_count));
+            for chunk_start in (0..region.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
+                let length = (region.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
+                let first_float = chunk_start / 4;
+                let float_count = length / 4;
+                if !float_mask_range_has_values(&active, first_float, float_count) {
+                    continue;
+                }
+                let Ok(bytes) = read_process_bytes(handle, region.base + chunk_start, length)
+                else {
+                    float_mask_clear_range(&mut active, first_float, float_count);
+                    continue;
+                };
+                let offset = region.snapshot_offset + chunk_start as u64;
+                snapshot
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| snapshot.write_all(&bytes))
+                    .map_err(|error| format!("更新浮点地址快照失败：{error}"))?;
+            }
+            active_count = active_count.saturating_add(float_mask_count(&active));
+            region.active = Some(active);
+        }
+
+        self.candidate_count = active_count;
+        if active_count == 0 {
+            return Err("没有可继续筛选的浮点地址".to_owned());
+        }
+        Ok(())
+    }
+
+    fn filter_values(&mut self, sample_ms: u64, retain_changed: bool) -> Result<usize, String> {
+        if self.candidate_count == 0 {
+            return Err("没有候选浮点地址".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(sample_ms));
+
+        let handle = self.handle;
+        let snapshot = self
+            .snapshot
+            .as_mut()
+            .ok_or_else(|| "浮点地址快照已关闭".to_owned())?;
+        let mut active_count = 0usize;
+
+        for region in &mut self.regions {
+            let float_count = region.length / 4;
+            let active = region
+                .active
+                .take()
+                .unwrap_or_else(|| full_float_mask(float_count));
+            let mut next_active = vec![0u64; active.len()];
+            for chunk_start in (0..region.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
+                let length = (region.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
+                let first_float = chunk_start / 4;
+                let chunk_float_count = length / 4;
+                if !float_mask_range_has_values(&active, first_float, chunk_float_count) {
+                    continue;
+                }
+
+                let mut before = vec![0u8; length];
+                let offset = region.snapshot_offset + chunk_start as u64;
+                snapshot
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| snapshot.read_exact(&mut before))
+                    .map_err(|error| format!("读取浮点地址快照失败：{error}"))?;
+                let Ok(current) = read_process_bytes(handle, region.base + chunk_start, length)
+                else {
+                    continue;
+                };
+                for index in 0..chunk_float_count {
+                    let float_index = first_float + index;
+                    if !float_mask_contains(&active, float_index) {
+                        continue;
+                    }
+                    let byte_index = index * 4;
+                    let changed =
+                        before[byte_index..byte_index + 4] != current[byte_index..byte_index + 4];
+                    if changed == retain_changed {
+                        float_mask_set(&mut next_active, float_index);
+                    }
+                }
+                snapshot
+                    .seek(SeekFrom::Start(offset))
+                    .and_then(|_| snapshot.write_all(&current))
+                    .map_err(|error| format!("更新浮点地址快照失败：{error}"))?;
+            }
+            active_count = active_count.saturating_add(float_mask_count(&next_active));
+            region.active = Some(next_active);
+        }
+        snapshot
+            .flush()
+            .map_err(|error| format!("写入浮点地址快照失败：{error}"))?;
+        self.candidate_count = active_count;
+        if active_count == 0 {
+            return Err(if retain_changed {
+                "转动视角后没有浮点地址发生变化".to_owned()
+            } else {
+                "停止转动后没有保持不变的浮点地址".to_owned()
+            });
+        }
+        Ok(active_count)
+    }
+
+    pub fn filter_changed_values(&mut self, sample_ms: u64) -> Result<usize, String> {
+        self.filter_values(sample_ms, true)
+    }
+
+    pub fn filter_unchanged_values(&mut self, sample_ms: u64) -> Result<usize, String> {
+        self.filter_values(sample_ms, false)
+    }
+
+    fn read_matrix_snapshot(&mut self, address: usize) -> Option<Vec<u8>> {
+        let index = self
+            .regions
+            .partition_point(|region| region.base <= address)
+            .checked_sub(1)?;
+        let region = self.regions.get(index)?;
+        let relative = address.checked_sub(region.base)?;
+        if relative.checked_add(MATRIX_BYTES)? <= region.length {
+            let file_offset = region.snapshot_offset.checked_add(relative as u64)?;
+            let mut bytes = vec![0u8; MATRIX_BYTES];
+            let snapshot = self.snapshot.as_mut()?;
+            snapshot.seek(SeekFrom::Start(file_offset)).ok()?;
+            snapshot.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        } else {
+            read_process_bytes(self.handle, address, MATRIX_BYTES).ok()
+        }
+    }
+
+    pub fn matrix_candidates(
+        &mut self,
+        player_position: [f32; 3],
+    ) -> Result<Vec<MatrixCandidate>, String> {
+        const MATRIX_FLOAT_ADDRESS_LIMIT: usize = 10_000;
+        if self.candidate_count == 0 {
+            return Err("没有候选浮点地址".to_owned());
+        }
+        if self.candidate_count > MATRIX_FLOAT_ADDRESS_LIMIT {
+            return Err(format!(
+                "浮点地址仍有 {} 个，尚未降到 {} 个以内",
+                self.candidate_count, MATRIX_FLOAT_ADDRESS_LIMIT
+            ));
+        }
+
+        let mut active_addresses = Vec::with_capacity(self.candidate_count);
+        for region in &self.regions {
+            let float_count = region.length / 4;
+            for index in 0..float_count {
+                let active = region
+                    .active
+                    .as_ref()
+                    .is_none_or(|mask| float_mask_contains(mask, index));
+                if active {
+                    active_addresses.push(region.base + index * 4);
+                }
+            }
+        }
+
+        let mut possible_bases = HashSet::with_capacity(active_addresses.len().saturating_mul(8));
+        for address in active_addresses {
+            for float_index in 0..16usize {
+                if let Some(base) = address.checked_sub(float_index * 4) {
+                    possible_bases.insert(base);
+                }
+            }
+        }
+        let mut possible_bases = possible_bases.into_iter().collect::<Vec<_>>();
+        possible_bases.sort_unstable();
+        let modules = enumerate_modules(self.pid);
+        let mut candidates = Vec::new();
+        for address in possible_bases {
+            let Some(bytes) = self.read_matrix_snapshot(address) else {
+                continue;
+            };
+            let Some(matrix) = matrix_values(&bytes) else {
+                continue;
+            };
+            let Some(score) = view_matrix_score(&matrix) else {
+                continue;
+            };
+            let camera_error = matrix_camera_error(&matrix, player_position);
+            if camera_error > 5.0 {
+                continue;
+            }
+            let module = modules.iter().find(|module| {
+                address >= module.base
+                    && address.saturating_add(MATRIX_BYTES)
+                        <= module.base.saturating_add(module.size)
+            });
+            let (module_name, module_base) = module
+                .map(|module| (module.name.clone(), module.base))
+                .unwrap_or_else(|| ("进程内存".to_owned(), address));
+            candidates.push(MatrixCandidate {
+                module: module_name,
+                module_offset: address.saturating_sub(module_base),
+                absolute_base: address,
+                offsets: Vec::new(),
+                matrix_address: address,
+                score,
+                camera_error: Some(camera_error),
+            });
+        }
+        candidates.sort_by(|left, right| {
+            left.camera_error
+                .unwrap_or(f32::INFINITY)
+                .total_cmp(&right.camera_error.unwrap_or(f32::INFINITY))
+                .then_with(|| left.score.total_cmp(&right.score))
+        });
+        candidates.dedup_by_key(|candidate| candidate.matrix_address);
+        if candidates.is_empty() {
+            return Err("浮点地址筛选后没有找到符合玩家坐标的 4×4 矩阵".to_owned());
+        }
+        if candidates.len() > MATRIX_FLOAT_ADDRESS_LIMIT {
+            return Err(format!(
+                "浮点地址只剩 {} 个，但组合出 {} 个矩阵地址，超过验证上限 {}",
+                self.candidate_count,
+                candidates.len(),
+                MATRIX_FLOAT_ADDRESS_LIMIT
+            ));
+        }
+        Ok(candidates)
+    }
 }
 
 fn matrix_values(bytes: &[u8]) -> Option<[f32; 16]> {
