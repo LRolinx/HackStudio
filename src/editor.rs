@@ -2569,14 +2569,28 @@ impl Editor {
                             .child("按输出 1、2、3…从上到下依次执行"),
                     )
                     .child(
-                        button(
-                            format!("loop-dispatch-add-{}", node.id),
-                            format!("添加输出 · {outputs}"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.add_loop_dispatch_output(detail_node_id, cx);
-                            cx.stop_propagation();
-                        })),
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                button(
+                                    format!("loop-dispatch-add-{}", node.id),
+                                    format!("添加输出 · {outputs}"),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.add_loop_dispatch_output(detail_node_id, cx);
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(format!("loop-dispatch-remove-{}", node.id), "减少输出")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_loop_dispatch_output(detail_node_id, cx);
+                                        cx.stop_propagation();
+                                    })),
+                            ),
                     );
             }
             NodeKind::Process { name, .. } => {
@@ -2605,14 +2619,28 @@ impl Editor {
                             .child("把输入句柄分发到多个句柄输出"),
                     )
                     .child(
-                        button(
-                            format!("handle-dispatch-add-{}", node.id),
-                            format!("添加句柄 · {outputs}"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.add_handle_dispatch_output(detail_node_id, cx);
-                            cx.stop_propagation();
-                        })),
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                button(
+                                    format!("handle-dispatch-add-{}", node.id),
+                                    format!("添加句柄 · {outputs}"),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.add_handle_dispatch_output(detail_node_id, cx);
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(format!("handle-dispatch-remove-{}", node.id), "减少句柄")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_handle_dispatch_output(detail_node_id, cx);
+                                        cx.stop_propagation();
+                                    })),
+                            ),
                     );
             }
             NodeKind::Module { module } => {
@@ -3664,6 +3692,98 @@ impl Editor {
         };
         *outputs = outputs.saturating_add(1);
         self.status = format!("句柄分发输出已增加到 {}", *outputs);
+        self.sync_runtime_graph();
+        cx.notify();
+    }
+
+    fn remove_loop_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(outputs) = self.graph.node(id).and_then(|node| match node.kind {
+            NodeKind::LoopDispatch { outputs } => Some(outputs),
+            _ => None,
+        }) else {
+            return;
+        };
+        if outputs <= 1 {
+            self.status = "循环分发至少保留 1 个输出".to_owned();
+            cx.notify();
+            return;
+        }
+        let last_output = if outputs == 2 {
+            "next_2".to_owned()
+        } else {
+            format!("next_{outputs}")
+        };
+        if self
+            .graph
+            .edges
+            .iter()
+            .any(|edge| edge.from == id && edge.output == last_output)
+        {
+            self.status = "最后一个输出仍有连线，请先删除该连线".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(NodeKind::LoopDispatch { outputs: count }) =
+            self.graph.node_mut(id).map(|node| &mut node.kind)
+        else {
+            return;
+        };
+        *count -= 1;
+        let remaining = *count;
+        if self
+            .pending_connection
+            .as_ref()
+            .is_some_and(|(from, output)| *from == id && output == &last_output)
+        {
+            self.pending_connection = None;
+        }
+        self.status = format!("循环分发输出已减少到 {remaining}");
+        self.sync_runtime_graph();
+        cx.notify();
+    }
+
+    fn remove_handle_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(outputs) = self.graph.node(id).and_then(|node| match node.kind {
+            NodeKind::HandleDispatch { outputs } => Some(outputs),
+            _ => None,
+        }) else {
+            return;
+        };
+        if outputs <= 1 {
+            self.status = "句柄分发至少保留 1 个输出".to_owned();
+            cx.notify();
+            return;
+        }
+        let last_output = if outputs == 2 {
+            "process_2".to_owned()
+        } else {
+            format!("process_{outputs}")
+        };
+        if self
+            .graph
+            .edges
+            .iter()
+            .any(|edge| edge.from == id && edge.output == last_output)
+        {
+            self.status = "最后一个句柄输出仍有连线，请先删除该连线".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(NodeKind::HandleDispatch { outputs: count }) =
+            self.graph.node_mut(id).map(|node| &mut node.kind)
+        else {
+            return;
+        };
+        *count -= 1;
+        let remaining = *count;
+        if self
+            .pending_connection
+            .as_ref()
+            .is_some_and(|(from, output)| *from == id && output == &last_output)
+        {
+            self.pending_connection = None;
+        }
+        self.status = format!("句柄分发输出已减少到 {remaining}");
         self.sync_runtime_graph();
         cx.notify();
     }

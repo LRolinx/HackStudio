@@ -704,9 +704,9 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 可用节点类型（kind）与 props：\n\
 - start：开始节点，无 props。\n\
 - loop：持续循环控制节点，无 props。输入 flow；输出 next，不放多个分支。\n\
-- loop_dispatch：循环分发 {\"outputs\":4}。输入 flow；按输出 1、2、3…依次执行各分支。\n\
+- loop_dispatch：循环分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 flow；按输出 1、2、3…依次执行各分支。\n\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
-- handle_dispatch：句柄分发 {\"outputs\":4}。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
+- handle_dispatch：句柄分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
