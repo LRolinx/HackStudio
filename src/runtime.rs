@@ -1,6 +1,6 @@
 use crate::hack;
 use crate::model::{Graph, NodeKind, ValueType};
-use crate::overlay::{OverlayShape, SharedOverlay};
+use crate::overlay::{OverlayShape, SharedOverlay, parse_curve_points, sample_catmull_rom};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
@@ -115,12 +115,7 @@ impl RuntimeEvaluator<'_> {
             .graph
             .nodes
             .iter()
-            .filter(|node| {
-                matches!(
-                    node.kind,
-                    NodeKind::BoxOverlay { .. } | NodeKind::Crosshair { .. }
-                )
-            })
+            .filter(|node| node.kind.is_overlay())
             .map(|node| node.id)
             .collect::<Vec<_>>();
         for id in overlay_nodes {
@@ -274,6 +269,104 @@ impl RuntimeEvaluator<'_> {
                 self.shapes.push(OverlayShape::Crosshair { size, color });
                 None
             }
+            NodeKind::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                self.shapes.push(OverlayShape::FillRect {
+                    x: x.clamp(0.0, 100.0),
+                    y: y.clamp(0.0, 100.0),
+                    width: width.clamp(0.1, 100.0),
+                    height: height.clamp(0.1, 100.0),
+                    color,
+                });
+                None
+            }
+            NodeKind::LineOverlay {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => {
+                self.shapes.push(OverlayShape::Line {
+                    x1: x1.clamp(0.0, 100.0),
+                    y1: y1.clamp(0.0, 100.0),
+                    x2: x2.clamp(0.0, 100.0),
+                    y2: y2.clamp(0.0, 100.0),
+                    thickness: thickness.clamp(0.5, 64.0),
+                    color,
+                });
+                None
+            }
+            NodeKind::CurveOverlay {
+                points,
+                thickness,
+                color,
+            } => {
+                let control_points = parse_curve_points(&points)
+                    .map_err(|error| format!("节点 {id} 的曲线无效：{error}"))?;
+                self.shapes.push(OverlayShape::Curve {
+                    points: sample_catmull_rom(&control_points),
+                    thickness: thickness.clamp(0.5, 64.0),
+                    color,
+                });
+                None
+            }
+            NodeKind::CircleOverlay {
+                x,
+                y,
+                radius,
+                filled,
+                color,
+            } => {
+                self.shapes.push(OverlayShape::Circle {
+                    x: x.clamp(0.0, 100.0),
+                    y: y.clamp(0.0, 100.0),
+                    radius: radius.clamp(0.5, 100.0),
+                    filled,
+                    color,
+                });
+                None
+            }
+            NodeKind::TextOverlay {
+                x,
+                y,
+                size,
+                text,
+                color,
+            } => {
+                self.shapes.push(OverlayShape::Text {
+                    x: x.clamp(0.0, 100.0),
+                    y: y.clamp(0.0, 100.0),
+                    size: size.clamp(6.0, 256.0),
+                    text,
+                    color,
+                });
+                None
+            }
+            NodeKind::ImageOverlay {
+                x,
+                y,
+                width,
+                height,
+                path,
+                alpha,
+            } => {
+                self.shapes.push(OverlayShape::Image {
+                    x: x.clamp(0.0, 100.0),
+                    y: y.clamp(0.0, 100.0),
+                    width: width.clamp(0.1, 100.0),
+                    height: height.clamp(0.1, 100.0),
+                    path,
+                    alpha: alpha.clamp(0.0, 100.0),
+                });
+                None
+            }
         };
         self.evaluating.remove(&id);
         if let Some(value) = &result {
@@ -403,5 +496,120 @@ mod tests {
         runtime.stop();
         assert!(!runtime.is_running());
         assert_eq!(runtime.status(), "已停止");
+    }
+
+    fn evaluator_for<'a>(graph: &'a Graph, cache: &'a mut RuntimeCache) -> RuntimeEvaluator<'a> {
+        RuntimeEvaluator {
+            graph,
+            cache,
+            values: HashMap::new(),
+            evaluating: HashSet::new(),
+            written: HashSet::new(),
+            shapes: Vec::new(),
+        }
+    }
+
+    fn drawing_graph() -> Graph {
+        let mut graph = Graph::new();
+        for kind in [
+            NodeKind::FillRect {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+                color: 0x80E8C46A,
+            },
+            NodeKind::LineOverlay {
+                x1: 5.0,
+                y1: 6.0,
+                x2: 7.0,
+                y2: 8.0,
+                thickness: 3.0,
+                color: 0xE8B65A,
+            },
+            NodeKind::CurveOverlay {
+                points: "10,80;30,20;70,20;90,80".to_owned(),
+                thickness: 2.0,
+                color: 0xE8A85A,
+            },
+            NodeKind::CircleOverlay {
+                x: 50.0,
+                y: 50.0,
+                radius: 12.0,
+                filled: false,
+                color: 0xE8D06A,
+            },
+            NodeKind::TextOverlay {
+                x: 30.0,
+                y: 40.0,
+                size: 22.0,
+                text: "目标".to_owned(),
+                color: 0xE0A6FF,
+            },
+            NodeKind::ImageOverlay {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                path: "C:/img.png".to_owned(),
+                alpha: 60.0,
+            },
+        ] {
+            graph.add_node(kind, 0.0, 0.0);
+        }
+        graph
+    }
+
+    #[test]
+    fn drawing_nodes_are_evaluated_into_overlay_shapes() {
+        let graph = drawing_graph();
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        let shapes = evaluator.frame().unwrap();
+        assert_eq!(shapes.len(), 6);
+        assert!(matches!(
+            shapes.get(0),
+            Some(OverlayShape::FillRect { .. })
+        ));
+        assert!(matches!(shapes.get(1), Some(OverlayShape::Line { .. })));
+        match &shapes[2] {
+            OverlayShape::Curve { points, .. } => {
+                assert_eq!(
+                    points.len(),
+                    3 * crate::overlay::CURVE_SAMPLES_PER_SEGMENT + 1
+                );
+            }
+            other => panic!("第三个形状应为曲线，实际为 {other:?}"),
+        }
+        assert!(matches!(
+            shapes.get(3),
+            Some(OverlayShape::Circle { .. })
+        ));
+        assert!(matches!(shapes.get(4), Some(OverlayShape::Text { .. })));
+        assert!(matches!(shapes.get(5), Some(OverlayShape::Image { .. })));
+    }
+
+    #[test]
+    fn invalid_curve_returns_an_error_instead_of_panicking() {
+        let mut graph = Graph::new();
+        graph.add_node(
+            NodeKind::CurveOverlay {
+                points: "10,20".to_owned(),
+                thickness: 2.0,
+                color: 0xE8A85A,
+            },
+            0.0,
+            0.0,
+        );
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        let error = evaluator.frame().unwrap_err();
+        assert!(error.contains("曲线无效"), "错误信息：{error}");
     }
 }

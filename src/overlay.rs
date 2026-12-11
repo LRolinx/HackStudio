@@ -1,13 +1,20 @@
-use crate::model::{Graph, NodeKind};
+use crate::model::{Graph, NodeKind, color_to_rgba};
 use gpui::{
-    Bounds, Context, IntoElement, ParentElement, Pixels, Render, Styled, Window, canvas, div, fill,
-    point, size,
+    AnyElement, Bounds, Context, IntoElement, ParentElement, PathBuilder, Pixels, Render, Styled,
+    Window, canvas, div, fill, img, point, px, relative, rgba, size,
 };
+use std::path::PathBuf;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicIsize, AtomicU64, Ordering},
 };
 use std::time::Duration;
+
+/// 曲线最多保留的控制点数量，避免异常输入产生海量采样。
+pub const CURVE_MAX_POINTS: usize = 32;
+/// 曲线每两个控制点之间的 Catmull-Rom 采样段数。
+pub const CURVE_SAMPLES_PER_SEGMENT: usize = 16;
+const CIRCLE_SEGMENTS: usize = 48;
 
 #[derive(Clone, Debug)]
 pub enum OverlayShape {
@@ -22,6 +29,140 @@ pub enum OverlayShape {
         size: f32,
         color: u32,
     },
+    FillRect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: u32,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        thickness: f32,
+        color: u32,
+    },
+    Curve {
+        points: Vec<(f32, f32)>,
+        thickness: f32,
+        color: u32,
+    },
+    Circle {
+        x: f32,
+        y: f32,
+        radius: f32,
+        filled: bool,
+        color: u32,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        size: f32,
+        text: String,
+        color: u32,
+    },
+    Image {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        path: String,
+        alpha: f32,
+    },
+}
+
+/// 解析 `"x1,y1;x2,y2;..."` 形式的百分比坐标（至少 2 个点，最多 [`CURVE_MAX_POINTS`] 个）。
+pub fn parse_curve_points(text: &str) -> Result<Vec<(f32, f32)>, String> {
+    let mut points = Vec::new();
+    for part in text.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut coords = part.split(',');
+        let raw_x = coords.next().unwrap_or_default().trim();
+        let raw_y = coords
+            .next()
+            .ok_or_else(|| format!("曲线点缺少 Y 坐标：{part}"))?
+            .trim();
+        if coords.next().is_some() {
+            return Err(format!("曲线点格式错误：{part}"));
+        }
+        let x = raw_x
+            .parse::<f32>()
+            .map_err(|_| format!("曲线点 X 坐标无效：{part}"))?;
+        let y = raw_y
+            .parse::<f32>()
+            .map_err(|_| format!("曲线点 Y 坐标无效：{part}"))?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(format!("曲线点坐标无效：{part}"));
+        }
+        points.push((x.clamp(0.0, 100.0), y.clamp(0.0, 100.0)));
+        if points.len() >= CURVE_MAX_POINTS {
+            break;
+        }
+    }
+    if points.len() < 2 {
+        return Err("曲线至少需要 2 个点".to_owned());
+    }
+    Ok(points)
+}
+
+/// 对控制点做 Catmull-Rom 平滑采样；2 个点直接返回折线端点。
+pub fn sample_catmull_rom(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    if points.len() == 2 {
+        return points.to_vec();
+    }
+    let mut sampled =
+        Vec::with_capacity((points.len() - 1) * CURVE_SAMPLES_PER_SEGMENT + 1);
+    for index in 0..points.len() - 1 {
+        let p0 = if index == 0 {
+            points[index]
+        } else {
+            points[index - 1]
+        };
+        let p1 = points[index];
+        let p2 = points[index + 1];
+        let p3 = if index + 2 < points.len() {
+            points[index + 2]
+        } else {
+            points[index + 1]
+        };
+        for step in 0..CURVE_SAMPLES_PER_SEGMENT {
+            let t = step as f32 / CURVE_SAMPLES_PER_SEGMENT as f32;
+            sampled.push(catmull_rom_point(p0, p1, p2, p3, t));
+        }
+    }
+    if let Some(last) = points.last() {
+        sampled.push(*last);
+    }
+    sampled
+}
+
+fn catmull_rom_point(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let interpolate = |a: f32, b: f32, c: f32, d: f32| {
+        0.5 * (2.0 * b
+            + (-a + c) * t
+            + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+            + (-a + 3.0 * b - 3.0 * c + d) * t3)
+    };
+    (
+        interpolate(p0.0, p1.0, p2.0, p3.0).clamp(0.0, 100.0),
+        interpolate(p0.1, p1.1, p2.1, p3.1).clamp(0.0, 100.0),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -117,7 +258,7 @@ fn overlay_shapes(graph: &Graph) -> Vec<OverlayShape> {
     graph
         .nodes
         .iter()
-        .filter_map(|node| match node.kind {
+        .filter_map(|node| match &node.kind {
             NodeKind::BoxOverlay {
                 x,
                 y,
@@ -125,13 +266,97 @@ fn overlay_shapes(graph: &Graph) -> Vec<OverlayShape> {
                 height,
                 color,
             } => Some(OverlayShape::Box {
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+                color: *color,
+            }),
+            NodeKind::Crosshair { size, color } => Some(OverlayShape::Crosshair {
+                size: *size,
+                color: *color,
+            }),
+            NodeKind::FillRect {
                 x,
                 y,
                 width,
                 height,
                 color,
+            } => Some(OverlayShape::FillRect {
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+                color: *color,
             }),
-            NodeKind::Crosshair { size, color } => Some(OverlayShape::Crosshair { size, color }),
+            NodeKind::LineOverlay {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => Some(OverlayShape::Line {
+                x1: *x1,
+                y1: *y1,
+                x2: *x2,
+                y2: *y2,
+                thickness: *thickness,
+                color: *color,
+            }),
+            NodeKind::CurveOverlay {
+                points,
+                thickness,
+                color,
+            } => {
+                let control_points = parse_curve_points(points).ok()?;
+                Some(OverlayShape::Curve {
+                    points: sample_catmull_rom(&control_points),
+                    thickness: *thickness,
+                    color: *color,
+                })
+            }
+            NodeKind::CircleOverlay {
+                x,
+                y,
+                radius,
+                filled,
+                color,
+            } => Some(OverlayShape::Circle {
+                x: *x,
+                y: *y,
+                radius: *radius,
+                filled: *filled,
+                color: *color,
+            }),
+            NodeKind::TextOverlay {
+                x,
+                y,
+                size: font_size,
+                text,
+                color,
+            } => Some(OverlayShape::Text {
+                x: *x,
+                y: *y,
+                size: *font_size,
+                text: text.clone(),
+                color: *color,
+            }),
+            NodeKind::ImageOverlay {
+                x,
+                y,
+                width,
+                height,
+                path,
+                alpha,
+            } => Some(OverlayShape::Image {
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+                path: path.clone(),
+                alpha: *alpha,
+            }),
             _ => None,
         })
         .collect()
@@ -183,15 +408,72 @@ impl Render for OverlayView {
             Vec::new()
         };
 
-        div().size_full().child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    paint_overlay(bounds, &shapes, window);
-                },
+        // 文字与图片用绝对定位的子元素渲染（百分比相对整块叠加层），
+        // 几何图形仍走 canvas 的 paint_overlay。
+        let mut extras: Vec<AnyElement> = Vec::new();
+        for shape in &shapes {
+            match shape {
+                OverlayShape::Text {
+                    x,
+                    y,
+                    size: font_size,
+                    text,
+                    color,
+                } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    extras.push(
+                        div()
+                            .absolute()
+                            .left(relative(*x / 100.0))
+                            .top(relative(*y / 100.0))
+                            .text_size(px(*font_size))
+                            .text_color(rgba(color_to_rgba(*color)))
+                            .child(text.clone())
+                            .into_any_element(),
+                    );
+                }
+                OverlayShape::Image {
+                    x,
+                    y,
+                    width,
+                    height,
+                    path,
+                    alpha,
+                } => {
+                    if path.trim().is_empty() {
+                        continue;
+                    }
+                    // 图片加载失败由 gpui 的 img 元素自行兜底，不会 panic。
+                    extras.push(
+                        img(PathBuf::from(path))
+                            .absolute()
+                            .left(relative(*x / 100.0))
+                            .top(relative(*y / 100.0))
+                            .w(relative(*width / 100.0))
+                            .h(relative(*height / 100.0))
+                            .opacity((*alpha / 100.0).clamp(0.0, 1.0))
+                            .into_any_element(),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let paint_shapes = shapes;
+        div()
+            .size_full()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        paint_overlay(bounds, &paint_shapes, window);
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
+            .children(extras)
     }
 }
 
@@ -237,8 +519,75 @@ fn paint_overlay(bounds: Bounds<Pixels>, shapes: &[OverlayShape], window: &mut W
                     window,
                 );
             }
+            OverlayShape::FillRect {
+                x,
+                y,
+                width: rect_width,
+                height: rect_height,
+                color,
+            } => {
+                let left = origin_x + width * (*x / 100.0).clamp(0.0, 1.0);
+                let top = origin_y + height * (*y / 100.0).clamp(0.0, 1.0);
+                let right = (left + width * (*rect_width / 100.0)).min(origin_x + width);
+                let bottom = (top + height * (*rect_height / 100.0)).min(origin_y + height);
+                paint_rect(left, top, right, bottom, *color, window);
+            }
+            OverlayShape::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => {
+                let start = overlay_point(*x1, *y1, origin_x, origin_y, width, height);
+                let end = overlay_point(*x2, *y2, origin_x, origin_y, width, height);
+                paint_polyline(&[start, end], *thickness, *color, window);
+            }
+            OverlayShape::Curve {
+                points,
+                thickness,
+                color,
+            } => {
+                let sampled = points
+                    .iter()
+                    .map(|(x, y)| overlay_point(*x, *y, origin_x, origin_y, width, height))
+                    .collect::<Vec<_>>();
+                paint_polyline(&sampled, *thickness, *color, window);
+            }
+            OverlayShape::Circle {
+                x,
+                y,
+                radius,
+                filled,
+                color,
+            } => {
+                let center = overlay_point(*x, *y, origin_x, origin_y, width, height);
+                let radius_px = height * (*radius / 100.0).clamp(0.0, 1.0);
+                paint_circle(center.0, center.1, radius_px, *filled, *color, window);
+            }
+            // 文字与图片在 OverlayView::render 中用绝对定位元素绘制。
+            OverlayShape::Text { .. } | OverlayShape::Image { .. } => {}
         }
     }
+}
+
+fn overlay_point(
+    x: f32,
+    y: f32,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+) -> (f32, f32) {
+    (
+        origin_x + width * (x / 100.0).clamp(0.0, 1.0),
+        origin_y + height * (y / 100.0).clamp(0.0, 1.0),
+    )
+}
+
+fn overlay_background(color: u32) -> gpui::Rgba {
+    rgba(color_to_rgba(color))
 }
 
 fn paint_box(left: f32, top: f32, right: f32, bottom: f32, color: u32, window: &mut Window) {
@@ -264,14 +613,95 @@ fn paint_box(left: f32, top: f32, right: f32, bottom: f32, color: u32, window: &
 }
 
 fn paint_rect(left: f32, top: f32, right: f32, bottom: f32, color: u32, window: &mut Window) {
-    if right <= left || bottom <= top {
+    if !(right > left && bottom > top) {
         return;
     }
     let rect = gpui::bounds(
-        point(gpui::px(left), gpui::px(top)),
-        size(gpui::px(right - left), gpui::px(bottom - top)),
+        point(px(left), px(top)),
+        size(px(right - left), px(bottom - top)),
     );
-    window.paint_quad(fill(rect, gpui::rgb(color & 0xFF_FFFF)));
+    window.paint_quad(fill(rect, overlay_background(color)));
+}
+
+fn paint_polyline(points: &[(f32, f32)], thickness: f32, color: u32, window: &mut Window) {
+    let Some(first) = points.first() else {
+        return;
+    };
+    if points.len() < 2 {
+        return;
+    }
+    let mut builder = PathBuilder::stroke(px(thickness.max(0.1)));
+    builder.move_to(point(px(first.0), px(first.1)));
+    for (x, y) in &points[1..] {
+        builder.line_to(point(px(*x), px(*y)));
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, overlay_background(color));
+    }
+}
+
+fn paint_circle(
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    filled: bool,
+    color: u32,
+    window: &mut Window,
+) {
+    if !radius.is_finite() || radius <= 0.5 {
+        return;
+    }
+    if filled {
+        let mut builder = PathBuilder::fill();
+        for index in 0..CIRCLE_SEGMENTS {
+            let angle = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
+            let vertex = point(
+                px(center_x + radius * angle.cos()),
+                px(center_y + radius * angle.sin()),
+            );
+            if index == 0 {
+                builder.move_to(vertex);
+            } else {
+                builder.line_to(vertex);
+            }
+        }
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, overlay_background(color));
+        }
+        return;
+    }
+
+    // 空心圆：用一圈分段梯形近似圆环。
+    let ring_thickness = (radius * 0.12).clamp(1.5, 8.0);
+    let inner_radius = (radius - ring_thickness).max(radius * 0.2);
+    for index in 0..CIRCLE_SEGMENTS {
+        let start = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
+        let end = std::f32::consts::TAU * (index + 1) as f32 / CIRCLE_SEGMENTS as f32;
+        let (sin_start, cos_start) = start.sin_cos();
+        let (sin_end, cos_end) = end.sin_cos();
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(
+            px(center_x + radius * cos_start),
+            px(center_y + radius * sin_start),
+        ));
+        builder.line_to(point(
+            px(center_x + radius * cos_end),
+            px(center_y + radius * sin_end),
+        ));
+        builder.line_to(point(
+            px(center_x + inner_radius * cos_end),
+            px(center_y + inner_radius * sin_end),
+        ));
+        builder.line_to(point(
+            px(center_x + inner_radius * cos_start),
+            px(center_y + inner_radius * sin_start),
+        ));
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, overlay_background(color));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -326,5 +756,154 @@ mod tests {
         assert!(!shared.enabled());
         shared.set_enabled(true);
         assert!(shared.enabled());
+    }
+
+    #[test]
+    fn parses_curve_point_strings() {
+        assert_eq!(
+            parse_curve_points("10,20; 30,40 ;50,60").unwrap(),
+            vec![(10.0, 20.0), (30.0, 40.0), (50.0, 60.0)]
+        );
+        assert_eq!(
+            parse_curve_points("120,-5;-10,120").unwrap(),
+            vec![(100.0, 0.0), (0.0, 100.0)]
+        );
+        assert!(parse_curve_points("").is_err());
+        assert!(parse_curve_points("10,20").is_err());
+        assert!(parse_curve_points("10").is_err());
+        assert!(parse_curve_points("10,20;30").is_err());
+        assert!(parse_curve_points("10,20,30;40,50").is_err());
+        assert!(parse_curve_points("NaN,10;20,30").is_err());
+    }
+
+    #[test]
+    fn catmull_rom_sampling_is_bounded() {
+        let two = sample_catmull_rom(&[(0.0, 0.0), (100.0, 100.0)]);
+        assert_eq!(two.len(), 2);
+
+        let control = vec![(10.0, 80.0), (30.0, 20.0), (70.0, 20.0), (90.0, 80.0)];
+        let sampled = sample_catmull_rom(&control);
+        assert_eq!(
+            sampled.len(),
+            (control.len() - 1) * CURVE_SAMPLES_PER_SEGMENT + 1
+        );
+        assert_eq!(sampled.first(), control.first());
+        assert_eq!(sampled.last(), control.last());
+        assert!(
+            sampled
+                .iter()
+                .all(|(x, y)| (0.0..=100.0).contains(x) && (0.0..=100.0).contains(y))
+        );
+    }
+
+    #[test]
+    fn drawing_nodes_project_to_overlay_shapes() {
+        let mut graph = Graph::new();
+        graph.add_node(
+            NodeKind::FillRect {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+                color: 0x80E8C46A,
+            },
+            0.0,
+            0.0,
+        );
+        graph.add_node(
+            NodeKind::LineOverlay {
+                x1: 5.0,
+                y1: 6.0,
+                x2: 7.0,
+                y2: 8.0,
+                thickness: 3.0,
+                color: 0xE8B65A,
+            },
+            0.0,
+            0.0,
+        );
+        graph.add_node(
+            NodeKind::CurveOverlay {
+                points: "10,80;30,20;70,20;90,80".to_owned(),
+                thickness: 2.0,
+                color: 0xE8A85A,
+            },
+            0.0,
+            0.0,
+        );
+        graph.add_node(
+            NodeKind::CircleOverlay {
+                x: 50.0,
+                y: 50.0,
+                radius: 12.0,
+                filled: true,
+                color: 0xE8D06A,
+            },
+            0.0,
+            0.0,
+        );
+        graph.add_node(
+            NodeKind::TextOverlay {
+                x: 30.0,
+                y: 40.0,
+                size: 22.0,
+                text: "目标".to_owned(),
+                color: 0xE0A6FF,
+            },
+            0.0,
+            0.0,
+        );
+        graph.add_node(
+            NodeKind::ImageOverlay {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+                path: "C:/img.png".to_owned(),
+                alpha: 60.0,
+            },
+            0.0,
+            0.0,
+        );
+
+        let shared = SharedOverlay::new(&graph);
+        let shapes = shared.shapes();
+        assert_eq!(shapes.len(), 6);
+        match &shapes[0] {
+            OverlayShape::FillRect { color, .. } => assert_eq!(*color, 0x80E8C46A),
+            other => panic!("第一个形状应为矩形，实际为 {other:?}"),
+        }
+        match &shapes[2] {
+            OverlayShape::Curve {
+                points, thickness, ..
+            } => {
+                assert_eq!(*thickness, 2.0);
+                assert_eq!(points.len(), 3 * CURVE_SAMPLES_PER_SEGMENT + 1);
+            }
+            other => panic!("第三个形状应为曲线，实际为 {other:?}"),
+        }
+        match &shapes[5] {
+            OverlayShape::Image { path, alpha, .. } => {
+                assert_eq!(path, "C:/img.png");
+                assert_eq!(*alpha, 60.0);
+            }
+            other => panic!("最后一个形状应为图片，实际为 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_curve_nodes_are_skipped() {
+        let mut graph = Graph::new();
+        graph.add_node(
+            NodeKind::CurveOverlay {
+                points: "10,20".to_owned(),
+                thickness: 2.0,
+                color: 0xE8A85A,
+            },
+            0.0,
+            0.0,
+        );
+        let shared = SharedOverlay::new(&graph);
+        assert!(shared.shapes().is_empty());
     }
 }

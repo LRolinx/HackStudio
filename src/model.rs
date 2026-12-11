@@ -121,6 +121,48 @@ pub enum NodeKind {
         size: f32,
         color: u32,
     },
+    FillRect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: u32,
+    },
+    LineOverlay {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        thickness: f32,
+        color: u32,
+    },
+    CurveOverlay {
+        points: String,
+        thickness: f32,
+        color: u32,
+    },
+    CircleOverlay {
+        x: f32,
+        y: f32,
+        radius: f32,
+        filled: bool,
+        color: u32,
+    },
+    TextOverlay {
+        x: f32,
+        y: f32,
+        size: f32,
+        text: String,
+        color: u32,
+    },
+    ImageOverlay {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        path: String,
+        alpha: f32,
+    },
     Comment {
         text: String,
     },
@@ -176,6 +218,12 @@ impl NodeKind {
             Self::WriteMemory { .. } => "写入内存链",
             Self::BoxOverlay { .. } => "绘制方框",
             Self::Crosshair { .. } => "绘制准星",
+            Self::FillRect { .. } => "绘制矩形",
+            Self::LineOverlay { .. } => "绘制线条",
+            Self::CurveOverlay { .. } => "绘制曲线",
+            Self::CircleOverlay { .. } => "绘制圆形",
+            Self::TextOverlay { .. } => "绘制文字",
+            Self::ImageOverlay { .. } => "绘制图片",
             Self::Comment { .. } => "注释",
         }
     }
@@ -186,7 +234,13 @@ impl NodeKind {
             Self::Process { .. } | Self::Module { .. } => 0x6DA9F8,
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WriteMemory { .. } => 0xE08EB5,
-            Self::BoxOverlay { .. } | Self::Crosshair { .. } => 0xE8C46A,
+            Self::BoxOverlay { .. } | Self::FillRect { .. } => 0xE8C46A,
+            Self::Crosshair { .. } => 0xE8D06A,
+            Self::LineOverlay { .. } => 0xE8B65A,
+            Self::CurveOverlay { .. } => 0xE8A85A,
+            Self::CircleOverlay { .. } => 0xE8D06A,
+            Self::TextOverlay { .. } => 0xE0A6FF,
+            Self::ImageOverlay { .. } => 0x6AD1E8,
             Self::Comment { .. } => 0x919AAA,
         }
     }
@@ -199,6 +253,12 @@ impl NodeKind {
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => vec![FLOW_IN, BASE_IN],
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
+            Self::FillRect { .. }
+            | Self::LineOverlay { .. }
+            | Self::CurveOverlay { .. }
+            | Self::CircleOverlay { .. }
+            | Self::TextOverlay { .. }
+            | Self::ImageOverlay { .. } => vec![FLOW_IN],
         }
     }
 
@@ -210,7 +270,28 @@ impl NodeKind {
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
             Self::BoxOverlay { .. } | Self::Crosshair { .. } | Self::Comment { .. } => Vec::new(),
+            Self::FillRect { .. }
+            | Self::LineOverlay { .. }
+            | Self::CurveOverlay { .. }
+            | Self::CircleOverlay { .. }
+            | Self::TextOverlay { .. }
+            | Self::ImageOverlay { .. } => Vec::new(),
         }
+    }
+
+    /// 绘制类节点（叠加层投影 / 运行循环需要求值）。
+    pub fn is_overlay(&self) -> bool {
+        matches!(
+            self,
+            Self::BoxOverlay { .. }
+                | Self::Crosshair { .. }
+                | Self::FillRect { .. }
+                | Self::LineOverlay { .. }
+                | Self::CurveOverlay { .. }
+                | Self::CircleOverlay { .. }
+                | Self::TextOverlay { .. }
+                | Self::ImageOverlay { .. }
+        )
     }
 
     pub fn property_text(&self) -> Option<String> {
@@ -249,6 +330,66 @@ impl NodeKind {
             Self::Crosshair { size, color } => {
                 Some(format!("{size:.0}, #{:06X}", color & 0xFF_FFFF))
             }
+            Self::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => Some(format!(
+                "{x:.1}, {y:.1}, {width:.1}, {height:.1}, {}",
+                format_color(*color)
+            )),
+            Self::LineOverlay {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => Some(format!(
+                "{x1:.1}, {y1:.1}, {x2:.1}, {y2:.1}, {thickness:.1}, {}",
+                format_color(*color)
+            )),
+            Self::CurveOverlay {
+                points,
+                thickness,
+                color,
+            } => Some(format!(
+                "{points} ; {thickness:.1} ; {}",
+                format_color(*color)
+            )),
+            Self::CircleOverlay {
+                x,
+                y,
+                radius,
+                filled,
+                color,
+            } => Some(format!(
+                "{x:.1}, {y:.1}, {radius:.1}, {}, {}",
+                if *filled { 1 } else { 0 },
+                format_color(*color)
+            )),
+            Self::TextOverlay {
+                x,
+                y,
+                size,
+                text,
+                color,
+            } => Some(format!(
+                "{x:.1}, {y:.1}, {size:.0}, {text}, {}",
+                format_color(*color)
+            )),
+            Self::ImageOverlay {
+                x,
+                y,
+                width,
+                height,
+                path,
+                alpha,
+            } => Some(format!(
+                "{x:.1}, {y:.1}, {width:.1}, {height:.1}, {path}, {alpha:.0}"
+            )),
             Self::Comment { text } => Some(text.clone()),
         }
     }
@@ -262,6 +403,12 @@ impl NodeKind {
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
             Self::Crosshair { .. } => "尺寸, 颜色",
+            Self::FillRect { .. } => "X, Y, 宽, 高, 颜色（百分比）",
+            Self::LineOverlay { .. } => "X1, Y1, X2, Y2, 粗细, 颜色（百分比）",
+            Self::CurveOverlay { .. } => "点串(如 10,20;50,60;90,20) ; 粗细 ; 颜色",
+            Self::CircleOverlay { .. } => "X, Y, 半径（屏幕高度%）, 实心(1/0), 颜色",
+            Self::TextOverlay { .. } => "X, Y, 字号, 文字, 颜色",
+            Self::ImageOverlay { .. } => "X, Y, 宽, 高, 图片路径, 透明度(0-100)",
             Self::Comment { .. } => "说明文字",
         }
     }
@@ -298,6 +445,49 @@ impl NodeKind {
                 ..
             } => format!("{x:.0}%  {y:.0}%  {width:.0}% × {height:.0}%"),
             Self::Crosshair { size, .. } => format!("{size:.0}px"),
+            Self::FillRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => format!("{x:.0}%  {y:.0}%  {width:.0}% × {height:.0}%"),
+            Self::LineOverlay {
+                x1, y1, x2, y2, ..
+            } => format!("({x1:.0}%,{y1:.0}%) → ({x2:.0}%,{y2:.0}%)"),
+            Self::CurveOverlay { points, .. } => format!(
+                "{} 个点",
+                points
+                    .split(';')
+                    .filter(|part| !part.trim().is_empty())
+                    .count()
+            ),
+            Self::CircleOverlay {
+                x,
+                y,
+                radius,
+                filled,
+                ..
+            } => format!(
+                "{x:.0}%, {y:.0}% · 半径 {radius:.0}% {}",
+                if *filled { "实心" } else { "空心" }
+            ),
+            Self::TextOverlay { size, text, .. } => {
+                let label = text.lines().next().unwrap_or_default().trim();
+                if label.is_empty() {
+                    format!("{size:.0}px")
+                } else {
+                    format!("{size:.0}px  {label}")
+                }
+            }
+            Self::ImageOverlay { path, alpha, .. } => {
+                let name = path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or("未指定图片");
+                format!("{name}  {alpha:.0}%")
+            }
             Self::Comment { text } => text.lines().next().unwrap_or_default().to_owned(),
         }
     }
@@ -407,6 +597,160 @@ impl NodeKind {
                 *color = next_color;
                 true
             }
+            Self::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                let parts = text.split(',').map(str::trim).collect::<Vec<_>>();
+                if parts.len() != 5 {
+                    return false;
+                }
+                let Some(values) = parse_f32_list(&parts[0..4]) else {
+                    return false;
+                };
+                let Some(next_color) = parse_overlay_color(parts[4]) else {
+                    return false;
+                };
+                *x = values[0].clamp(0.0, 100.0);
+                *y = values[1].clamp(0.0, 100.0);
+                *width = values[2].clamp(0.1, 100.0);
+                *height = values[3].clamp(0.1, 100.0);
+                *color = next_color;
+                true
+            }
+            Self::LineOverlay {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => {
+                let parts = text.split(',').map(str::trim).collect::<Vec<_>>();
+                if parts.len() != 6 {
+                    return false;
+                }
+                let Some(values) = parse_f32_list(&parts[0..5]) else {
+                    return false;
+                };
+                let Some(next_color) = parse_overlay_color(parts[5]) else {
+                    return false;
+                };
+                *x1 = values[0].clamp(0.0, 100.0);
+                *y1 = values[1].clamp(0.0, 100.0);
+                *x2 = values[2].clamp(0.0, 100.0);
+                *y2 = values[3].clamp(0.0, 100.0);
+                *thickness = values[4].clamp(0.5, 64.0);
+                *color = next_color;
+                true
+            }
+            Self::CurveOverlay {
+                points,
+                thickness,
+                color,
+            } => {
+                let mut parts = text.split(';').map(str::trim).collect::<Vec<_>>();
+                if parts.len() < 3 {
+                    return false;
+                }
+                let Some(next_color) = parse_overlay_color(parts.pop().unwrap_or_default()) else {
+                    return false;
+                };
+                let Ok(next_thickness) = parts.pop().unwrap_or_default().parse::<f32>() else {
+                    return false;
+                };
+                let next_points = parts.join(";");
+                if crate::overlay::parse_curve_points(&next_points).is_err() {
+                    return false;
+                }
+                *points = next_points;
+                *thickness = next_thickness.clamp(0.5, 64.0);
+                *color = next_color;
+                true
+            }
+            Self::CircleOverlay {
+                x,
+                y,
+                radius,
+                filled,
+                color,
+            } => {
+                let parts = text.split(',').map(str::trim).collect::<Vec<_>>();
+                if parts.len() != 5 {
+                    return false;
+                }
+                let Some(values) = parse_f32_list(&parts[0..3]) else {
+                    return false;
+                };
+                let Some(next_filled) = parse_bool_property(parts[3]) else {
+                    return false;
+                };
+                let Some(next_color) = parse_overlay_color(parts[4]) else {
+                    return false;
+                };
+                *x = values[0].clamp(0.0, 100.0);
+                *y = values[1].clamp(0.0, 100.0);
+                *radius = values[2].clamp(0.5, 100.0);
+                *filled = next_filled;
+                *color = next_color;
+                true
+            }
+            Self::TextOverlay {
+                x,
+                y,
+                size,
+                text: label,
+                color,
+            } => {
+                let parts = text.split(',').collect::<Vec<_>>();
+                if parts.len() < 5 {
+                    return false;
+                }
+                let Some(values) = parse_f32_list(&parts[0..3]) else {
+                    return false;
+                };
+                let Some(next_color) = parse_overlay_color(parts[parts.len() - 1]) else {
+                    return false;
+                };
+                *x = values[0].clamp(0.0, 100.0);
+                *y = values[1].clamp(0.0, 100.0);
+                *size = values[2].clamp(6.0, 256.0);
+                *label = parts[3..parts.len() - 1].join(",").trim().to_owned();
+                *color = next_color;
+                true
+            }
+            Self::ImageOverlay {
+                x,
+                y,
+                width,
+                height,
+                path,
+                alpha,
+            } => {
+                let parts = text.split(',').collect::<Vec<_>>();
+                if parts.len() < 6 {
+                    return false;
+                }
+                let Some(values) = parse_f32_list(&parts[0..4]) else {
+                    return false;
+                };
+                let Ok(next_alpha) = parts[parts.len() - 1].trim().parse::<f32>() else {
+                    return false;
+                };
+                if !next_alpha.is_finite() {
+                    return false;
+                }
+                *x = values[0].clamp(0.0, 100.0);
+                *y = values[1].clamp(0.0, 100.0);
+                *width = values[2].clamp(0.1, 100.0);
+                *height = values[3].clamp(0.1, 100.0);
+                *path = parts[4..parts.len() - 1].join(",").trim().to_owned();
+                *alpha = next_alpha.clamp(0.0, 100.0);
+                true
+            }
             Self::Comment { text: comment } => {
                 *comment = text.to_owned();
                 true
@@ -440,6 +784,62 @@ fn parse_color(value: &str) -> Option<u32> {
     u32::from_str_radix(value, 16)
         .ok()
         .filter(|color| *color <= 0xFF_FFFF)
+}
+
+/// 叠加层颜色统一按 `0xAARRGGBB` 存储；高字节为 0 视为不透明，兼容旧文件。
+pub fn color_alpha(color: u32) -> f32 {
+    let alpha = (color >> 24) & 0xFF;
+    if alpha == 0 {
+        1.0
+    } else {
+        alpha as f32 / 255.0
+    }
+}
+
+/// 把 `0xAARRGGBB` 换算成 `gpui::rgba` 使用的 `0xRRGGBBAA`。
+pub fn color_to_rgba(color: u32) -> u32 {
+    let alpha = (color_alpha(color) * 255.0).round() as u32;
+    ((color & 0xFF_FFFF) << 8) | alpha
+}
+
+/// 颜色文本：alpha 为 0（不透明旧格式）时按 6 位显示，否则按 8 位显示。
+fn format_color(color: u32) -> String {
+    if color >> 24 == 0 {
+        format!("#{:06X}", color & 0xFF_FFFF)
+    } else {
+        format!("#{color:08X}")
+    }
+}
+
+/// 解析 `#RRGGBB` 或 `#AARRGGBB`（`#` 可省略）。
+fn parse_overlay_color(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix('#')
+        .or_else(|| value.strip_prefix("0x"))
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value)
+        .trim();
+    if value.is_empty() || value.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(value, 16).ok()
+}
+
+fn parse_f32_list(parts: &[&str]) -> Option<Vec<f32>> {
+    parts
+        .iter()
+        .map(|part| part.trim().parse::<f32>().ok())
+        .map(|value| value.filter(|value| value.is_finite()))
+        .collect()
+}
+
+fn parse_bool_property(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "实心" | "是" => Some(true),
+        "0" | "false" | "no" | "off" | "空心" | "否" => Some(false),
+        _ => None,
+    }
 }
 
 impl Graph {
@@ -515,7 +915,7 @@ impl Graph {
                         color: 0x59C98E,
                     },
                     x: 1270.0,
-                    y: 350.0,
+                    y: 530.0,
                 },
                 Node {
                     id: 7,
@@ -663,6 +1063,12 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         NodeKind::ReadMemory { .. } | NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
         NodeKind::Crosshair { .. } => 230.0,
+        NodeKind::FillRect { .. } => 300.0,
+        NodeKind::LineOverlay { .. } => 380.0,
+        NodeKind::CurveOverlay { .. } => 340.0,
+        NodeKind::CircleOverlay { .. } => 340.0,
+        NodeKind::TextOverlay { .. } => 340.0,
+        NodeKind::ImageOverlay { .. } => 360.0,
     }
 }
 
@@ -715,5 +1121,234 @@ mod tests {
         };
         assert!(kind.apply_property(&text));
         assert_eq!(kind.property_text().unwrap(), text);
+    }
+
+    #[test]
+    fn drawing_color_alpha_is_legacy_compatible() {
+        assert!((color_alpha(0x78B5FF) - 1.0).abs() < f32::EPSILON);
+        assert!((color_alpha(0xFF78B5FF) - 1.0).abs() < f32::EPSILON);
+        assert!((color_alpha(0x8078B5FF) - 128.0 / 255.0).abs() < 0.001);
+        assert_eq!(color_to_rgba(0x78B5FF), 0x78B5_FFFF);
+        assert_eq!(color_to_rgba(0xFF78B5FF), 0x78B5_FFFF);
+        assert_eq!(color_to_rgba(0x80FF0000), 0xFF00_0080);
+    }
+
+    #[test]
+    fn drawing_nodes_have_expected_heights_and_ports() {
+        let cases: [(NodeKind, f32); 6] = [
+            (
+                NodeKind::FillRect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 20.0,
+                    height: 30.0,
+                    color: 0xE8C46A,
+                },
+                300.0,
+            ),
+            (
+                NodeKind::LineOverlay {
+                    x1: 10.0,
+                    y1: 10.0,
+                    x2: 90.0,
+                    y2: 90.0,
+                    thickness: 2.0,
+                    color: 0xE8B65A,
+                },
+                380.0,
+            ),
+            (
+                NodeKind::CurveOverlay {
+                    points: "10,80;50,20;90,80".to_owned(),
+                    thickness: 2.0,
+                    color: 0xE8A85A,
+                },
+                340.0,
+            ),
+            (
+                NodeKind::CircleOverlay {
+                    x: 50.0,
+                    y: 50.0,
+                    radius: 12.0,
+                    filled: false,
+                    color: 0xE8D06A,
+                },
+                340.0,
+            ),
+            (
+                NodeKind::TextOverlay {
+                    x: 20.0,
+                    y: 30.0,
+                    size: 18.0,
+                    text: "测试".to_owned(),
+                    color: 0xE0A6FF,
+                },
+                340.0,
+            ),
+            (
+                NodeKind::ImageOverlay {
+                    x: 20.0,
+                    y: 30.0,
+                    width: 30.0,
+                    height: 20.0,
+                    path: "C:/img.png".to_owned(),
+                    alpha: 80.0,
+                },
+                360.0,
+            ),
+        ];
+        for (kind, height) in cases {
+            assert_eq!(node_base_height(&kind), height, "{}", kind.title());
+            assert_eq!(kind.inputs().len(), 1);
+            assert_eq!(kind.inputs()[0].kind, PortKind::Flow);
+            assert!(kind.outputs().is_empty());
+            assert!(kind.is_overlay());
+        }
+    }
+
+    #[test]
+    fn drawing_properties_round_trip() {
+        let kinds = [
+            NodeKind::FillRect {
+                x: 42.0,
+                y: 24.0,
+                width: 16.0,
+                height: 44.0,
+                color: 0xE8C46A,
+            },
+            NodeKind::LineOverlay {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 70.0,
+                y2: 80.0,
+                thickness: 3.0,
+                color: 0x80FF0000,
+            },
+            NodeKind::CurveOverlay {
+                points: "10,80;30,20;70,20;90,80".to_owned(),
+                thickness: 2.5,
+                color: 0xFF59C98E,
+            },
+            NodeKind::CircleOverlay {
+                x: 50.0,
+                y: 50.0,
+                radius: 12.0,
+                filled: true,
+                color: 0xFFFFD34D,
+            },
+            NodeKind::TextOverlay {
+                x: 20.0,
+                y: 30.0,
+                size: 18.0,
+                text: "胜利, 目标".to_owned(),
+                color: 0xFFFFFFFF,
+            },
+            NodeKind::ImageOverlay {
+                x: 20.0,
+                y: 30.0,
+                width: 30.0,
+                height: 20.0,
+                path: "C:/图片/a,b.png".to_owned(),
+                alpha: 80.0,
+            },
+        ];
+        for kind in kinds {
+            let text = kind.property_text().expect("绘制节点应有属性文本");
+            let title = kind.title();
+            let mut parsed = blank_like(&kind);
+            assert!(parsed.apply_property(&text), "{title} 属性解析失败：{text}");
+            assert_eq!(parsed.property_text().unwrap(), text, "{title} 属性未往返一致");
+        }
+    }
+
+    fn blank_like(kind: &NodeKind) -> NodeKind {
+        match kind {
+            NodeKind::FillRect { .. } => NodeKind::FillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: 0,
+            },
+            NodeKind::LineOverlay { .. } => NodeKind::LineOverlay {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 0.0,
+                y2: 0.0,
+                thickness: 1.0,
+                color: 0,
+            },
+            NodeKind::CurveOverlay { .. } => NodeKind::CurveOverlay {
+                points: String::new(),
+                thickness: 1.0,
+                color: 0,
+            },
+            NodeKind::CircleOverlay { .. } => NodeKind::CircleOverlay {
+                x: 0.0,
+                y: 0.0,
+                radius: 1.0,
+                filled: false,
+                color: 0,
+            },
+            NodeKind::TextOverlay { .. } => NodeKind::TextOverlay {
+                x: 0.0,
+                y: 0.0,
+                size: 12.0,
+                text: String::new(),
+                color: 0,
+            },
+            NodeKind::ImageOverlay { .. } => NodeKind::ImageOverlay {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                path: String::new(),
+                alpha: 100.0,
+            },
+            _ => NodeKind::Comment {
+                text: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn drawing_properties_reject_invalid_input() {
+        let mut rect = NodeKind::FillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            color: 0xFFFFFF,
+        };
+        assert!(!rect.apply_property("1, 2, 3"));
+        assert!(!rect.apply_property("1, 2, 3, 4, 不是颜色"));
+        assert!(!rect.apply_property("1, 2, NaN, 4, #FFFFFF"));
+
+        let mut curve = NodeKind::CurveOverlay {
+            points: "10,10;20,20".to_owned(),
+            thickness: 2.0,
+            color: 0xFFFFFF,
+        };
+        assert!(!curve.apply_property("10,10 ; 2 ; #FFFFFF"));
+        assert!(!curve.apply_property("10,10;20 ; 2 ; #FFFFFF"));
+
+        let mut circle = NodeKind::CircleOverlay {
+            x: 0.0,
+            y: 0.0,
+            radius: 1.0,
+            filled: false,
+            color: 0xFFFFFF,
+        };
+        assert!(!circle.apply_property("1, 2, 3, 也许, #FFFFFF"));
+
+        let mut image = NodeKind::ImageOverlay {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            path: String::new(),
+            alpha: 100.0,
+        };
+        assert!(!image.apply_property("1, 2, 3, 4, path.png"));
     }
 }

@@ -1,3 +1,4 @@
+use crate::ai::{self, AiAction, AiSettings, ChatMessage};
 use crate::canvas_core::{self, CanvasViewport, PaintEdge as CorePaintEdge};
 use crate::model::{
     Edge, Graph, NODE_DIVIDER_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
@@ -9,20 +10,39 @@ use crate::shell::SIDEBAR_WIDTH;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, PathBuilder, Pixels, Render, Role, ScrollWheelEvent, Styled, Subscription,
-    Window, canvas, div, point, prelude::FluentBuilder, px, rgb,
+    ParentElement, PathBuilder, Pixels, Render, Role, ScrollHandle, ScrollWheelEvent,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, checkerboard, div, hsla,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, rgb, rgba,
 };
 use gpuikit::a11y::{A11y, Announce};
 use gpuikit::elements::button::button;
 use gpuikit::elements::input::input;
-use gpuikit::input::bindings::SelectAll;
-use gpuikit::input::{InputState, InputStateEvent};
+use gpuikit::input::bindings::{Down, Enter, Escape, SelectAll, Up};
+use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 const HEADER_HEIGHT: f32 = 52.0;
+const AI_PANEL_WIDTH: f32 = 344.0;
+
+// 颜色选择器（参考 HDR Color）布局常量：坐标都相对于选择器面板左上角。
+const PICKER_WIDTH: f32 = 300.0;
+const PICKER_PAD: f32 = 12.0;
+const PICKER_WHEEL_TOP: f32 = 46.0;
+const PICKER_WHEEL_SIZE: f32 = 200.0;
+const PICKER_WHEEL_CENTER_X: f32 = PICKER_PAD + PICKER_WHEEL_SIZE / 2.0;
+const PICKER_WHEEL_CENTER_Y: f32 = PICKER_WHEEL_TOP + PICKER_WHEEL_SIZE / 2.0;
+const PICKER_WHEEL_OUTER: f32 = 96.0;
+const PICKER_WHEEL_INNER: f32 = 76.0;
+const PICKER_SQUARE_SIZE: f32 = 84.0;
+const PICKER_SQUARE_INSET: f32 = (PICKER_WHEEL_SIZE - PICKER_SQUARE_SIZE) / 2.0;
+const PICKER_SQUARE_LEFT: f32 = PICKER_PAD + PICKER_SQUARE_INSET;
+const PICKER_SQUARE_TOP: f32 = PICKER_WHEEL_TOP + PICKER_SQUARE_INSET;
+const PICKER_BAR_LEFT: f32 = PICKER_PAD + 26.0;
+const PICKER_BAR_WIDTH: f32 = PICKER_WIDTH - PICKER_PAD * 2.0 - 26.0 - 44.0;
+const PICKER_HEIGHT: f32 = 548.0;
 const MIN_ZOOM: f32 = 0.18;
 const MAX_ZOOM: f32 = 2.4;
 const PORT_HIT_RADIUS: f32 = 28.0;
@@ -64,6 +84,9 @@ enum DragMode {
         minimum: f32,
         maximum: f32,
     },
+    ColorPicker {
+        area: PickerArea,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +104,17 @@ enum NodeField {
     BoxWidth,
     BoxHeight,
     CrosshairSize,
+    LineX1,
+    LineY1,
+    LineX2,
+    LineY2,
+    LineThickness,
+    CurvePoints,
+    CircleRadius,
+    TextContent,
+    TextSize,
+    ImagePath,
+    ImageAlpha,
     Comment,
 }
 
@@ -88,6 +122,22 @@ enum NodeField {
 enum ColorTarget {
     Box,
     Crosshair,
+    FillRect,
+    Line,
+    Curve,
+    Circle,
+    Text,
+}
+
+/// 颜色选择器里可以拖动的区域。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerArea {
+    Wheel,
+    Square,
+    Hue,
+    Saturation,
+    Value,
+    Alpha,
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +146,10 @@ struct ColorPickerState {
     target: ColorTarget,
     left: f32,
     top: f32,
+    hue: f32,
+    saturation: f32,
+    value: f32,
+    alpha: f32,
 }
 
 pub struct Editor {
@@ -115,6 +169,11 @@ pub struct Editor {
     space_held: bool,
     palette_open: bool,
     palette_anchor: (f32, f32),
+    menu_category: usize,
+    menu_selection: usize,
+    menu_search_input: Entity<InputState>,
+    recent_menu: Vec<&'static str>,
+    _menu_search_subscription: Subscription,
     status: String,
     property_input: Entity<InputState>,
     color_input: Entity<InputState>,
@@ -124,6 +183,25 @@ pub struct Editor {
     focus_handle: FocusHandle,
     pending_initial_fit: bool,
     runtime: Option<RuntimeHandle>,
+    ai_settings: AiSettings,
+    ai_panel_open: bool,
+    ai_settings_open: bool,
+    ai_messages: Vec<ChatMessage>,
+    ai_prompt_input: Entity<InputState>,
+    ai_base_input: Entity<InputState>,
+    ai_key_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_system_input: Entity<InputState>,
+    ai_temp_input: Entity<InputState>,
+    ai_provider_index: usize,
+    ai_auto_apply: bool,
+    ai_status: String,
+    ai_thinking: bool,
+    ai_testing: bool,
+    ai_job: Option<ai::AiJob>,
+    ai_pending: Option<Vec<AiAction>>,
+    ai_scroll: ScrollHandle,
+    _ai_prompt_subscription: Subscription,
 }
 
 impl Editor {
@@ -143,6 +221,32 @@ impl Editor {
             });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let menu_search_input = cx.new(|cx| InputState::new_singleline(cx));
+        let menu_search_subscription = cx.subscribe(
+            &menu_search_input,
+            |this, _, event: &InputStateEvent, cx| {
+                if matches!(event, InputStateEvent::TextChanged) {
+                    this.menu_selection = 0;
+                    cx.notify();
+                }
+            },
+        );
+        let ai_settings = AiSettings::load();
+        let ai_prompt_input =
+            cx.new(|cx| InputState::new_multiline(cx).submit_on(SubmitOn::Enter));
+        let ai_prompt_subscription = cx.subscribe(
+            &ai_prompt_input,
+            |this, _, event: &InputStateEvent, cx| {
+                if matches!(event, InputStateEvent::Submit) {
+                    this.ai_send(cx);
+                }
+            },
+        );
+        let ai_provider_index = ai::provider_presets()
+            .iter()
+            .position(|preset| preset.id == ai_settings.provider_id)
+            .unwrap_or(0);
+        let ai_auto_apply = ai_settings.auto_apply;
         let mut editor = Self {
             graph,
             overlay,
@@ -160,6 +264,11 @@ impl Editor {
             space_held: false,
             palette_open: false,
             palette_anchor: (320.0, 180.0),
+            menu_category: 0,
+            menu_selection: 0,
+            menu_search_input,
+            recent_menu: Vec::new(),
+            _menu_search_subscription: menu_search_subscription,
             status: "就绪".to_owned(),
             property_input,
             color_input: cx.new(|cx| InputState::new_singleline(cx)),
@@ -169,6 +278,25 @@ impl Editor {
             focus_handle,
             pending_initial_fit: true,
             runtime: None,
+            ai_settings,
+            ai_panel_open: true,
+            ai_settings_open: false,
+            ai_messages: Vec::new(),
+            ai_prompt_input,
+            ai_base_input: cx.new(|cx| InputState::new_singleline(cx)),
+            ai_key_input: cx.new(|cx| InputState::new_singleline(cx)),
+            ai_model_input: cx.new(|cx| InputState::new_singleline(cx)),
+            ai_system_input: cx.new(|cx| InputState::new_singleline(cx)),
+            ai_temp_input: cx.new(|cx| InputState::new_singleline(cx)),
+            ai_provider_index,
+            ai_auto_apply,
+            ai_status: "AI 助手就绪".to_owned(),
+            ai_thinking: false,
+            ai_testing: false,
+            ai_job: None,
+            ai_pending: None,
+            ai_scroll: ScrollHandle::new(),
+            _ai_prompt_subscription: ai_prompt_subscription,
         };
         editor.sync_property_input(cx);
         editor
@@ -246,6 +374,65 @@ impl Editor {
             (NodeKind::Crosshair { size, .. }, NodeField::CrosshairSize) => {
                 set_f32_field(&text, 2.0, 400.0, size)
             }
+            (NodeKind::FillRect { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
+            (NodeKind::FillRect { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::FillRect { width, .. }, NodeField::BoxWidth) => {
+                set_f32_field(&text, 0.1, 100.0, width)
+            }
+            (NodeKind::FillRect { height, .. }, NodeField::BoxHeight) => {
+                set_f32_field(&text, 0.1, 100.0, height)
+            }
+            (NodeKind::LineOverlay { x1, .. }, NodeField::LineX1) => {
+                set_f32_field(&text, 0.0, 100.0, x1)
+            }
+            (NodeKind::LineOverlay { y1, .. }, NodeField::LineY1) => {
+                set_f32_field(&text, 0.0, 100.0, y1)
+            }
+            (NodeKind::LineOverlay { x2, .. }, NodeField::LineX2) => {
+                set_f32_field(&text, 0.0, 100.0, x2)
+            }
+            (NodeKind::LineOverlay { y2, .. }, NodeField::LineY2) => {
+                set_f32_field(&text, 0.0, 100.0, y2)
+            }
+            (NodeKind::LineOverlay { thickness, .. }, NodeField::LineThickness) => {
+                set_f32_field(&text, 0.5, 24.0, thickness)
+            }
+            (NodeKind::CurveOverlay { points, .. }, NodeField::CurvePoints) => {
+                *points = text.trim().to_owned();
+                true
+            }
+            (NodeKind::CurveOverlay { thickness, .. }, NodeField::LineThickness) => {
+                set_f32_field(&text, 0.5, 24.0, thickness)
+            }
+            (NodeKind::CircleOverlay { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
+            (NodeKind::CircleOverlay { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::CircleOverlay { radius, .. }, NodeField::CircleRadius) => {
+                set_f32_field(&text, 0.5, 100.0, radius)
+            }
+            (NodeKind::TextOverlay { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
+            (NodeKind::TextOverlay { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::TextOverlay { size, .. }, NodeField::TextSize) => {
+                set_f32_field(&text, 6.0, 200.0, size)
+            }
+            (NodeKind::TextOverlay { text: content, .. }, NodeField::TextContent) => {
+                *content = text;
+                true
+            }
+            (NodeKind::ImageOverlay { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
+            (NodeKind::ImageOverlay { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::ImageOverlay { width, .. }, NodeField::BoxWidth) => {
+                set_f32_field(&text, 0.1, 100.0, width)
+            }
+            (NodeKind::ImageOverlay { height, .. }, NodeField::BoxHeight) => {
+                set_f32_field(&text, 0.1, 100.0, height)
+            }
+            (NodeKind::ImageOverlay { path, .. }, NodeField::ImagePath) => {
+                *path = text.trim().to_owned();
+                true
+            }
+            (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => {
+                set_f32_field(&text, 0.0, 100.0, alpha)
+            }
             (NodeKind::Comment { text: comment }, NodeField::Comment) => {
                 *comment = text;
                 true
@@ -306,6 +493,38 @@ impl Editor {
             (NodeKind::BoxOverlay { width, .. }, NodeField::BoxWidth) => format!("{width:.1}"),
             (NodeKind::BoxOverlay { height, .. }, NodeField::BoxHeight) => format!("{height:.1}"),
             (NodeKind::Crosshair { size, .. }, NodeField::CrosshairSize) => format!("{size:.0}"),
+            (NodeKind::FillRect { x, .. }, NodeField::BoxX) => format!("{x:.1}"),
+            (NodeKind::FillRect { y, .. }, NodeField::BoxY) => format!("{y:.1}"),
+            (NodeKind::FillRect { width, .. }, NodeField::BoxWidth) => format!("{width:.1}"),
+            (NodeKind::FillRect { height, .. }, NodeField::BoxHeight) => format!("{height:.1}"),
+            (NodeKind::LineOverlay { x1, .. }, NodeField::LineX1) => format!("{x1:.1}"),
+            (NodeKind::LineOverlay { y1, .. }, NodeField::LineY1) => format!("{y1:.1}"),
+            (NodeKind::LineOverlay { x2, .. }, NodeField::LineX2) => format!("{x2:.1}"),
+            (NodeKind::LineOverlay { y2, .. }, NodeField::LineY2) => format!("{y2:.1}"),
+            (NodeKind::LineOverlay { thickness, .. }, NodeField::LineThickness) => {
+                format!("{thickness:.1}")
+            }
+            (NodeKind::CurveOverlay { points, .. }, NodeField::CurvePoints) => points.clone(),
+            (NodeKind::CurveOverlay { thickness, .. }, NodeField::LineThickness) => {
+                format!("{thickness:.1}")
+            }
+            (NodeKind::CircleOverlay { x, .. }, NodeField::BoxX) => format!("{x:.1}"),
+            (NodeKind::CircleOverlay { y, .. }, NodeField::BoxY) => format!("{y:.1}"),
+            (NodeKind::CircleOverlay { radius, .. }, NodeField::CircleRadius) => {
+                format!("{radius:.1}")
+            }
+            (NodeKind::TextOverlay { x, .. }, NodeField::BoxX) => format!("{x:.1}"),
+            (NodeKind::TextOverlay { y, .. }, NodeField::BoxY) => format!("{y:.1}"),
+            (NodeKind::TextOverlay { size, .. }, NodeField::TextSize) => format!("{size:.0}"),
+            (NodeKind::TextOverlay { text, .. }, NodeField::TextContent) => text.clone(),
+            (NodeKind::ImageOverlay { x, .. }, NodeField::BoxX) => format!("{x:.1}"),
+            (NodeKind::ImageOverlay { y, .. }, NodeField::BoxY) => format!("{y:.1}"),
+            (NodeKind::ImageOverlay { width, .. }, NodeField::BoxWidth) => format!("{width:.1}"),
+            (NodeKind::ImageOverlay { height, .. }, NodeField::BoxHeight) => {
+                format!("{height:.1}")
+            }
+            (NodeKind::ImageOverlay { path, .. }, NodeField::ImagePath) => path.clone(),
+            (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => format!("{alpha:.0}"),
             (NodeKind::Comment { text }, NodeField::Comment) => text.clone(),
             _ => String::new(),
         }
@@ -333,6 +552,67 @@ impl Editor {
             }
             (NodeKind::Crosshair { size, .. }, NodeField::CrosshairSize) => {
                 *size = value.clamp(2.0, 400.0);
+            }
+            (NodeKind::FillRect { x, .. }, NodeField::BoxX) => {
+                *x = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::FillRect { y, .. }, NodeField::BoxY) => {
+                *y = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::FillRect { width, .. }, NodeField::BoxWidth) => {
+                *width = value.clamp(0.1, 100.0);
+            }
+            (NodeKind::FillRect { height, .. }, NodeField::BoxHeight) => {
+                *height = value.clamp(0.1, 100.0);
+            }
+            (NodeKind::LineOverlay { x1, .. }, NodeField::LineX1) => {
+                *x1 = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::LineOverlay { y1, .. }, NodeField::LineY1) => {
+                *y1 = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::LineOverlay { x2, .. }, NodeField::LineX2) => {
+                *x2 = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::LineOverlay { y2, .. }, NodeField::LineY2) => {
+                *y2 = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::LineOverlay { thickness, .. }, NodeField::LineThickness)
+            | (NodeKind::CurveOverlay { thickness, .. }, NodeField::LineThickness) => {
+                *thickness = value.clamp(0.5, 24.0);
+            }
+            (NodeKind::CircleOverlay { x, .. }, NodeField::BoxX) => {
+                *x = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::CircleOverlay { y, .. }, NodeField::BoxY) => {
+                *y = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::CircleOverlay { radius, .. }, NodeField::CircleRadius) => {
+                *radius = value.clamp(0.5, 100.0);
+            }
+            (NodeKind::TextOverlay { x, .. }, NodeField::BoxX) => {
+                *x = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::TextOverlay { y, .. }, NodeField::BoxY) => {
+                *y = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::TextOverlay { size, .. }, NodeField::TextSize) => {
+                *size = value.clamp(6.0, 200.0);
+            }
+            (NodeKind::ImageOverlay { x, .. }, NodeField::BoxX) => {
+                *x = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::ImageOverlay { y, .. }, NodeField::BoxY) => {
+                *y = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::ImageOverlay { width, .. }, NodeField::BoxWidth) => {
+                *width = value.clamp(0.1, 100.0);
+            }
+            (NodeKind::ImageOverlay { height, .. }, NodeField::BoxHeight) => {
+                *height = value.clamp(0.1, 100.0);
+            }
+            (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => {
+                *alpha = value.clamp(0.0, 100.0);
             }
             _ => {}
         }
@@ -401,11 +681,6 @@ impl Editor {
         self.sync_property_input(cx);
         self.status = "节点已添加".to_owned();
         cx.notify();
-    }
-
-    fn add_node_from_palette(&mut self, kind: NodeKind, cx: &mut Context<Self>) {
-        let anchor = self.palette_anchor;
-        self.add_node_at(kind, anchor, cx);
     }
 
     fn complete_connection(&mut self, target: (u64, String), cx: &mut Context<Self>) {
@@ -686,6 +961,312 @@ impl Editor {
         .detach();
     }
 
+    fn ai_send(&mut self, cx: &mut Context<Self>) {
+        if self.ai_thinking {
+            self.ai_status = "正在等待 AI 回复…".to_owned();
+            cx.notify();
+            return;
+        }
+        let text = self.ai_prompt_input.read(cx).content().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if !self.ai_settings.is_configured() {
+            self.ai_settings_open = true;
+            self.ai_sync_settings_inputs(cx);
+            self.ai_status = "请先在 AI 设置里填写 Base URL、模型和 API Key".to_owned();
+            cx.notify();
+            return;
+        }
+        self.ai_prompt_input
+            .update(cx, |input, cx| input.set_content_silent("", cx));
+        let history = self.ai_messages.clone();
+        self.ai_messages.push(ChatMessage::user(text.clone()));
+        self.ai_scroll
+            .scroll_to_item(self.ai_messages.len().saturating_sub(1));
+        self.ai_pending = None;
+        self.ai_thinking = true;
+        self.ai_status = format!(
+            "正在请求 {} · {}…",
+            self.ai_settings.display_name(),
+            self.ai_settings.model
+        );
+        self.ai_job = Some(ai::start_chat(
+            self.ai_settings.clone(),
+            history,
+            text,
+            self.graph.clone(),
+            self.selected,
+        ));
+        self.ai_poll(cx);
+        cx.notify();
+    }
+
+    fn ai_quick_prompt(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        self.ai_prompt_input.update(cx, |input, cx| {
+            input.set_content_silent(prompt, cx);
+        });
+        self.ai_send(cx);
+    }
+
+    fn ai_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            loop {
+                executor.timer(std::time::Duration::from_millis(120)).await;
+                let keep_polling = this
+                    .update(cx, |this, cx| {
+                        let Some(job) = this.ai_job.as_ref() else {
+                            return false;
+                        };
+                        let Some(result) = job.try_take() else {
+                            return true;
+                        };
+                        this.ai_handle_result(result, cx);
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn ai_handle_result(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.ai_job = None;
+        self.ai_thinking = false;
+        let testing = std::mem::take(&mut self.ai_testing);
+        match result {
+            Ok(raw) => {
+                if testing {
+                    self.ai_status = format!("连接成功：{}", shorten_text(raw.trim(), 80));
+                } else {
+                    let reply = ai::parse_reply(&raw);
+                    let text = if reply.text.trim().is_empty() {
+                        raw.trim().to_owned()
+                    } else {
+                        reply.text
+                    };
+                    if !text.is_empty() {
+                        self.ai_messages.push(ChatMessage::assistant(text));
+                    }
+                    if reply.actions.is_empty() {
+                        self.ai_status = "回答完成".to_owned();
+                    } else if self.ai_settings.auto_apply {
+                        let (applied, errors) = self.apply_ai_actions(&reply.actions, cx);
+                        self.ai_status = if errors.is_empty() {
+                            format!("已自动应用 {applied} 项改动")
+                        } else {
+                            format!(
+                                "已应用 {applied} 项，{} 项失败：{}",
+                                errors.len(),
+                                errors.join("；")
+                            )
+                        };
+                    } else {
+                        self.ai_status = format!(
+                            "AI 返回 {} 项改动，确认后点击「应用改动」",
+                            reply.actions.len()
+                        );
+                        self.ai_pending = Some(reply.actions);
+                    }
+                }
+            }
+            Err(error) => {
+                if testing {
+                    self.ai_status = format!("连接失败：{error}");
+                } else {
+                    self.ai_messages
+                        .push(ChatMessage::assistant(format!("请求失败：{error}")));
+                    self.ai_status = format!("请求失败：{error}");
+                }
+            }
+        }
+        self.ai_scroll
+            .scroll_to_item(self.ai_messages.len().saturating_sub(1));
+        cx.notify();
+    }
+
+    fn ai_apply_pending(&mut self, cx: &mut Context<Self>) {
+        let Some(actions) = self.ai_pending.take() else {
+            return;
+        };
+        let (applied, errors) = self.apply_ai_actions(&actions, cx);
+        self.ai_status = if errors.is_empty() {
+            format!("已应用 {applied} 项改动")
+        } else {
+            format!(
+                "已应用 {applied} 项，{} 项失败：{}",
+                errors.len(),
+                errors.join("；")
+            )
+        };
+        cx.notify();
+    }
+
+    /// 把 AI 指令应用到节点图，返回（成功数，错误列表）。
+    fn apply_ai_actions(
+        &mut self,
+        actions: &[AiAction],
+        cx: &mut Context<Self>,
+    ) -> (usize, Vec<String>) {
+        let clears = actions
+            .iter()
+            .any(|action| matches!(action, AiAction::Clear));
+        let should_fit = actions
+            .iter()
+            .any(|action| matches!(action, AiAction::Fit));
+        let should_run = actions
+            .iter()
+            .any(|action| matches!(action, AiAction::Run));
+        let should_stop = actions
+            .iter()
+            .any(|action| matches!(action, AiAction::Stop));
+
+        if clears {
+            stop_runtime(&mut self.runtime);
+            self.overlay.set_enabled(false);
+            add_ai_note(&mut self.ai_messages, "已清空流程");
+        }
+        let result = ai::apply_actions_to_graph(&mut self.graph, actions);
+        if let Some(id) = result.added.first().copied() {
+            self.selected = Some(id);
+            self.selected_nodes.clear();
+            self.selected_nodes.insert(id);
+            self.selected_edge = None;
+        }
+        self.overlay.update_graph(&self.graph);
+        if should_fit {
+            self.pending_initial_fit = true;
+        }
+        if should_stop {
+            if self.runtime.take().is_some() {
+                self.overlay.set_enabled(false);
+                self.status = "流程已停止".to_owned();
+            }
+        } else if should_run && self.runtime.is_none() && self.graph.validate().is_ok() {
+            self.toggle_runtime(cx);
+        }
+        cx.notify();
+        (result.applied, result.errors)
+    }
+
+    fn ai_sync_settings_inputs(&mut self, cx: &mut Context<Self>) {
+        self.ai_auto_apply = self.ai_settings.auto_apply;
+        self.ai_provider_index = ai::provider_presets()
+            .iter()
+            .position(|preset| preset.id == self.ai_settings.provider_id)
+            .unwrap_or(0);
+        let updates = [
+            (self.ai_base_input.clone(), self.ai_settings.base_url.clone()),
+            (self.ai_key_input.clone(), self.ai_settings.api_key.clone()),
+            (self.ai_model_input.clone(), self.ai_settings.model.clone()),
+            (
+                self.ai_system_input.clone(),
+                self.ai_settings.system_prompt.clone(),
+            ),
+            (
+                self.ai_temp_input.clone(),
+                format!("{:.2}", self.ai_settings.temperature),
+            ),
+        ];
+        for (input, text) in updates {
+            input.update(cx, |input, cx| input.set_content_silent(text, cx));
+        }
+    }
+
+    fn ai_settings_from_form(&self, cx: &mut Context<Self>) -> AiSettings {
+        let mut settings = self.ai_settings.clone();
+        if let Some(preset) = ai::provider_presets().get(self.ai_provider_index) {
+            settings.provider_id = preset.id.to_owned();
+            settings.protocol = preset.protocol;
+        }
+        settings.base_url = self.ai_base_input.read(cx).content().trim().to_owned();
+        settings.api_key = self.ai_key_input.read(cx).content().trim().to_owned();
+        settings.model = self.ai_model_input.read(cx).content().trim().to_owned();
+        if let Ok(temperature) = self.ai_temp_input.read(cx).content().trim().parse::<f32>() {
+            settings.temperature = temperature.clamp(0.0, 2.0);
+        }
+        settings.system_prompt = self.ai_system_input.read(cx).content().to_owned();
+        settings.auto_apply = self.ai_auto_apply;
+        settings
+    }
+
+    fn open_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_settings_open = true;
+        self.ai_sync_settings_inputs(cx);
+        let focus_target = self.ai_base_input.clone();
+        window.on_next_frame(move |window, cx| {
+            focus_target.update(cx, |input, cx| {
+                input.focus_handle(cx).focus(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn close_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_settings_open = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn save_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.ai_settings_from_form(cx);
+        let saved = settings.save();
+        self.ai_settings = settings;
+        self.ai_settings_open = false;
+        self.ai_status = match saved {
+            Ok(()) => "AI 设置已保存".to_owned(),
+            Err(error) => format!("AI 设置已应用，但保存失败：{error}"),
+        };
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn select_ai_provider(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(preset) = ai::provider_presets().get(index).cloned() else {
+            return;
+        };
+        self.ai_provider_index = index;
+        self.ai_base_input.update(cx, |input, cx| {
+            input.set_content_silent(preset.base_url.to_owned(), cx);
+        });
+        self.ai_model_input.update(cx, |input, cx| {
+            input.set_content_silent(preset.model.to_owned(), cx);
+        });
+        self.ai_status = format!("已选择 {}（{}）", preset.name, preset.note);
+        cx.notify();
+    }
+
+    fn ai_test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.ai_thinking {
+            return;
+        }
+        let settings = self.ai_settings_from_form(cx);
+        if !settings.is_configured() {
+            self.ai_status = "请先填写 Base URL、模型和 API Key".to_owned();
+            cx.notify();
+            return;
+        }
+        self.ai_testing = true;
+        self.ai_thinking = true;
+        self.ai_status = format!(
+            "正在测试 {} · {}…",
+            settings.display_name(),
+            settings.model
+        );
+        self.ai_job = Some(ai::start_test(settings));
+        self.ai_poll(cx);
+        cx.notify();
+    }
+
+    fn toggle_ai_panel(&mut self, cx: &mut Context<Self>) {
+        self.ai_panel_open = !self.ai_panel_open;
+        cx.notify();
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -694,6 +1275,15 @@ impl Editor {
     ) {
         let key = event.keystroke.key.to_ascii_lowercase();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if self.ai_settings_open {
+            if key == "escape" {
+                self.ai_settings_open = false;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if key == "f5" && !event.keystroke.modifiers.modified() {
             self.toggle_runtime(cx);
             cx.stop_propagation();
@@ -701,6 +1291,16 @@ impl Editor {
         }
         if key == "space" {
             self.space_held = true;
+            return;
+        }
+        if command && key == "," {
+            self.open_ai_settings(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if command && key == "j" {
+            self.toggle_ai_panel(cx);
+            cx.stop_propagation();
             return;
         }
         if command && key == "s" {
@@ -867,6 +1467,9 @@ impl Editor {
                             );
                             this.overlay.update_graph(&this.graph);
                         }
+                        DragMode::ColorPicker { area } => {
+                            this.picker_drag_update(area, pointer, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -926,11 +1529,11 @@ impl Editor {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     let pointer = canvas_position(event);
                     this.pointer = pointer;
-                    this.palette_anchor = pointer;
-                    this.palette_open = true;
+                    this.open_context_menu(pointer, window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -975,6 +1578,9 @@ impl Editor {
                         }
                         this.selected_nodes = selection;
                         this.selected = active;
+                    }
+                    if matches!(this.drag, Some(DragMode::ColorPicker { .. })) {
+                        this.drag = None;
                     }
                     if let Some(target) = this.connection_target() {
                         this.complete_connection(target, cx);
@@ -1080,7 +1686,7 @@ impl Editor {
         }
 
         if self.palette_open {
-            canvas_layer = canvas_layer.child(self.render_palette(cx));
+            canvas_layer = canvas_layer.child(self.render_context_menu(cx));
         }
         if self.color_picker.is_some() {
             canvas_layer = canvas_layer.child(self.render_color_picker(cx));
@@ -1766,6 +2372,7 @@ impl Editor {
                         }),
                 );
             }
+            _ => {}
         }
 
         detail.into_any_element()
@@ -1773,6 +2380,7 @@ impl Editor {
 
     fn render_node_detail(&self, node: &Node, _active: bool, cx: &mut Context<Self>) -> AnyElement {
         let zoom = self.zoom;
+        let detail_node_id = node.id;
         let mut detail = div()
             .flex_1()
             .min_h(px(0.0))
@@ -1945,6 +2553,373 @@ impl Editor {
                         cx,
                     ))
                     .child(self.color_field_row(node, *color, ColorTarget::Crosshair, cx));
+            }
+            NodeKind::FillRect {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                detail = detail
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxX,
+                        "X",
+                        *x,
+                        0.0,
+                        100.0,
+                        &format!("{x:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxY,
+                        "Y",
+                        *y,
+                        0.0,
+                        100.0,
+                        &format!("{y:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxWidth,
+                        "宽",
+                        *width,
+                        0.1,
+                        100.0,
+                        &format!("{width:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxHeight,
+                        "高",
+                        *height,
+                        0.1,
+                        100.0,
+                        &format!("{height:.0}%"),
+                        cx,
+                    ))
+                    .child(self.color_field_row(node, *color, ColorTarget::FillRect, cx));
+            }
+            NodeKind::LineOverlay {
+                x1,
+                y1,
+                x2,
+                y2,
+                thickness,
+                color,
+            } => {
+                detail = detail
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::LineX1,
+                        "X1",
+                        *x1,
+                        0.0,
+                        100.0,
+                        &format!("{x1:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::LineY1,
+                        "Y1",
+                        *y1,
+                        0.0,
+                        100.0,
+                        &format!("{y1:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::LineX2,
+                        "X2",
+                        *x2,
+                        0.0,
+                        100.0,
+                        &format!("{x2:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::LineY2,
+                        "Y2",
+                        *y2,
+                        0.0,
+                        100.0,
+                        &format!("{y2:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::LineThickness,
+                        "粗细",
+                        *thickness,
+                        0.5,
+                        24.0,
+                        &format!("{thickness:.1} px"),
+                        cx,
+                    ))
+                    .child(self.color_field_row(node, *color, ColorTarget::Line, cx));
+            }
+            NodeKind::CurveOverlay {
+                points,
+                thickness,
+                color,
+            } => {
+                detail = detail
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::CurvePoints,
+                        "点列",
+                        points,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("格式：x1,y1;x2,y2;…（百分比坐标）"),
+                    )
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::LineThickness,
+                        "粗细",
+                        *thickness,
+                        0.5,
+                        24.0,
+                        &format!("{thickness:.1} px"),
+                        cx,
+                    ))
+                    .child(self.color_field_row(node, *color, ColorTarget::Curve, cx));
+            }
+            NodeKind::CircleOverlay {
+                x,
+                y,
+                radius,
+                filled,
+                color,
+            } => {
+                detail = detail
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxX,
+                        "X",
+                        *x,
+                        0.0,
+                        100.0,
+                        &format!("{x:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxY,
+                        "Y",
+                        *y,
+                        0.0,
+                        100.0,
+                        &format!("{y:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::CircleRadius,
+                        "半径",
+                        *radius,
+                        0.5,
+                        100.0,
+                        &format!("{radius:.0}%"),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0 * zoom))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .child("实心填充"),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("circle-filled-{}", node.id))
+                                    .px(px(8.0 * zoom))
+                                    .py(px(3.0 * zoom))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(COLOR_BG))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(if *filled {
+                                        COLOR_ACCENT
+                                    } else {
+                                        COLOR_MUTED
+                                    }))
+                                    .cursor_pointer()
+                                    .child(if *filled { "开" } else { "关" })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_circle_filled(detail_node_id, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(self.color_field_row(node, *color, ColorTarget::Circle, cx));
+            }
+            NodeKind::TextOverlay {
+                x,
+                y,
+                size,
+                text,
+                color,
+            } => {
+                detail = detail
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxX,
+                        "X",
+                        *x,
+                        0.0,
+                        100.0,
+                        &format!("{x:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxY,
+                        "Y",
+                        *y,
+                        0.0,
+                        100.0,
+                        &format!("{y:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::TextSize,
+                        "字号",
+                        *size,
+                        6.0,
+                        200.0,
+                        &format!("{size:.0} px"),
+                        cx,
+                    ))
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::TextContent,
+                        "文字",
+                        text,
+                        cx,
+                    ))
+                    .child(self.color_field_row(node, *color, ColorTarget::Text, cx));
+            }
+            NodeKind::ImageOverlay {
+                x,
+                y,
+                width,
+                height,
+                path,
+                alpha,
+            } => {
+                detail = detail
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxX,
+                        "X",
+                        *x,
+                        0.0,
+                        100.0,
+                        &format!("{x:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxY,
+                        "Y",
+                        *y,
+                        0.0,
+                        100.0,
+                        &format!("{y:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxWidth,
+                        "宽",
+                        *width,
+                        0.1,
+                        100.0,
+                        &format!("{width:.0}%"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::BoxHeight,
+                        "高",
+                        *height,
+                        0.1,
+                        100.0,
+                        &format!("{height:.0}%"),
+                        cx,
+                    ))
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::ImagePath,
+                        "路径",
+                        path,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0 * zoom))
+                            .child(
+                                div()
+                                    .id(format!("choose-image-{}", node.id))
+                                    .flex_1()
+                                    .h(px(22.0 * zoom))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(COLOR_BG))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(COLOR_ACCENT))
+                                    .cursor_pointer()
+                                    .child("选择图片…")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.choose_image_path(detail_node_id, window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .child(format!("不透明度 {alpha:.0}%")),
+                            ),
+                    )
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::ImageAlpha,
+                        "透明度",
+                        *alpha,
+                        0.0,
+                        100.0,
+                        &format!("{alpha:.0}%"),
+                        cx,
+                    ));
             }
             NodeKind::Comment { text } => {
                 detail = detail.child(self.text_field_row(
@@ -2256,8 +3231,8 @@ impl Editor {
                             this.open_color_picker(
                                 node_id,
                                 target,
-                                left.clamp(8.0, (this.canvas_size.0 - 230.0).max(8.0)),
-                                top.clamp(8.0, (this.canvas_size.1 - 230.0).max(8.0)),
+                                left.clamp(8.0, (this.canvas_size.0 - 310.0).max(8.0)),
+                                top.clamp(8.0, (this.canvas_size.1 - PICKER_HEIGHT).max(8.0)),
                                 window,
                                 cx,
                             );
@@ -2291,6 +3266,48 @@ impl Editor {
         cx.notify();
     }
 
+    fn toggle_circle_filled(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(node) = self.graph.node_mut(id) {
+            if let NodeKind::CircleOverlay { filled, .. } = &mut node.kind {
+                *filled = !*filled;
+            }
+        }
+        self.overlay.update_graph(&self.graph);
+        cx.notify();
+    }
+
+    fn choose_image_path(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let text = path.to_string_lossy().into_owned();
+        if let Some(node) = self.graph.node_mut(id) {
+            if let NodeKind::ImageOverlay { path, .. } = &mut node.kind {
+                *path = text;
+            }
+        }
+        self.overlay.update_graph(&self.graph);
+        self.status = "图片路径已更新".to_owned();
+        cx.notify();
+    }
+
+    fn node_color(&self, node_id: u64, target: ColorTarget) -> Option<u32> {
+        let node = self.graph.node(node_id)?;
+        match (&node.kind, target) {
+            (NodeKind::BoxOverlay { color, .. }, ColorTarget::Box) => Some(*color),
+            (NodeKind::Crosshair { color, .. }, ColorTarget::Crosshair) => Some(*color),
+            (NodeKind::FillRect { color, .. }, ColorTarget::FillRect) => Some(*color),
+            (NodeKind::LineOverlay { color, .. }, ColorTarget::Line) => Some(*color),
+            (NodeKind::CurveOverlay { color, .. }, ColorTarget::Curve) => Some(*color),
+            (NodeKind::CircleOverlay { color, .. }, ColorTarget::Circle) => Some(*color),
+            (NodeKind::TextOverlay { color, .. }, ColorTarget::Text) => Some(*color),
+            _ => None,
+        }
+    }
+
     fn open_color_picker(
         &mut self,
         node_id: u64,
@@ -2300,15 +3317,8 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let color = self
-            .graph
-            .node(node_id)
-            .and_then(|node| match (&node.kind, target) {
-                (NodeKind::BoxOverlay { color, .. }, ColorTarget::Box)
-                | (NodeKind::Crosshair { color, .. }, ColorTarget::Crosshair) => Some(*color),
-                _ => None,
-            })
-            .unwrap_or(0xFFFFFF);
+        let color = self.node_color(node_id, target).unwrap_or(0xFF_FFFFFF);
+        let (hue, saturation, value) = rgb_to_hsv(color);
         self.editing_field = None;
         self.palette_open = false;
         self.color_picker = Some(ColorPickerState {
@@ -2316,9 +3326,13 @@ impl Editor {
             target,
             left,
             top,
+            hue,
+            saturation,
+            value,
+            alpha: color_alpha_byte(color) as f32 / 255.0,
         });
         self.color_input.update(cx, |input, cx| {
-            input.set_content_silent(format!("#{:06X}", color & 0xFF_FFFF), cx);
+            input.set_content_silent(format_hex_color(color), cx);
         });
         let color_input = self.color_input.clone();
         window.on_next_frame(move |window, cx| {
@@ -2331,121 +3345,641 @@ impl Editor {
     }
 
     fn set_color(&mut self, node_id: u64, target: ColorTarget, color: u32, cx: &mut Context<Self>) {
+        let color = normalize_argb(color);
         let Some(node) = self.graph.node_mut(node_id) else {
             return;
         };
-        match (&mut node.kind, target) {
-            (NodeKind::BoxOverlay { color: current, .. }, ColorTarget::Box)
-            | (NodeKind::Crosshair { color: current, .. }, ColorTarget::Crosshair) => {
-                *current = color & 0xFF_FFFF;
+        let updated = match (&mut node.kind, target) {
+            (NodeKind::BoxOverlay { color: current, .. }, ColorTarget::Box) => {
+                *current = color;
+                true
             }
-            _ => return,
+            (NodeKind::Crosshair { color: current, .. }, ColorTarget::Crosshair) => {
+                *current = color;
+                true
+            }
+            (NodeKind::FillRect { color: current, .. }, ColorTarget::FillRect) => {
+                *current = color;
+                true
+            }
+            (NodeKind::LineOverlay { color: current, .. }, ColorTarget::Line) => {
+                *current = color;
+                true
+            }
+            (NodeKind::CurveOverlay { color: current, .. }, ColorTarget::Curve) => {
+                *current = color;
+                true
+            }
+            (NodeKind::CircleOverlay { color: current, .. }, ColorTarget::Circle) => {
+                *current = color;
+                true
+            }
+            (NodeKind::TextOverlay { color: current, .. }, ColorTarget::Text) => {
+                *current = color;
+                true
+            }
+            _ => false,
+        };
+        if updated {
+            self.overlay.update_graph(&self.graph);
+            cx.notify();
         }
-        self.overlay.update_graph(&self.graph);
-        cx.notify();
+    }
+
+    fn picker_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.color_picker else {
+            return;
+        };
+        let rgb = hsv_to_rgb(picker.hue, picker.saturation, picker.value);
+        let alpha = (picker.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let color = argb(rgb, alpha);
+        self.set_color(picker.node_id, picker.target, color, cx);
+        self.color_input.update(cx, |input, cx| {
+            input.set_content_silent(format_hex_color(color), cx);
+        });
+    }
+
+    fn picker_drag_update(&mut self, area: PickerArea, pointer: (f32, f32), cx: &mut Context<Self>) {
+        let Some(mut picker) = self.color_picker else {
+            return;
+        };
+        match area {
+            PickerArea::Wheel => {
+                let center = (
+                    picker.left + PICKER_WHEEL_CENTER_X,
+                    picker.top + PICKER_WHEEL_CENTER_Y,
+                );
+                let dx = pointer.0 - center.0;
+                let dy = pointer.1 - center.1;
+                if dx.abs() + dy.abs() > 0.5 {
+                    picker.hue = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
+                }
+            }
+            PickerArea::Square => {
+                let left = picker.left + PICKER_SQUARE_LEFT;
+                let top = picker.top + PICKER_SQUARE_TOP;
+                picker.saturation =
+                    ((pointer.0 - left) / PICKER_SQUARE_SIZE).clamp(0.0, 1.0);
+                picker.value = 1.0 - ((pointer.1 - top) / PICKER_SQUARE_SIZE).clamp(0.0, 1.0);
+            }
+            PickerArea::Hue => picker.hue = picker_bar_ratio(picker.left, pointer.0),
+            PickerArea::Saturation => {
+                picker.saturation = picker_bar_ratio(picker.left, pointer.0);
+            }
+            PickerArea::Value => picker.value = picker_bar_ratio(picker.left, pointer.0),
+            PickerArea::Alpha => picker.alpha = picker_bar_ratio(picker.left, pointer.0),
+        }
+        self.color_picker = Some(picker);
+        self.picker_apply(cx);
+    }
+
+    fn picker_bar_row(
+        &self,
+        picker: ColorPickerState,
+        area: PickerArea,
+        label: &str,
+        content: AnyElement,
+        ratio: f32,
+        value_text: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let knob_left = (PICKER_BAR_WIDTH - 12.0) * ratio.clamp(0.0, 1.0);
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(18.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .id(format!("picker-bar-{}", area as usize))
+                    .relative()
+                    .w(px(PICKER_BAR_WIDTH))
+                    .h(px(14.0))
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .child(content)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(knob_left))
+                            .top(px(1.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .rounded(px(3.0))
+                            .border_2()
+                            .border_color(rgb(0xFFFFFF))
+                            .bg(rgb(hsv_to_rgb(
+                                picker.hue,
+                                picker.saturation,
+                                picker.value,
+                            ))),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event, _, cx| {
+                            let pointer = canvas_position(event);
+                            this.drag = Some(DragMode::ColorPicker { area });
+                            this.picker_drag_update(area, pointer, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex()
+                    .justify_end()
+                    .text_size(px(10.0))
+                    .text_color(rgb(COLOR_TEXT))
+                    .child(value_text.to_owned()),
+            )
+            .into_any_element()
     }
 
     fn render_color_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(picker) = self.color_picker else {
             return div().into_any_element();
         };
-        let palette = [
-            0xFFFFFF, 0xE37676, 0x59C98E, 0x4C9AFF, 0xFFD34D, 0xF06CC8, 0x34D4E5, 0xFF8A3D,
+        let hue_color = hsv_to_rgb(picker.hue, 1.0, 1.0);
+        let current_color = argb(
+            hsv_to_rgb(picker.hue, picker.saturation, picker.value),
+            (picker.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+
+        // 色轮 + 内部 SV 方块
+        let wheel = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                paint_color_wheel(bounds, picker, window);
+            },
+        )
+        .w(px(PICKER_WHEEL_SIZE))
+        .h(px(PICKER_WHEEL_SIZE));
+        let sv_square = div()
+            .absolute()
+            .left(px(PICKER_SQUARE_INSET))
+            .top(px(PICKER_SQUARE_INSET))
+            .w(px(PICKER_SQUARE_SIZE))
+            .h(px(PICKER_SQUARE_SIZE))
+            .rounded(px(2.0))
+            .bg(rgb(hue_color))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(rgba(0xFFFFFF00), 0.0),
+                        linear_color_stop(rgba(0xFFFFFFFF), 1.0),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x00000000), 0.0),
+                        linear_color_stop(rgba(0x000000FF), 1.0),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(picker.saturation * PICKER_SQUARE_SIZE - 6.0))
+                    .top(px((1.0 - picker.value) * PICKER_SQUARE_SIZE - 6.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(0xFFFFFF))
+                    .bg(rgb(rgb_parts(current_color))),
+            );
+        let wheel_area = div()
+            .relative()
+            .w(px(PICKER_WHEEL_SIZE))
+            .h(px(PICKER_WHEEL_SIZE))
+            .child(wheel)
+            .child(sv_square)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, _, cx| {
+                    let pointer = canvas_position(event);
+                    let Some(picker) = this.color_picker else {
+                        return;
+                    };
+                    let local_x = pointer.0 - (picker.left + PICKER_PAD);
+                    let local_y = pointer.1 - (picker.top + PICKER_WHEEL_TOP);
+                    let square_right = PICKER_SQUARE_LEFT + PICKER_SQUARE_SIZE;
+                    let square_bottom = PICKER_SQUARE_TOP - PICKER_WHEEL_TOP + PICKER_SQUARE_SIZE;
+                    let area = if local_x >= PICKER_SQUARE_LEFT
+                        && local_x <= square_right
+                        && local_y >= PICKER_SQUARE_TOP - PICKER_WHEEL_TOP
+                        && local_y <= square_bottom
+                    {
+                        PickerArea::Square
+                    } else {
+                        PickerArea::Wheel
+                    };
+                    this.drag = Some(DragMode::ColorPicker { area });
+                    this.picker_drag_update(area, pointer, cx);
+                    cx.stop_propagation();
+                }),
+            );
+
+        // 渐变条
+        let hue_ratio = picker.hue;
+        let mut hue_bar = div().absolute().left(px(0.0)).top(px(0.0)).w_full().h_full().flex();
+        for index in 0..6 {
+            let start = index as f32 / 6.0;
+            let end = (index + 1) as f32 / 6.0;
+            hue_bar = hue_bar.child(
+                div().flex_1().h_full().bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(hsla(start, 0.9, 0.55, 1.0), 0.0),
+                    linear_color_stop(hsla(end, 0.9, 0.55, 1.0), 1.0),
+                )),
+            );
+        }
+        let saturation_bar = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .bg(linear_gradient(
+                90.0,
+                linear_color_stop(rgba(0xFFFFFFFF), 0.0),
+                linear_color_stop(hsla(picker.hue, 1.0, 0.5, 1.0), 1.0),
+            ));
+        let value_bar = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .bg(linear_gradient(
+                90.0,
+                linear_color_stop(rgba(0x000000FF), 0.0),
+                linear_color_stop(hsla(picker.hue, 1.0, 0.5, 1.0), 1.0),
+            ));
+        let alpha_bar = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .bg(checkerboard(rgba(0xB4B4B4FF), 6.0))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w_full()
+                    .h_full()
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(hsla(picker.hue, picker.saturation, 0.5, 0.0), 0.0),
+                        linear_color_stop(hsla(picker.hue, picker.saturation, 0.5, 1.0), 1.0),
+                    )),
+            );
+
+        let brightness = |this: &mut Self, factor: f32, cx: &mut Context<Self>| {
+            if let Some(mut picker) = this.color_picker {
+                picker.value = (picker.value * factor).clamp(0.02, 1.0);
+                this.color_picker = Some(picker);
+                this.picker_apply(cx);
+            }
+        };
+        let mut presets = div().w_full().flex().items_center().gap(px(4.0));
+        let preset_labels = ["-2", "-1", "", "+1", "+2"];
+        let preset_factors = [0.5_f32, 0.78, 1.0, 1.28, 1.6];
+        for (index, (label, factor)) in preset_labels
+            .into_iter()
+            .zip(preset_factors.into_iter())
+            .enumerate()
+        {
+            let factor = factor;
+            if label.is_empty() {
+                presets = presets.child(
+                    div()
+                        .flex_1()
+                        .h(px(28.0))
+                        .rounded(px(4.0))
+                        .border_2()
+                        .border_color(rgb(0xFFFFFF))
+                        .bg(rgb(rgb_parts(current_color))),
+                );
+            } else {
+                presets = presets.child(
+                    div()
+                        .id(format!("picker-brightness-{index}"))
+                        .flex_1()
+                        .h(px(28.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .bg(rgb(0x1B2028))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xC6D0DE))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x262E3A)))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                brightness(this, factor, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+        }
+
+        let swatches = [
+            0xE37676, 0xE8966A, 0xE8C46A, 0x8FCE6A, 0x59C98E, 0x4FD6C0, 0x34D4E5, 0x4C9AFF,
+            0x7A8CFF, 0xA970FF, 0xD66CF0, 0xF06CC8, 0xFFFFFF, 0xB6BFCB, 0x6E7887, 0x20262F,
         ];
-        let panel = div()
+        let mut swatch_grid = div().w_full().flex().flex_wrap().gap(px(4.0));
+        for (index, color) in swatches.into_iter().enumerate() {
+            swatch_grid = swatch_grid.child(
+                div()
+                    .id(format!("picker-swatch-{index}"))
+                    .w(px(21.0))
+                    .h(px(21.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(0x39445A))
+                    .bg(rgb(color))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let color = 0xFF00_0000 | color;
+                            let (hue, saturation, value) = rgb_to_hsv(color);
+                            if let Some(mut picker) = this.color_picker {
+                                picker.hue = hue;
+                                picker.saturation = saturation;
+                                picker.value = value;
+                                this.color_picker = Some(picker);
+                                this.picker_apply(cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
+        div()
             .absolute()
             .left(px(picker.left))
             .top(px(picker.top))
-            .w(px(214.0))
-            .p(px(10.0))
+            .w(px(PICKER_WIDTH))
+            .p(px(PICKER_PAD))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .rounded(px(10.0))
+            .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(COLOR_BORDER))
-            .bg(rgb(COLOR_PANEL))
+            .border_color(rgb(0x39445A))
+            .bg(rgb(0x1E1E1E))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(COLOR_TEXT))
-                    .child("选择颜色"),
-            )
-            .child(div().flex().flex_wrap().gap(px(6.0)).children(
-                palette.into_iter().enumerate().map(|(index, color)| {
-                    div()
-                        .id(format!("color-preset-{index}"))
-                        .w(px(24.0))
-                        .h(px(24.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(rgb(COLOR_BORDER))
-                        .bg(rgb(color))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_color(picker.node_id, picker.target, color, cx);
-                            }),
-                        )
-                }),
-            ))
-            .child(
-                input(&self.color_input, cx)
+                    .h(px(26.0))
                     .w_full()
-                    .h(px(30.0))
-                    .px(px(7.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(rgb(COLOR_BORDER))
-                    .bg(rgb(COLOR_BG))
-                    .text_color(rgb(COLOR_TEXT)),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xE37676)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xE8E8E8))
+                                    .child("HDR 颜色"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(0xFFFFFF).opacity(0.35))
+                            .bg(rgb(rgb_parts(current_color))),
+                    ),
             )
+            .child(div().h(px(8.0)))
+            .child(wheel_area)
+            .child(div().h(px(10.0)))
             .child(
-                button("apply-color", "应用").on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(picker) = this.color_picker {
-                        let text = this.color_input.read(cx).content().to_owned();
-                        if let Some(color) = parse_color(&text) {
-                            this.set_color(picker.node_id, picker.target, color, cx);
-                        } else {
-                            this.status = "颜色格式无效".to_owned();
-                            cx.notify();
-                        }
-                    }
-                })),
-            );
-        panel.into_any_element()
+                div()
+                    .w_full()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .h(px(20.0))
+                            .px(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x2A2A2A))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xD8D8D8))
+                            .child("HSV")
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(0x9A9A9A))
+                                    .child("▾"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(0x9A9A9A))
+                            .child(format!(
+                                "H {:.0}°  S {:.0}%  V {:.0}%  A {:.0}%",
+                                picker.hue * 360.0,
+                                picker.saturation * 100.0,
+                                picker.value * 100.0,
+                                picker.alpha * 100.0
+                            )),
+                    ),
+            )
+            .child(div().h(px(6.0)))
+            .child(self.picker_bar_row(
+                picker,
+                PickerArea::Hue,
+                "H",
+                hue_bar.into_any_element(),
+                hue_ratio,
+                &format!("{:.0}", picker.hue * 360.0),
+                cx,
+            ))
+            .child(div().h(px(6.0)))
+            .child(self.picker_bar_row(
+                picker,
+                PickerArea::Saturation,
+                "S",
+                saturation_bar.into_any_element(),
+                picker.saturation,
+                &format!("{:.0}", picker.saturation * 100.0),
+                cx,
+            ))
+            .child(div().h(px(6.0)))
+            .child(self.picker_bar_row(
+                picker,
+                PickerArea::Value,
+                "V",
+                value_bar.into_any_element(),
+                picker.value,
+                &format!("{:.0}", picker.value * 100.0),
+                cx,
+            ))
+            .child(div().h(px(6.0)))
+            .child(self.picker_bar_row(
+                picker,
+                PickerArea::Alpha,
+                "A",
+                alpha_bar.into_any_element(),
+                picker.alpha,
+                &format!("{:.0}", picker.alpha * 100.0),
+                cx,
+            ))
+            .child(div().h(px(8.0)))
+            .child(presets)
+            .child(div().h(px(8.0)))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0x9A9A9A))
+                            .child("色板"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(0x6E6E6E))
+                            .child("点击套用"),
+                    ),
+            )
+            .child(div().h(px(5.0)))
+            .child(swatch_grid)
+            .child(div().h(px(8.0)))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        input(&self.color_input, cx)
+                            .flex_1()
+                            .h(px(28.0))
+                            .px(px(7.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(rgb(0x3C3C3C))
+                            .bg(rgb(0x141414))
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xE8E8E8)),
+                    )
+                    .child(
+                        button("picker-apply", "应用").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                let text = this.color_input.read(cx).content().to_owned();
+                                if let Some(color) = parse_color(&text) {
+                                    if let Some(mut picker) = this.color_picker {
+                                        let (hue, saturation, value) = rgb_to_hsv(color);
+                                        picker.hue = hue;
+                                        picker.saturation = saturation;
+                                        picker.value = value;
+                                        picker.alpha =
+                                            color_alpha_byte(color) as f32 / 255.0;
+                                        this.color_picker = Some(picker);
+                                        this.picker_apply(cx);
+                                    }
+                                } else {
+                                    this.status = "颜色格式无效".to_owned();
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .child(
+                        button("picker-close", "完成").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.color_picker = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .into_any_element()
     }
 
-    fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
-        let left = self
-            .palette_anchor
-            .0
-            .clamp(12.0, (self.canvas_size.0 - 230.0).max(12.0));
-        let top = self
-            .palette_anchor
-            .1
-            .clamp(12.0, (self.canvas_size.1 - 390.0).max(12.0));
-        let items = [
+    fn node_menu_catalog() -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
+        vec![
+            ("流程", "start", "开始", NodeKind::Start),
             (
-                "添加进程",
+                "进程与模块",
+                "process",
+                "查找进程",
                 NodeKind::Process {
                     name: "cstrike_win64.exe".to_owned(),
                 },
-                "查找目标进程并输出句柄",
             ),
             (
-                "添加模块",
+                "进程与模块",
+                "module",
+                "获取模块",
                 NodeKind::Module {
                     module: "server.dll".to_owned(),
                 },
-                "读取进程模块基址",
             ),
             (
+                "内存",
+                "read_memory",
                 "读取内存链",
                 NodeKind::ReadMemory {
                     address: 0,
@@ -2453,9 +3987,10 @@ impl Editor {
                     size: 4,
                     value_type: ValueType::U32,
                 },
-                "按多层指针读取数据",
             ),
             (
+                "内存",
+                "write_memory",
                 "写入内存链",
                 NodeKind::WriteMemory {
                     address: 0,
@@ -2463,41 +3998,448 @@ impl Editor {
                     value_type: ValueType::U32,
                     value: "0".to_owned(),
                 },
-                "按多层指针写入数据",
             ),
             (
+                "绘制图形",
+                "box_overlay",
                 "绘制方框",
                 NodeKind::BoxOverlay {
                     x: 40.0,
                     y: 25.0,
                     width: 20.0,
                     height: 50.0,
-                    color: 0x78B5FF,
+                    color: 0xFF78B5FF,
                 },
-                "在 GPU 叠加层绘制方框",
             ),
             (
+                "绘制图形",
+                "fill_rect",
+                "绘制矩形",
+                NodeKind::FillRect {
+                    x: 40.0,
+                    y: 25.0,
+                    width: 20.0,
+                    height: 30.0,
+                    color: 0xFFE8C46A,
+                },
+            ),
+            (
+                "绘制图形",
+                "line",
+                "绘制线条",
+                NodeKind::LineOverlay {
+                    x1: 20.0,
+                    y1: 20.0,
+                    x2: 80.0,
+                    y2: 80.0,
+                    thickness: 2.0,
+                    color: 0xFFFF5A5A,
+                },
+            ),
+            (
+                "绘制图形",
+                "curve",
+                "绘制曲线",
+                NodeKind::CurveOverlay {
+                    points: "10,80;30,20;70,20;90,80".to_owned(),
+                    thickness: 2.0,
+                    color: 0xFF59C98E,
+                },
+            ),
+            (
+                "绘制图形",
+                "circle",
+                "绘制圆形",
+                NodeKind::CircleOverlay {
+                    x: 50.0,
+                    y: 50.0,
+                    radius: 10.0,
+                    filled: false,
+                    color: 0xFFFFD34D,
+                },
+            ),
+            (
+                "绘制图形",
+                "crosshair",
                 "绘制准星",
                 NodeKind::Crosshair {
                     size: 18.0,
-                    color: 0x59C98E,
+                    color: 0xFF59C98E,
                 },
-                "在屏幕中心绘制准星",
             ),
             (
-                "添加注释",
+                "文字与图片",
+                "text",
+                "绘制文字",
+                NodeKind::TextOverlay {
+                    x: 42.0,
+                    y: 20.0,
+                    size: 18.0,
+                    text: "文本".to_owned(),
+                    color: 0xFFFFFFFF,
+                },
+            ),
+            (
+                "文字与图片",
+                "image",
+                "绘制图片",
+                NodeKind::ImageOverlay {
+                    x: 40.0,
+                    y: 20.0,
+                    width: 20.0,
+                    height: 20.0,
+                    path: String::new(),
+                    alpha: 100.0,
+                },
+            ),
+            (
+                "文字与图片",
+                "comment",
+                "注释",
                 NodeKind::Comment {
                     text: "说明".to_owned(),
                 },
-                "画布说明，不参与运行",
             ),
-        ];
-        let mut panel = div()
+        ]
+    }
+
+    fn menu_categories() -> [&'static str; 6] {
+        ["最近", "流程", "进程与模块", "内存", "绘制图形", "文字与图片"]
+    }
+
+    fn menu_category_color(category: &str) -> u32 {
+        match category {
+            "流程" => 0x59C98E,
+            "进程与模块" => 0x6DA9F8,
+            "内存" => 0x34D4E5,
+            "绘制图形" => 0xE8C46A,
+            "文字与图片" => 0xA970FF,
+            _ => 0x79B8FF,
+        }
+    }
+
+    fn menu_visible_items(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
+        let query = self
+            .menu_search_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_lowercase();
+        let catalog = Self::node_menu_catalog();
+        if !query.is_empty() {
+            return catalog
+                .into_iter()
+                .filter(|(category, id, label, _)| {
+                    label.to_lowercase().contains(&query)
+                        || id.contains(&query)
+                        || category.contains(&query)
+                })
+                .collect();
+        }
+        let categories = Self::menu_categories();
+        let category = categories
+            .get(self.menu_category)
+            .copied()
+            .unwrap_or("最近");
+        if category == "最近" {
+            return self
+                .recent_menu
+                .iter()
+                .filter_map(|recent| {
+                    catalog.iter().find(|entry| entry.1 == *recent).cloned()
+                })
+                .collect();
+        }
+        catalog
+            .into_iter()
+            .filter(|(entry_category, ..)| *entry_category == category)
+            .collect()
+    }
+
+    fn menu_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.menu_visible_items(cx).len();
+        if count == 0 {
+            self.menu_selection = 0;
+        } else {
+            let current = self.menu_selection.min(count - 1);
+            self.menu_selection = if delta < 0 {
+                if current == 0 { count - 1 } else { current - 1 }
+            } else {
+                (current + 1) % count
+            };
+        }
+        cx.notify();
+    }
+
+    fn menu_activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.menu_visible_items(cx);
+        let Some((_, id, _, kind)) = items.get(self.menu_selection).cloned() else {
+            return;
+        };
+        self.record_recent_menu(id);
+        let anchor = self.palette_anchor;
+        self.add_node_at(kind, anchor, cx);
+        self.palette_open = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn record_recent_menu(&mut self, id: &'static str) {
+        self.recent_menu.retain(|recent| *recent != id);
+        self.recent_menu.insert(0, id);
+        self.recent_menu.truncate(8);
+    }
+
+    fn open_context_menu(
+        &mut self,
+        anchor: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_anchor = anchor;
+        self.palette_open = true;
+        self.menu_selection = 0;
+        self.menu_category = if self.recent_menu.is_empty() { 1 } else { 0 };
+        self.menu_search_input
+            .update(cx, |input, cx| input.set_content_silent("", cx));
+        let search_input = self.menu_search_input.clone();
+        window.on_next_frame(move |window, cx| {
+            search_input.update(cx, |input, cx| {
+                input.focus_handle(cx).focus(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn render_context_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let width = 552.0;
+        let left = self
+            .palette_anchor
+            .0
+            .clamp(8.0, (self.canvas_size.0 - width - 8.0).max(8.0));
+        let top = self
+            .palette_anchor
+            .1
+            .clamp(8.0, (self.canvas_size.1 - 420.0).max(8.0));
+        let query = self
+            .menu_search_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_lowercase();
+        let query_is_empty = query.is_empty();
+        let catalog = Self::node_menu_catalog();
+        let visible = self.menu_visible_items(cx);
+        let total = visible.len();
+        let selected = self.menu_selection.min(total.saturating_sub(1));
+        let selected_label = visible
+            .get(selected)
+            .map(|(_, _, label, _)| *label)
+            .unwrap_or("—");
+        let categories = Self::menu_categories();
+        let active_index = self.menu_category.min(categories.len() - 1);
+        let active_category = categories[active_index];
+
+        let mut category_rows = div()
+            .id("editor-context-menu-categories")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for (index, category) in categories.iter().enumerate() {
+            let category = *category;
+            let count = if category == "最近" {
+                self.recent_menu.len().min(catalog.len())
+            } else {
+                catalog
+                    .iter()
+                    .filter(|entry| entry.0 == category)
+                    .count()
+            };
+            let active = index == active_index;
+            let color = Self::menu_category_color(category);
+            category_rows = category_rows.child(
+                div()
+                    .id(format!("editor-menu-category-{index}"))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(if active { COLOR_ACCENT } else { COLOR_PANEL }))
+                    .when(active, |row| row.bg(rgb(COLOR_ACCENT).opacity(0.16)))
+                    .hover(|row| row.bg(rgb(COLOR_CARD)))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .text_color(rgb(if active { COLOR_TEXT } else { 0xC5CEDA }))
+                            .child(category),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(format!("{count}")),
+                    )
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.menu_category != index || this.menu_selection != 0 {
+                            this.menu_category = index;
+                            this.menu_selection = 0;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.menu_category = index;
+                        this.menu_selection = 0;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut submenu = div().flex().flex_col().gap(px(2.0));
+        if query_is_empty {
+            submenu = submenu.child(
+                div()
+                    .w_full()
+                    .px(px(6.0))
+                    .pb(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(active_category),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(format!("{total} 项")),
+                    ),
+            );
+            if active_category == "最近" && total == 0 {
+                submenu = submenu.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(14.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("还没有使用过的节点，从其它分类添加后会自动出现在这里"),
+                );
+            }
+        } else {
+            submenu = submenu.child(
+                div()
+                    .w_full()
+                    .px(px(6.0))
+                    .pb(px(3.0))
+                    .text_size(px(9.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child(format!("匹配到 {total} 个节点")),
+            );
+            if total == 0 {
+                submenu = submenu.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(14.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("没有匹配节点"),
+                );
+            }
+        }
+        for (index, (category, id, label, kind)) in visible.into_iter().enumerate() {
+            let accent = kind.accent();
+            let active = index == selected;
+            submenu = submenu.child(
+                div()
+                    .id(format!("editor-menu-item-{id}-{index}"))
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(if active { COLOR_ACCENT } else { COLOR_PANEL }))
+                    .when(active, |row| row.bg(rgb(COLOR_ACCENT).opacity(0.14)))
+                    .hover(|row| row.bg(rgb(COLOR_CARD)))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(rgb(accent)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(if query_is_empty {
+                                category
+                            } else {
+                                kind.title()
+                            }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.menu_selection != index {
+                            this.menu_selection = index;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.record_recent_menu(id);
+                            let anchor = this.palette_anchor;
+                            this.add_node_at(kind.clone(), anchor, cx);
+                            this.palette_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+
+        div()
+            .id("editor-context-menu")
             .absolute()
             .left(px(left))
             .top(px(top))
-            .w(px(218.0))
-            .p(px(8.0))
+            .w(px(width))
+            .max_h(px(560.0))
             .flex()
             .flex_col()
             .gap(px(5.0))
@@ -2505,20 +4447,611 @@ impl Editor {
             .border_1()
             .border_color(rgb(COLOR_BORDER))
             .bg(rgb(COLOR_PANEL))
+            .p(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("添加节点 · 悬停分类展开二级菜单"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .whitespace_nowrap()
+                            .text_color(rgb(if total > 0 { COLOR_ACCENT } else { COLOR_MUTED }))
+                            .child(selected_label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(format!("{total}")),
+                    ),
+            )
+            .child(
+                input(&self.menu_search_input, cx)
+                    .placeholder("搜索节点或分类，如：方框 / 曲线 / 进程")
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(COLOR_BG))
+                    .text_size(px(11.0))
+                    .text_color(rgb(COLOR_TEXT)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .max_h(px(420.0))
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("editor-menu-category-scroll")
+                            .flex_none()
+                            .w(px(150.0))
+                            .max_h(px(420.0))
+                            .overflow_y_scroll()
+                            .child(category_rows),
+                    )
+                    .child(div().flex_none().w(px(1.0)).bg(rgb(COLOR_BORDER)))
+                    .child(
+                        div()
+                            .id("editor-menu-submenu-scroll")
+                            .flex_1()
+                            .max_h(px(420.0))
+                            .overflow_y_scroll()
+                            .child(submenu),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .mt(px(2.0))
+                    .pt(px(5.0))
+                    .border_t_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("悬停分类展开 · ↑↓ 选择 · Enter 添加"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("Esc 关闭 · 输入可搜索"),
+                    ),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
-            );
-        for (index, (label, kind, _description)) in items.into_iter().enumerate() {
-            panel = panel.child(
-                button(format!("palette-{index}"), label).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.add_node_from_palette(kind.clone(), cx);
-                    },
-                )),
+            )
+            .into_any_element()
+    }
+
+    fn render_ai_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let configured = self.ai_settings.is_configured();
+        let mut messages = div()
+            .id("ai-message-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.ai_scroll)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+        if self.ai_messages.is_empty() {
+            messages = messages.child(ai_empty_hint());
+        }
+        for (index, message) in self.ai_messages.iter().enumerate() {
+            messages = messages.child(ai_bubble(index, &message.role, &message.text));
+        }
+        if self.ai_thinking {
+            messages = messages.child(ai_thinking_bubble());
+        }
+        if let Some(pending) = &self.ai_pending {
+            messages = messages.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(8.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_ACCENT).opacity(0.45))
+                    .bg(rgb(COLOR_ACCENT).opacity(0.12))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(format!("{} 项改动待应用", pending.len())),
+                    )
+                    .child(button("ai-apply-pending", "应用").on_click(
+                        cx.listener(|this, _, _, cx| this.ai_apply_pending(cx)),
+                    )),
             );
         }
-        panel.into_any_element()
+
+        let quick_actions = [
+            (
+                "生成透视流程",
+                "帮我搭建一个完整的透视流程：查找进程 cstrike_win64.exe 并获取模块 server.dll，\
+读取需要的坐标内存链，然后在屏幕上绘制方框、准星和文字标签。",
+            ),
+            (
+                "优化布局",
+                "请检查当前流程，整理成一个清晰的从左到右布局，补齐缺失的流程连线。",
+            ),
+            (
+                "解释流程",
+                "请用简洁中文解释当前流程图的每一部分作用，并指出可能的问题。",
+            ),
+            (
+                "检查并运行",
+                "检查当前流程是否完整，修正明显问题，然后启动运行。",
+            ),
+        ];
+        let mut quick = div().w_full().flex().flex_wrap().gap(px(5.0)).px(px(10.0));
+        for (index, (label, prompt)) in quick_actions.iter().enumerate() {
+            let prompt = *prompt;
+            quick = quick.child(
+                div()
+                    .id(format!("ai-quick-{index}"))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(COLOR_CARD))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xC6D0DE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x223044)))
+                    .child(*label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.ai_quick_prompt(prompt, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
+        div()
+            .w(px(AI_PANEL_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(0x10161F))
+            .child(
+                div()
+                    .h(px(46.0))
+                    .w_full()
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(if configured { 0x59C98E } else { 0xE37676 })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(COLOR_TEXT))
+                                    .child("AI 助手"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(format!(
+                                        "{} · {}",
+                                        self.ai_settings.display_name(),
+                                        self.ai_settings.model
+                                    )),
+                            ),
+                    )
+                    .child(button("ai-panel-settings", "设置").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.open_ai_settings(window, cx);
+                        },
+                    ))),
+            )
+            .child(messages)
+            .child(quick)
+            .child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .pt(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .border_t_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .child(
+                        input(&self.ai_prompt_input, cx)
+                            .w_full()
+                            .h(px(62.0))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(rgb(COLOR_BORDER))
+                            .bg(rgb(COLOR_BG))
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_TEXT)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .child("Enter 发送 · Shift+Enter 换行"),
+                            )
+                            .child(
+                                button(
+                                    "ai-send",
+                                    if self.ai_thinking { "思考中" } else { "发送" },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.ai_send(cx))),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .border_t_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .text_size(px(9.0))
+                    .text_color(rgb(if self.ai_thinking { COLOR_ACCENT } else { COLOR_MUTED }))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.ai_status.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn ai_field_row(
+        &self,
+        label: &str,
+        hint: &str,
+        state: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(label.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(hint.to_owned()),
+                    ),
+            )
+            .child(
+                input(state, cx)
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(COLOR_BG))
+                    .text_size(px(11.0))
+                    .text_color(rgb(COLOR_TEXT)),
+            )
+            .into_any_element()
+    }
+
+    fn render_ai_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let presets = ai::provider_presets();
+        let mut provider_grid = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for (index, preset) in presets.iter().enumerate() {
+            let selected = index == self.ai_provider_index;
+            provider_grid = provider_grid.child(
+                div()
+                    .id(format!("ai-provider-{index}"))
+                    .w(px(118.0))
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(if selected { COLOR_ACCENT } else { COLOR_BORDER }))
+                    .when(selected, |chip| chip.bg(rgb(COLOR_ACCENT).opacity(0.16)))
+                    .bg(rgb(COLOR_CARD))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(preset.name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(preset.note),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_ai_provider(index, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
+        let auto_apply = self.ai_auto_apply;
+        let modal = div()
+            .id("ai-settings-panel")
+            .w(px(640.0))
+            .max_h(px((self.canvas_size.1 - 60.0).max(360.0)))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .p(px(18.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(0x141A23))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .text_color(rgb(COLOR_TEXT))
+                                    .child("AI 设置"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .child(format!(
+                                        "支持 OpenAI 兼容 / Anthropic / Gemini 等主流 API · 配置保存在 {}",
+                                        AiSettings::settings_path().display()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(button("ai-test", "测试连接").on_click(cx.listener(
+                                |this, _, _, cx| this.ai_test_connection(cx),
+                            )))
+                            .child(button("ai-cancel", "取消").on_click(cx.listener(
+                                |this, _, window, cx| this.close_ai_settings(window, cx),
+                            )))
+                            .child(
+                                button("ai-save", "保存并关闭").on_click(cx.listener(
+                                    |this, _, window, cx| this.save_ai_settings(window, cx),
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ai-settings-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("API 提供商（选择后自动填入 Base URL 与推荐模型）"),
+                    )
+                    .child(provider_grid)
+                    .child(self.ai_field_row(
+                        "Base URL",
+                        "例如 https://api.deepseek.com/v1",
+                        &self.ai_base_input,
+                        cx,
+                    ))
+                    .child(self.ai_field_row(
+                        "API Key",
+                        "仅保存在本机配置文件",
+                        &self.ai_key_input,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(
+                                div().flex_1().child(self.ai_field_row(
+                                    "模型",
+                                    "例如 deepseek-chat",
+                                    &self.ai_model_input,
+                                    cx,
+                                )),
+                            )
+                            .child(
+                                div().w(px(120.0)).child(self.ai_field_row(
+                                    "温度",
+                                    "0.0 ~ 2.0",
+                                    &self.ai_temp_input,
+                                    cx,
+                                )),
+                            ),
+                    )
+                    .child(self.ai_field_row(
+                        "自定义系统提示（可选）",
+                        "追加给 AI 的额外要求",
+                        &self.ai_system_input,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(COLOR_TEXT))
+                                            .child("自动应用 AI 改动"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(rgb(COLOR_MUTED))
+                                            .child("开启后 AI 返回的节点指令会直接写入当前流程"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("ai-auto-apply")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(if auto_apply {
+                                        COLOR_ACCENT
+                                    } else {
+                                        COLOR_BORDER
+                                    }))
+                                    .bg(rgb(if auto_apply {
+                                        0x1D3550
+                                    } else {
+                                        COLOR_CARD
+                                    }))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(if auto_apply { 0x9BD1FF } else { COLOR_MUTED }))
+                                    .cursor_pointer()
+                                    .child(if auto_apply { "已开启" } else { "已关闭" })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.ai_auto_apply = !this.ai_auto_apply;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("提示：本地 Ollama 不需要 API Key；国内网络可优先选择 DeepSeek / 通义千问"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("Esc 关闭"),
+                    ),
+            );
+
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x05070B).opacity(0.78))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(modal)
+            .into_any_element()
     }
 
     fn render_minimap(&self, width: f32, height: f32) -> AnyElement {
@@ -2602,8 +5135,32 @@ impl Render for Editor {
         } else {
             "F5 绘制"
         };
+        let ai_width = if self.ai_panel_open {
+            AI_PANEL_WIDTH
+        } else {
+            0.0
+        };
+        let canvas_width = (width - ai_width).max(1.0);
+        let canvas = self.render_canvas(canvas_width, height, cx);
+        let mut body = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(canvas),
+            );
+        if self.ai_panel_open {
+            body = body.child(self.render_ai_panel(cx));
+        }
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -2665,9 +5222,17 @@ impl Render for Editor {
                                 },
                             )))
                             .child(button("add-node", "添加").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.palette_anchor = (this.canvas_size.0 / 2.0, 110.0);
-                                    this.palette_open = !this.palette_open;
+                                |this, _, window, cx| {
+                                    if this.palette_open {
+                                        this.palette_open = false;
+                                        window.focus(&this.focus_handle, cx);
+                                    } else {
+                                        this.open_context_menu(
+                                            (this.canvas_size.0 / 2.0, 110.0),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                     cx.notify();
                                 },
                             )))
@@ -2675,10 +5240,66 @@ impl Render for Editor {
                                 button("toggle-runtime", runtime_label).on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_runtime(cx)),
                                 ),
+                            )
+                            .child(
+                                button(
+                                    "ai-toggle",
+                                    if self.ai_panel_open { "收起 AI" } else { "AI 助手" },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_ai_panel(cx);
+                                })),
+                            )
+                            .child(
+                                button("ai-settings", "AI 设置").on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_ai_settings(window, cx);
+                                    },
+                                )),
                             ),
                     ),
             )
-            .child(self.render_canvas(width, height, cx))
+            .child(body)
+            .when(self.ai_settings_open, |root| {
+                root.child(self.render_ai_settings(cx))
+            })
+            .capture_action::<Up>(cx.listener(|this, _: &Up, _, cx| {
+                if this.palette_open {
+                    this.menu_move(-1, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action::<Down>(cx.listener(|this, _: &Down, _, cx| {
+                if this.palette_open {
+                    this.menu_move(1, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action::<Enter>(cx.listener(|this, _: &Enter, window, cx| {
+                if this.palette_open {
+                    this.menu_activate(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action::<Escape>(cx.listener(|this, _: &Escape, window, cx| {
+                if this.palette_open {
+                    this.palette_open = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if this.ai_settings_open {
+                    this.ai_settings_open = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                } else if this.color_picker.is_some() {
+                    this.color_picker = None;
+                    this.drag = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
             }))
@@ -2869,9 +5490,279 @@ fn set_f32_field(text: &str, minimum: f32, maximum: f32, target: &mut f32) -> bo
 }
 
 fn parse_color(text: &str) -> Option<u32> {
-    u32::from_str_radix(text.trim().trim_start_matches('#'), 16)
-        .ok()
-        .filter(|color| *color <= 0xFF_FFFF)
+    let trimmed = text.trim().trim_start_matches('#');
+    match trimmed.len() {
+        6 => u32::from_str_radix(trimmed, 16)
+            .ok()
+            .map(|color| 0xFF00_0000 | color),
+        8 => u32::from_str_radix(trimmed, 16).ok(),
+        _ => None,
+    }
+}
+
+fn normalize_argb(color: u32) -> u32 {
+    if color >> 24 == 0 {
+        0xFF00_0000 | color
+    } else {
+        color
+    }
+}
+
+fn color_alpha_byte(color: u32) -> u8 {
+    let alpha = (color >> 24) as u8;
+    if alpha == 0 { 255 } else { alpha }
+}
+
+fn argb(rgb: u32, alpha: u8) -> u32 {
+    ((alpha as u32) << 24) | (rgb & 0xFF_FFFF)
+}
+
+fn rgb_parts(color: u32) -> u32 {
+    color & 0xFF_FFFF
+}
+
+fn format_hex_color(color: u32) -> String {
+    let color = normalize_argb(color);
+    if color >> 24 == 0xFF {
+        format!("#{:06X}", color & 0xFF_FFFF)
+    } else {
+        format!("#{:08X}", color)
+    }
+}
+
+fn rgb_to_hsv(color: u32) -> (f32, f32, f32) {
+    let red = ((color >> 16) & 0xFF) as f32 / 255.0;
+    let green = ((color >> 8) & 0xFF) as f32 / 255.0;
+    let blue = (color & 0xFF) as f32 / 255.0;
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let delta = max - min;
+    let hue = if delta <= f32::EPSILON {
+        0.0
+    } else if max == red {
+        ((green - blue) / delta).rem_euclid(6.0) / 6.0
+    } else if max == green {
+        (((blue - red) / delta) + 2.0) / 6.0
+    } else {
+        (((red - green) / delta) + 4.0) / 6.0
+    };
+    let saturation = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    (hue.rem_euclid(1.0), saturation, max)
+}
+
+fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> u32 {
+    let hue = hue.rem_euclid(1.0) * 6.0;
+    let saturation = saturation.clamp(0.0, 1.0);
+    let value = value.clamp(0.0, 1.0);
+    let chroma = value * saturation;
+    let x = chroma * (1.0 - ((hue % 2.0) - 1.0).abs());
+    let m = value - chroma;
+    let (red, green, blue) = match hue as u32 {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    let channel = |value: f32| ((value + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(red) << 16) | (channel(green) << 8) | channel(blue)
+}
+
+fn picker_bar_ratio(picker_left: f32, pointer_x: f32) -> f32 {
+    ((pointer_x - (picker_left + PICKER_BAR_LEFT)) / PICKER_BAR_WIDTH).clamp(0.0, 1.0)
+}
+
+fn paint_color_wheel(bounds: Bounds<Pixels>, picker: ColorPickerState, window: &mut Window) {
+    let origin_x = f32::from(bounds.origin.x);
+    let origin_y = f32::from(bounds.origin.y);
+    let center = (
+        origin_x + PICKER_WHEEL_SIZE / 2.0,
+        origin_y + PICKER_WHEEL_SIZE / 2.0,
+    );
+    let segments = 180;
+    let tau = std::f32::consts::TAU;
+    let overlap = tau / segments as f32 * 0.08;
+    for index in 0..segments {
+        let start = index as f32 / segments as f32 * tau - overlap;
+        let end = (index + 1) as f32 / segments as f32 * tau + overlap;
+        let hue = (index as f32 + 0.5) / segments as f32;
+        let mut path = PathBuilder::fill();
+        let points = [
+            point(
+                px(center.0 + PICKER_WHEEL_OUTER * start.cos()),
+                px(center.1 + PICKER_WHEEL_OUTER * start.sin()),
+            ),
+            point(
+                px(center.0 + PICKER_WHEEL_OUTER * end.cos()),
+                px(center.1 + PICKER_WHEEL_OUTER * end.sin()),
+            ),
+            point(
+                px(center.0 + PICKER_WHEEL_INNER * end.cos()),
+                px(center.1 + PICKER_WHEEL_INNER * end.sin()),
+            ),
+            point(
+                px(center.0 + PICKER_WHEEL_INNER * start.cos()),
+                px(center.1 + PICKER_WHEEL_INNER * start.sin()),
+            ),
+        ];
+        path.add_polygon(&points, true);
+        if let Ok(path) = path.build() {
+            window.paint_path(path, hsla(hue, 0.86, 0.55, 1.0));
+        }
+    }
+    // 当前色相指示点
+    let angle = picker.hue * tau;
+    let radius = (PICKER_WHEEL_OUTER + PICKER_WHEEL_INNER) / 2.0;
+    let knob = (
+        center.0 + radius * angle.cos(),
+        center.1 + radius * angle.sin(),
+    );
+    paint_circle(window, knob, 8.0, hsla(0.0, 0.0, 1.0, 0.95));
+    paint_circle(window, knob, 5.5, hsla(picker.hue, 0.86, 0.55, 1.0));
+}
+
+fn paint_circle(window: &mut Window, center: (f32, f32), radius: f32, color: gpui::Hsla) {
+    let steps = 28;
+    let tau = std::f32::consts::TAU;
+    let mut path = PathBuilder::fill();
+    let points = (0..steps)
+        .map(|index| {
+            let angle = index as f32 / steps as f32 * tau;
+            point(
+                px(center.0 + radius * angle.cos()),
+                px(center.1 + radius * angle.sin()),
+            )
+        })
+        .collect::<Vec<_>>();
+    path.add_polygon(&points, true);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn shorten_text(text: &str, limit: usize) -> String {
+    let mut result = text.lines().next().unwrap_or_default().trim().to_owned();
+    if result.chars().count() > limit {
+        result = result.chars().take(limit).collect::<String>() + "…";
+    }
+    result
+}
+
+fn add_ai_note(messages: &mut Vec<ChatMessage>, note: &str) {
+    messages.push(ChatMessage::assistant(format!("（{note}）")));
+}
+
+fn ai_empty_hint() -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(8.0))
+        .child(
+            div()
+                .w(px(42.0))
+                .h(px(42.0))
+                .rounded(px(12.0))
+                .bg(rgb(0x1C2633))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .text_color(rgb(COLOR_ACCENT))
+                        .child("AI"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(COLOR_TEXT))
+                .child("让 AI 帮你搭建节点"),
+        )
+        .child(
+            div()
+                .text_size(px(10.0))
+                .line_height(px(15.0))
+                .text_color(rgb(COLOR_MUTED))
+                .child(
+                    "描述目标即可自动添加节点、连线并排版；也可以让它解释、修正或直接运行当前流程。",
+                ),
+        )
+        .into_any_element()
+}
+
+fn ai_bubble(index: usize, role: &ai::Role, text: &str) -> AnyElement {
+    let user = matches!(role, ai::Role::User);
+    let bubble = div()
+        .max_w(px(296.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(rgb(if user {
+            COLOR_ACCENT
+        } else {
+            COLOR_BORDER
+        }))
+        .bg(rgb(if user { 0x1B2B3E } else { COLOR_CARD }))
+        .child(
+            div()
+                .text_size(px(9.0))
+                .text_color(rgb(COLOR_MUTED))
+                .child(if user { "你" } else { "AI" }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.0))
+                .text_color(rgb(0xDCE5F0))
+                .child(text.to_owned()),
+        );
+    div()
+        .id(format!("ai-message-{index}"))
+        .w_full()
+        .flex()
+        .when(user, |row| row.justify_end())
+        .child(bubble)
+        .into_any_element()
+}
+
+fn ai_thinking_bubble() -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .child(
+            div()
+                .max_w(px(240.0))
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(rgb(COLOR_BORDER))
+                .bg(rgb(COLOR_CARD))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(COLOR_ACCENT)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("AI 正在思考与规划节点…"),
+                ),
+        )
+        .into_any_element()
 }
 
 fn canvas_position<P: HasPosition>(event: &P) -> (f32, f32) {
@@ -2910,8 +5801,9 @@ mod tests {
 
     #[test]
     fn color_parser_accepts_hex_and_rejects_out_of_range() {
-        assert_eq!(parse_color("#59C98E"), Some(0x59C98E));
-        assert_eq!(parse_color("ffffff"), Some(0xFFFFFF));
+        assert_eq!(parse_color("#59C98E"), Some(0xFF59C98E));
+        assert_eq!(parse_color("ffffff"), Some(0xFFFFFFFF));
+        assert_eq!(parse_color("#FF59C98E"), Some(0xFF59C98E));
         assert_eq!(parse_color("#1000000"), None);
     }
 

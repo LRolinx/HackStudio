@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+mod ai;
+mod ai_http;
 mod canvas_core;
 mod editor;
 mod hack;
