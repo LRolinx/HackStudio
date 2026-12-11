@@ -553,7 +553,7 @@ impl NodeKind {
                 vec![FLOW_IN, HANDLE_IN, BASE_IN]
             }
             Self::WorldToScreen { .. } => vec![FLOW_IN, WORLD_IN, MATRIX_IN, WINDOW_IN],
-            Self::MatrixFinder { .. } => vec![HANDLE_IN, CAMERA_IN],
+            Self::MatrixFinder { .. } => vec![FLOW_IN, HANDLE_IN, CAMERA_IN],
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
             Self::FillRect { .. }
@@ -1562,8 +1562,9 @@ mod tests {
             address: 0,
             offsets: String::new(),
         };
-        assert_eq!(finder.inputs()[0].kind, PortKind::Process);
-        assert_eq!(finder.inputs()[1].name, "camera");
+        assert_eq!(finder.inputs()[0].kind, PortKind::Flow);
+        assert_eq!(finder.inputs()[1].kind, PortKind::Process);
+        assert_eq!(finder.inputs()[2].name, "camera");
         assert_eq!(finder.outputs()[0].name, "matrix");
     }
 

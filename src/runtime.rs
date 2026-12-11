@@ -418,6 +418,7 @@ impl RuntimeEvaluator<'_> {
                     | NodeKind::Module { .. }
                     | NodeKind::GameWindow
                     | NodeKind::ReadMemory { .. }
+                    | NodeKind::MatrixFinder { .. }
                     | NodeKind::WorldToScreen { .. }
                     | NodeKind::WriteMemory { .. }
             );
