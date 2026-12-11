@@ -4354,8 +4354,7 @@ impl Editor {
                 self.matrix_calibration = None;
                 self.overlay.set_enabled(false);
             } else {
-                self.status = "请移动到新位置，移动后将自动开始四角验证".to_owned();
-                voice::play(VoicePrompt::MatrixMoveAuto);
+                self.status = "语音仍在引导，请移动到新位置".to_owned();
                 cx.notify();
                 return;
             }
@@ -4372,10 +4371,21 @@ impl Editor {
         self.overlay.update_graph(&self.graph);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(
-                crate::hack::begin_matrix_calibration(pid, camera_position, 5000)
-                    .map(MatrixJobResult::Scanned),
-            );
+            let countdown = std::thread::spawn(|| {
+                voice::play_blocking(VoicePrompt::MatrixCountdown);
+            });
+            let scanned = crate::hack::begin_matrix_calibration(pid, camera_position, 5000);
+            let _ = countdown.join();
+            match scanned {
+                Ok(candidates) => {
+                    voice::announce_blocking(format!("扫描到 {} 个地址", candidates.len()));
+                    let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
+                }
+                Err(error) => {
+                    voice::play_blocking(VoicePrompt::MatrixRetry);
+                    let _ = sender.send(Err(error));
+                }
+            }
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
@@ -4391,8 +4401,7 @@ impl Editor {
             preview_ready: false,
             auto_validate_started: false,
         });
-        self.status = format!("切回 {name}，原地持续转动镜头5秒");
-        voice::play(VoicePrompt::MatrixRotateStart);
+        self.status = format!("切回 {name}，按语音提示原地转动镜头");
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
@@ -4426,39 +4435,26 @@ impl Editor {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let mut remaining = candidates;
-            voice::play(VoicePrompt::MatrixQuadStart);
-            std::thread::sleep(std::time::Duration::from_millis(1800));
             for (prompt, screen) in [
-                (VoicePrompt::MatrixAnchorTopLeft, (0.12, 0.12)),
-                (VoicePrompt::MatrixAnchorTopRight, (0.88, 0.12)),
-                (VoicePrompt::MatrixAnchorBottomRight, (0.88, 0.88)),
-                (VoicePrompt::MatrixAnchorBottomLeft, (0.12, 0.88)),
+                (VoicePrompt::MatrixQuadTopLeft, (0.12, 0.12)),
+                (VoicePrompt::MatrixQuadTopRight, (0.88, 0.12)),
+                (VoicePrompt::MatrixQuadBottomRight, (0.88, 0.88)),
+                (VoicePrompt::MatrixQuadBottomLeft, (0.12, 0.88)),
             ] {
-                let previous = crate::hack::matrix_candidate_signature(pid, &remaining);
-                voice::play(prompt);
-                let started = std::time::Instant::now();
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                    let current = crate::hack::matrix_candidate_signature(pid, &remaining);
-                    if current != previous || started.elapsed().as_secs() >= 12 {
-                        break;
-                    }
-                }
+                voice::play_blocking(prompt);
                 std::thread::sleep(std::time::Duration::from_millis(1000));
-                let Ok(next) = crate::hack::filter_matrix_candidates(
+                if let Ok(next) = crate::hack::filter_matrix_candidates(
                     pid,
                     &remaining,
                     original_position,
                     current_position,
                     screen,
-                ) else {
-                    continue;
-                };
-                remaining = next;
-                if remaining.is_empty() {
-                    break;
+                ) {
+                    remaining = next;
                 }
             }
+            voice::play_blocking(VoicePrompt::MatrixQuadComplete);
+            voice::announce_blocking(format!("剩余 {} 个地址", remaining.len()));
             let _ = sender.send(Ok(MatrixJobResult::Filtered(remaining)));
         });
         self.matrix_job = Some(MatrixLookupJob {
@@ -4534,11 +4530,6 @@ impl Editor {
                                 this.status = format!(
                                     "扫描到 {count} 个地址：移动到新位置后自动开始四角验证"
                                 );
-                                voice::play(VoicePrompt::MatrixMoveAuto);
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(std::time::Duration::from_millis(9000));
-                                    voice::announce(format!("扫描到 {count} 个地址"));
-                                });
                                 this.wait_for_player_move_and_start_validation(cx);
                             }
                             (MatrixJobStage::Rotate, Err(error)) => {
@@ -4562,11 +4553,6 @@ impl Editor {
                                 }
                                 this.status =
                                     format!("四角验证完成：剩余 {count} 个地址，小键盘 +/- 切换");
-                                voice::play(VoicePrompt::MatrixFilterDone);
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(std::time::Duration::from_millis(9000));
-                                    voice::announce(format!("剩余 {count} 个地址"));
-                                });
                                 this.start_matrix_preview(cx);
                             }
                             (MatrixJobStage::Validate, Err(error)) => {

@@ -1,72 +1,79 @@
 use std::os::windows::process::CommandExt;
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use std::sync::{Mutex, MutexGuard};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT};
 use windows::core::PCWSTR;
+
+static VOICE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
 pub enum VoicePrompt {
-    MatrixRotateStart,
+    MatrixCountdown,
     MatrixRetry,
-    MatrixAnchorTopLeft,
-    MatrixAnchorTopRight,
-    MatrixAnchorBottomRight,
-    MatrixAnchorBottomLeft,
-    MatrixQuadStart,
-    MatrixFilterDone,
-    MatrixMoveAuto,
+    MatrixQuadTopLeft,
+    MatrixQuadTopRight,
+    MatrixQuadBottomRight,
+    MatrixQuadBottomLeft,
+    MatrixQuadComplete,
 }
 
 impl VoicePrompt {
     fn wav(self) -> &'static [u8] {
         match self {
-            Self::MatrixRotateStart => {
-                include_bytes!("../assets/voice/matrix_rotate_start.wav")
-            }
+            Self::MatrixCountdown => include_bytes!("../assets/voice/matrix_countdown.wav"),
             Self::MatrixRetry => include_bytes!("../assets/voice/matrix_retry.wav"),
-            Self::MatrixAnchorTopLeft => {
-                include_bytes!("../assets/voice/matrix_anchor_topleft.wav")
+            Self::MatrixQuadTopLeft => {
+                include_bytes!("../assets/voice/matrix_quad_top_left.wav")
             }
-            Self::MatrixAnchorTopRight => {
-                include_bytes!("../assets/voice/matrix_anchor_topright.wav")
+            Self::MatrixQuadTopRight => {
+                include_bytes!("../assets/voice/matrix_quad_top_right.wav")
             }
-            Self::MatrixAnchorBottomRight => {
-                include_bytes!("../assets/voice/matrix_anchor_bottomright.wav")
+            Self::MatrixQuadBottomRight => {
+                include_bytes!("../assets/voice/matrix_quad_bottom_right.wav")
             }
-            Self::MatrixAnchorBottomLeft => {
-                include_bytes!("../assets/voice/matrix_anchor_bottomleft.wav")
+            Self::MatrixQuadBottomLeft => {
+                include_bytes!("../assets/voice/matrix_quad_bottom_left.wav")
             }
-            Self::MatrixQuadStart => include_bytes!("../assets/voice/matrix_quad_start.wav"),
-            Self::MatrixFilterDone => {
-                include_bytes!("../assets/voice/matrix_filter_done.wav")
+            Self::MatrixQuadComplete => {
+                include_bytes!("../assets/voice/matrix_quad_complete.wav")
             }
-            Self::MatrixMoveAuto => include_bytes!("../assets/voice/matrix_move_auto.wav"),
         }
     }
 }
 
+fn voice_lock() -> MutexGuard<'static, ()> {
+    VOICE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn play(prompt: VoicePrompt) {
+    std::thread::spawn(move || play_blocking(prompt));
+}
+
+pub fn play_blocking(prompt: VoicePrompt) {
+    let _guard = voice_lock();
     let bytes = prompt.wav();
     let sound = PCWSTR(bytes.as_ptr() as *const u16);
     unsafe {
-        let _ = PlaySoundW(sound, None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        let _ = PlaySoundW(sound, None, SND_MEMORY | SND_NODEFAULT);
     }
 }
 
-pub fn announce(text: impl Into<String>) {
+pub fn announce_blocking(text: impl Into<String>) {
+    let _guard = voice_lock();
     let text = text.into().replace('\'', "''");
-    std::thread::spawn(move || {
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; $v=New-Object System.Speech.Synthesis.SpeechSynthesizer; $v.Speak('{text}')"
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .creation_flags(0x08000000)
-            .spawn();
-    });
+    let script = format!(
+        "Add-Type -AssemblyName System.Speech; $v=New-Object System.Speech.Synthesis.SpeechSynthesizer; $v.Speak('{text}')"
+    );
+    let _ = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(0x08000000)
+        .status();
 }
