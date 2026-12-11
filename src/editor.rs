@@ -249,6 +249,37 @@ fn matrix_status_text(text: impl Into<String>) -> OverlayShape {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MatrixGuideRect {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+fn matrix_client_guide_rect(pid: u32) -> Option<MatrixGuideRect> {
+    let hwnd = crate::hack::find_winhwnd_by_pid(pid)?;
+    let info = crate::hack::get_window_info(Some(hwnd))?;
+    let (screen_width, screen_height) = crate::hack::get_screen_size()?;
+    Some(MatrixGuideRect {
+        left: info.rcClient.left as f32 / screen_width as f32 * 100.0,
+        top: info.rcClient.top as f32 / screen_height as f32 * 100.0,
+        width: (info.rcClient.right - info.rcClient.left).max(1) as f32 / screen_width as f32
+            * 100.0,
+        height: (info.rcClient.bottom - info.rcClient.top).max(1) as f32 / screen_height as f32
+            * 100.0,
+    })
+}
+
+fn current_matrix_guide_rect(pid: u32) -> MatrixGuideRect {
+    matrix_client_guide_rect(pid).unwrap_or(MatrixGuideRect {
+        left: 0.0,
+        top: 0.0,
+        width: 100.0,
+        height: 100.0,
+    })
+}
+
 fn matrix_address_text(address: Option<usize>) -> OverlayShape {
     OverlayShape::CenteredText {
         y: 4.3,
@@ -306,21 +337,24 @@ fn matrix_quad_guide_shapes(
     count: usize,
     address: Option<usize>,
     player_position: Option<[f32; 3]>,
+    guide: MatrixGuideRect,
 ) -> Vec<OverlayShape> {
     let mut shapes = matrix_progress_shapes(label, count, address, player_position);
+    let center_x = guide.left + guide.width / 2.0;
+    let center_y = guide.top + guide.height / 2.0;
     shapes.push(OverlayShape::Line {
-        x1: 0.0,
-        y1: 50.0,
-        x2: 100.0,
-        y2: 50.0,
+        x1: guide.left,
+        y1: center_y,
+        x2: guide.left + guide.width,
+        y2: center_y,
         thickness: 1.0,
         color: 0xFFFFD34D,
     });
     shapes.push(OverlayShape::Line {
-        x1: 50.0,
-        y1: 0.0,
-        x2: 50.0,
-        y2: 100.0,
+        x1: center_x,
+        y1: guide.top,
+        x2: center_x,
+        y2: guide.top + guide.height,
         thickness: 1.0,
         color: 0xFFFFD34D,
     });
@@ -4702,6 +4736,7 @@ impl Editor {
             candidates.len(),
             candidates.first().map(|candidate| candidate.matrix_address),
             Some(current_position),
+            current_matrix_guide_rect(pid),
         ));
         overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
@@ -4734,6 +4769,7 @@ impl Editor {
                     remaining.len(),
                     remaining.first().map(|candidate| candidate.matrix_address),
                     Some(current_position),
+                    current_matrix_guide_rect(pid),
                 ));
                 voice::announce_blocking("调整到当前象限后，按小键盘加号确认");
                 wait_for_fresh_key_press(VK_ADD as i32);
@@ -4762,6 +4798,7 @@ impl Editor {
                     remaining.len(),
                     remaining.first().map(|candidate| candidate.matrix_address),
                     Some(current_position),
+                    current_matrix_guide_rect(pid),
                 ));
             }
             if remaining.is_empty() {
@@ -5211,10 +5248,11 @@ impl Editor {
     }
 
     fn update_matrix_preview(&mut self, cx: &mut Context<Self>) {
-        let Some((pid, candidate, original_position, index, count)) =
+        let Some((pid, camera_node, candidate, original_position, index, count)) =
             self.matrix_calibration.as_ref().and_then(|state| {
                 state.preview_ready.then_some((
                     state.pid,
+                    state.camera_node,
                     state.candidates.get(state.preview_index).cloned(),
                     state.original_position,
                     state.preview_index,
@@ -5226,10 +5264,15 @@ impl Editor {
             self.overlay.set_enabled(false);
             return;
         };
-        let player_position = self
-            .matrix_calibration
-            .as_ref()
-            .and_then(|state| state.current_position);
+        let live_position = self.read_camera_position(camera_node, pid).ok();
+        if let (Some(position), Some(state)) = (live_position, self.matrix_calibration.as_mut()) {
+            state.current_position = Some(position);
+        }
+        let player_position = live_position.or_else(|| {
+            self.matrix_calibration
+                .as_ref()
+                .and_then(|state| state.current_position)
+        });
         let current_address = self
             .matrix_calibration
             .as_ref()
@@ -5243,25 +5286,27 @@ impl Editor {
                     Ok((screen_x, screen_y, screen_width, screen_height)) => {
                         let x = screen_x / screen_width * 100.0;
                         let y = screen_y / screen_height * 100.0;
-                        shapes.push(OverlayShape::Circle {
-                            x,
-                            y,
-                            radius: 1.5,
-                            filled: false,
-                            color: 0xFFFFD34D,
-                        });
-                        shapes.push(OverlayShape::Text {
-                            x: (x + 2.0).clamp(0.0, 96.0),
-                            y: (y - 2.5).clamp(0.0, 96.0),
-                            size: 13.0,
-                            text: format!(
-                                "{}/{}  0x{:X}",
-                                index + 1,
-                                count,
-                                candidate.matrix_address
-                            ),
-                            color: 0xFFFFD34D,
-                        });
+                        if (0.0..=100.0).contains(&x) && (0.0..=100.0).contains(&y) {
+                            shapes.push(OverlayShape::Circle {
+                                x,
+                                y,
+                                radius: 1.5,
+                                filled: false,
+                                color: 0xFFFFD34D,
+                            });
+                            shapes.push(OverlayShape::Text {
+                                x: (x + 2.0).clamp(0.0, 96.0),
+                                y: (y - 2.5).clamp(0.0, 96.0),
+                                size: 13.0,
+                                text: format!(
+                                    "{}/{}  0x{:X}",
+                                    index + 1,
+                                    count,
+                                    candidate.matrix_address
+                                ),
+                                color: 0xFFFFD34D,
+                            });
+                        }
                     }
                     Err(error) => shapes.push(OverlayShape::Text {
                         x: 2.0,
@@ -5303,6 +5348,7 @@ impl Editor {
                             this.overlay.set_enabled(false);
                             return false;
                         }
+                        this.update_matrix_preview(cx);
                         let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
                         let minus =
                             unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
