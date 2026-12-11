@@ -890,6 +890,7 @@ pub fn finish_matrix_calibration(
     mut candidate: MatrixCandidate,
     original_position: [f32; 3],
     current_position: [f32; 3],
+    expected_screen: (f32, f32),
 ) -> Result<MatrixCandidate, String> {
     if horizontal_distance(original_position, current_position) < 1.0 {
         return Err("请先移动到新的位置，再把准星对准最初站立点".to_owned());
@@ -912,11 +913,12 @@ pub fn finish_matrix_calibration(
         let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
         let [screen_x, screen_y] = world_to_screen(original_position, matrix, width, height)
             .ok_or_else(|| "最初站立点不在当前相机前方".to_owned())?;
-        let center_x = width / 2.0;
-        let center_y = height / 2.0;
-        if (screen_x - center_x).abs() > width * 0.08 || (screen_y - center_y).abs() > height * 0.08
+        let expected_x = width * expected_screen.0;
+        let expected_y = height * expected_screen.1;
+        if (screen_x - expected_x).abs() > width * 0.08
+            || (screen_y - expected_y).abs() > height * 0.08
         {
-            return Err("准星还没有对准最初站立点，请靠近屏幕中心后重试".to_owned());
+            return Err("最初站立点还没有对准所选屏幕位置，请调整视角后重试".to_owned());
         }
         candidate.score = score;
         candidate.camera_error = Some(camera_error);

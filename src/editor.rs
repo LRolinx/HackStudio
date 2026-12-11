@@ -8,6 +8,7 @@ use crate::model::{
 use crate::overlay::SharedOverlay;
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
 use crate::shell::SIDEBAR_WIDTH;
+use crate::voice::{self, VoicePrompt};
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -217,6 +218,37 @@ enum MatrixJobStage {
     Validate,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatrixAimAnchor {
+    TopLeft,
+    TopRight,
+    Center,
+    BottomRight,
+    BottomLeft,
+}
+
+impl MatrixAimAnchor {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "左上",
+            Self::TopRight => "右上",
+            Self::Center => "中心",
+            Self::BottomRight => "右下",
+            Self::BottomLeft => "左下",
+        }
+    }
+
+    fn ratios(self) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (0.12, 0.12),
+            Self::TopRight => (0.88, 0.12),
+            Self::Center => (0.5, 0.5),
+            Self::BottomRight => (0.88, 0.88),
+            Self::BottomLeft => (0.12, 0.88),
+        }
+    }
+}
+
 pub struct Editor {
     graph: Graph,
     saved_graph: Arc<Graph>,
@@ -253,6 +285,7 @@ pub struct Editor {
     node_errors: HashMap<u64, String>,
     matrix_job: Option<MatrixLookupJob>,
     matrix_calibration: Option<(crate::hack::MatrixCandidate, [f32; 3], u64)>,
+    matrix_aim_anchor: MatrixAimAnchor,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
@@ -388,6 +421,7 @@ impl Editor {
             node_errors: HashMap::new(),
             matrix_job: None,
             matrix_calibration: None,
+            matrix_aim_anchor: MatrixAimAnchor::Center,
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
@@ -3040,6 +3074,58 @@ impl Editor {
                             cx.stop_propagation();
                         })),
                     )
+                    .when(self.matrix_calibration.is_some(), |detail| {
+                        detail.child(
+                            div().flex().gap(px(4.0)).children(
+                                [
+                                    MatrixAimAnchor::TopLeft,
+                                    MatrixAimAnchor::TopRight,
+                                    MatrixAimAnchor::Center,
+                                    MatrixAimAnchor::BottomRight,
+                                    MatrixAimAnchor::BottomLeft,
+                                ]
+                                .into_iter()
+                                .map(|anchor| {
+                                    let selected = self.matrix_aim_anchor == anchor;
+                                    button(
+                                        format!("matrix-anchor-{}-{}", node.id, anchor.label()),
+                                        if selected {
+                                            format!("● {}", anchor.label())
+                                        } else {
+                                            anchor.label().to_owned()
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.matrix_aim_anchor = anchor;
+                                            this.status = format!(
+                                                "请把最初站立点放到屏幕{}后验证",
+                                                anchor.label()
+                                            );
+                                            voice::play(match anchor {
+                                                MatrixAimAnchor::TopLeft => {
+                                                    VoicePrompt::MatrixAnchorTopLeft
+                                                }
+                                                MatrixAimAnchor::TopRight => {
+                                                    VoicePrompt::MatrixAnchorTopRight
+                                                }
+                                                MatrixAimAnchor::Center => {
+                                                    VoicePrompt::MatrixAnchorCenter
+                                                }
+                                                MatrixAimAnchor::BottomRight => {
+                                                    VoicePrompt::MatrixAnchorBottomRight
+                                                }
+                                                MatrixAimAnchor::BottomLeft => {
+                                                    VoicePrompt::MatrixAnchorBottomLeft
+                                                }
+                                            });
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                            ),
+                        )
+                    })
                     .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
                         if self.matrix_calibration.is_some() {
                             "移动到新位置，把准星对准最初站立点后点击验证"
@@ -4244,6 +4330,7 @@ impl Editor {
         };
         if let Some((candidate, original_position, matrix_node)) = self.matrix_calibration.clone() {
             let current_position = camera_position;
+            let expected_screen = self.matrix_aim_anchor.ratios();
             let (sender, receiver) = mpsc::channel();
             std::thread::spawn(move || {
                 let _ = sender.send(crate::hack::finish_matrix_calibration(
@@ -4251,6 +4338,7 @@ impl Editor {
                     candidate,
                     original_position,
                     current_position,
+                    expected_screen,
                 ));
             });
             self.matrix_job = Some(MatrixLookupJob {
@@ -4327,6 +4415,7 @@ impl Editor {
             original_position: camera_position,
         });
         self.status = format!("切回 {name}，原地持续转动镜头5秒");
+        voice::play(VoicePrompt::MatrixRotateStart);
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
@@ -4355,24 +4444,29 @@ impl Editor {
                                 this.status =
                                     "转动筛选完成：移动到新位置，把准星对准最初站立点后点击验证"
                                         .to_owned();
+                                voice::play(VoicePrompt::MatrixValidate);
                             }
                             (MatrixJobStage::Rotate, Err(error)) => {
                                 this.matrix_calibration = None;
                                 this.status = format!("矩阵筛选失败：{error}");
+                                voice::play(VoicePrompt::MatrixRetry);
                             }
                             (MatrixJobStage::Validate, Ok(candidate)) => {
                                 match this.apply_matrix_candidate(matrix_node, candidate) {
                                     Ok(status) => {
                                         this.matrix_calibration = None;
                                         this.status = status;
+                                        voice::play(VoicePrompt::MatrixSuccess);
                                     }
                                     Err(error) => {
                                         this.status = format!("矩阵写入失败：{error}");
+                                        voice::play(VoicePrompt::MatrixRetry);
                                     }
                                 }
                             }
                             (MatrixJobStage::Validate, Err(error)) => {
                                 this.status = format!("视角验证失败：{error}");
+                                voice::play(VoicePrompt::MatrixRetry);
                             }
                         }
                         cx.notify();
