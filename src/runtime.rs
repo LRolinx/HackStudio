@@ -609,17 +609,26 @@ impl RuntimeEvaluator<'_> {
     }
 
     fn memory_context(&mut self, node_id: u64) -> Result<(usize, usize), String> {
-        let source_id = self.input_source(node_id, "base")?;
-        match self.eval(source_id)? {
-            Some(RuntimeValue::Process { handle, .. }) => Ok((handle, 0)),
-            Some(RuntimeValue::Base(base)) => {
-                let RuntimeValue::Process { handle, .. } = self.process_for_base(source_id)? else {
-                    return Err("进程输入无效".to_owned());
-                };
-                Ok((handle, base))
-            }
-            _ => Err(format!("节点 {node_id} 的地址输入无效")),
+        if let Some(handle_id) = self.incoming(node_id, "handle") {
+            return match self.eval(handle_id)? {
+                Some(RuntimeValue::Process { handle, .. }) => Ok((handle, 0)),
+                _ => Err(format!("节点 {node_id} 的句柄输入无效")),
+            };
         }
+        if let Some(source_id) = self.incoming(node_id, "base") {
+            return match self.eval(source_id)? {
+                Some(RuntimeValue::Process { handle, .. }) => Ok((handle, 0)),
+                Some(RuntimeValue::Base(base)) => {
+                    let RuntimeValue::Process { handle, .. } = self.process_for_base(source_id)?
+                    else {
+                        return Err("进程输入无效".to_owned());
+                    };
+                    Ok((handle, base))
+                }
+                _ => Err(format!("节点 {node_id} 的地址输入无效")),
+            };
+        }
+        Err(format!("节点 {node_id} 缺少句柄或地址输入"))
     }
 }
 

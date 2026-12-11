@@ -68,6 +68,11 @@ const PROCESS_IN: Port = Port {
     label: "进程",
     kind: PortKind::Process,
 };
+const HANDLE_IN: Port = Port {
+    name: "handle",
+    label: "句柄",
+    kind: PortKind::Process,
+};
 const PROCESS_OUT: Port = Port {
     name: "process",
     label: "句柄",
@@ -345,7 +350,9 @@ impl NodeKind {
             Self::Loop => vec![FLOW_IN],
             Self::Process { .. } => vec![FLOW_IN],
             Self::Module { .. } => vec![FLOW_IN, PROCESS_IN],
-            Self::ReadMemory { .. } | Self::WriteMemory { .. } => vec![FLOW_IN, BASE_IN],
+            Self::ReadMemory { .. } | Self::WriteMemory { .. } => {
+                vec![FLOW_IN, HANDLE_IN, BASE_IN]
+            }
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
             Self::FillRect { .. }
@@ -1196,14 +1203,15 @@ mod tests {
             size: 4,
             value_type: ValueType::U32,
         };
-        assert_eq!(read.inputs()[1].kind, PortKind::Base);
+        assert_eq!(read.inputs()[1].kind, PortKind::Process);
+        assert_eq!(read.inputs()[2].kind, PortKind::Base);
         assert_eq!(read.outputs()[1].kind, PortKind::Value);
         assert!(PortKind::Base.accepts(PortKind::Process));
         assert!(!PortKind::Process.accepts(PortKind::Base));
     }
 
     #[test]
-    fn process_handle_can_feed_memory_address_input() {
+    fn process_handle_can_feed_memory_handle_input() {
         let mut graph = Graph::new();
         let process = graph.add_node(
             NodeKind::Process {
@@ -1226,7 +1234,7 @@ mod tests {
             from: process,
             output: "process".to_owned(),
             to: read,
-            input: "base".to_owned(),
+            input: "handle".to_owned(),
         });
         assert!(graph.validate().is_ok());
     }
