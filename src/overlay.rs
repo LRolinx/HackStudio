@@ -5,7 +5,7 @@ use gpui::{
 };
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicIsize, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -33,6 +33,7 @@ pub struct OverlayScene {
 pub struct SharedOverlay {
     scene: RwLock<OverlayScene>,
     revision: AtomicU64,
+    window_handle: AtomicIsize,
 }
 
 impl SharedOverlay {
@@ -40,10 +41,11 @@ impl SharedOverlay {
         let shapes = overlay_shapes(graph);
         Arc::new(Self {
             scene: RwLock::new(OverlayScene {
-                enabled: true,
+                enabled: false,
                 shapes,
             }),
             revision: AtomicU64::new(1),
+            window_handle: AtomicIsize::new(0),
         })
     }
 
@@ -59,11 +61,39 @@ impl SharedOverlay {
         self.revision.fetch_add(1, Ordering::Release);
     }
 
-    pub fn toggle(&self) -> bool {
+    pub fn set_enabled(&self, enabled: bool) {
         let mut scene = self.scene.write().expect("overlay scene poisoned");
-        scene.enabled = !scene.enabled;
-        self.revision.fetch_add(1, Ordering::Release);
-        scene.enabled
+        if scene.enabled != enabled {
+            scene.enabled = enabled;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        drop(scene);
+        self.set_window_visible(enabled);
+    }
+
+    fn attach_window(&self, hwnd: isize) {
+        self.window_handle.store(hwnd, Ordering::Release);
+        self.set_window_visible(false);
+    }
+
+    fn set_window_visible(&self, visible: bool) {
+        #[cfg(windows)]
+        {
+            let hwnd = self.window_handle.load(Ordering::Acquire);
+            if hwnd != 0 {
+                use std::ffi::c_void;
+                use windows::Win32::{
+                    Foundation::HWND,
+                    UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow},
+                };
+                unsafe {
+                    let _ = ShowWindow(
+                        HWND(hwnd as *mut c_void),
+                        if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                    );
+                }
+            }
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -245,7 +275,7 @@ fn paint_rect(left: f32, top: f32, right: f32, bottom: f32, color: u32, window: 
 }
 
 #[cfg(windows)]
-pub fn configure_overlay_window(window: &Window) {
+pub fn configure_overlay_window(window: &Window, shared: &SharedOverlay) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use windows::Win32::{
@@ -278,11 +308,12 @@ pub fn configure_overlay_window(window: &Window) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        shared.attach_window(hwnd.0 as isize);
     }
 }
 
 #[cfg(not(windows))]
-pub fn configure_overlay_window(_window: &Window) {}
+pub fn configure_overlay_window(_window: &Window, _shared: &SharedOverlay) {}
 
 #[cfg(test)]
 mod tests {
@@ -292,7 +323,8 @@ mod tests {
     fn graph_nodes_are_projected_to_overlay_shapes() {
         let shared = SharedOverlay::new(&Graph::demo());
         assert_eq!(shared.shapes().len(), 2);
+        assert!(!shared.enabled());
+        shared.set_enabled(true);
         assert!(shared.enabled());
-        assert!(!shared.toggle());
     }
 }

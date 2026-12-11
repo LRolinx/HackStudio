@@ -2,8 +2,8 @@ use crate::editor::Editor;
 use crate::kmauto::ui::Workspace as KMAutoWorkspace;
 use crate::overlay::SharedOverlay;
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, Role, Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, Role, Styled, Window, div, prelude::FluentBuilder, px, rgb,
 };
 use gpuikit::a11y::{A11y, Announce};
 
@@ -25,10 +25,12 @@ pub struct Shell {
     page: Page,
     editor: Entity<Editor>,
     kmauto: Option<Entity<KMAutoWorkspace>>,
+    overlay_window: AnyWindowHandle,
 }
 
 impl Shell {
     pub fn new(
+        overlay_window: AnyWindowHandle,
         overlay: std::sync::Arc<SharedOverlay>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -37,6 +39,7 @@ impl Shell {
             page: Page::HackCanvas,
             editor: cx.new(|cx| Editor::new(overlay, window, cx)),
             kmauto: None,
+            overlay_window,
         }
     }
 
@@ -125,6 +128,13 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay_window = self.overlay_window;
+        window.on_window_should_close(cx, move |_, app| {
+            let _ = overlay_window.update(app, |_, window, _| {
+                window.remove_window();
+            });
+            true
+        });
         let page = match self.page {
             Page::HackCanvas => self.editor.clone().into_any_element(),
             Page::KMAuto => self
@@ -171,7 +181,7 @@ impl Render for Shell {
                                     .rounded_full()
                                     .bg(rgb(COLOR_ACCENT)),
                             )
-                            .child(div().text_size(px(15.0)).child("Hack Studio")),
+                            .child(div().text_size(px(15.0)).child("HackStudio")),
                     )
                     .child(
                         div()

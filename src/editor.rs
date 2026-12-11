@@ -561,6 +561,7 @@ impl Editor {
 
     fn new_graph(&mut self, cx: &mut Context<Self>) {
         stop_runtime(&mut self.runtime);
+        self.overlay.set_enabled(false);
         self.graph = Graph::new();
         self.current_path = None;
         self.selected = Some(1);
@@ -578,7 +579,7 @@ impl Editor {
             Some(path)
         } else {
             rfd::FileDialog::new()
-                .add_filter("Hack Canvas", &["hackflow", "json"])
+                .add_filter("HackStudio", &["hackflow", "json"])
                 .set_file_name("hackflow.hackflow")
                 .save_file()
         };
@@ -600,8 +601,9 @@ impl Editor {
 
     fn open_graph(&mut self, cx: &mut Context<Self>) {
         stop_runtime(&mut self.runtime);
+        self.overlay.set_enabled(false);
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Hack Canvas", &["hackflow", "json"])
+            .add_filter("HackStudio", &["hackflow", "json"])
             .pick_file()
         else {
             return;
@@ -634,6 +636,7 @@ impl Editor {
             let mut runtime = runtime;
             runtime.stop();
             self.status = "流程已停止".to_owned();
+            self.overlay.set_enabled(false);
             self.overlay.update_graph(&self.graph);
             cx.notify();
             return;
@@ -647,6 +650,7 @@ impl Editor {
             self.graph.clone(),
             self.overlay.clone(),
         ));
+        self.overlay.set_enabled(true);
         self.status = "流程运行中".to_owned();
         self.watch_runtime(cx);
         cx.notify();
@@ -668,6 +672,7 @@ impl Editor {
                         let status = runtime.status();
                         this.runtime = None;
                         this.status = status;
+                        this.overlay.set_enabled(false);
                         this.overlay.update_graph(&this.graph);
                         cx.notify();
                         false
@@ -689,6 +694,11 @@ impl Editor {
     ) {
         let key = event.keystroke.key.to_ascii_lowercase();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if key == "f5" && !event.keystroke.modifiers.modified() {
+            self.toggle_runtime(cx);
+            cx.stop_propagation();
+            return;
+        }
         if key == "space" {
             self.space_held = true;
             return;
@@ -2576,11 +2586,6 @@ impl Render for Editor {
         let viewport = window.viewport_size();
         let width = (f32::from(viewport.width) - SIDEBAR_WIDTH).max(1.0);
         let height = (f32::from(viewport.height) - HEADER_HEIGHT).max(1.0);
-        let overlay_label = if self.overlay.enabled() {
-            "叠加层 开"
-        } else {
-            "叠加层 关"
-        };
         if self
             .runtime
             .as_ref()
@@ -2588,13 +2593,14 @@ impl Render for Editor {
         {
             if let Some(runtime) = self.runtime.take() {
                 self.status = runtime.status();
+                self.overlay.set_enabled(false);
                 self.overlay.update_graph(&self.graph);
             }
         }
         let runtime_label = if self.runtime.is_some() {
-            "停止"
+            "F5 停止"
         } else {
-            "运行"
+            "F5 绘制"
         };
 
         div()
@@ -2627,7 +2633,7 @@ impl Render for Editor {
                                     .rounded_full()
                                     .bg(rgb(COLOR_ACCENT)),
                             )
-                            .child(div().text_size(px(16.0)).child("Hack Canvas"))
+                            .child(div().text_size(px(16.0)).child("HackStudio"))
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -2665,19 +2671,6 @@ impl Render for Editor {
                                     cx.notify();
                                 },
                             )))
-                            .child(
-                                button("toggle-overlay", overlay_label).on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        let enabled = this.overlay.toggle();
-                                        this.status = if enabled {
-                                            "叠加层已开启".to_owned()
-                                        } else {
-                                            "叠加层已关闭".to_owned()
-                                        };
-                                        cx.notify();
-                                    },
-                                )),
-                            )
                             .child(
                                 button("toggle-runtime", runtime_label).on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_runtime(cx)),

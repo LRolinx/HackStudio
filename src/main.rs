@@ -13,8 +13,8 @@ mod runtime;
 mod shell;
 
 use gpui::{
-    AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, px, size,
 };
 use model::Graph;
 use overlay::{OverlayView, SharedOverlay, configure_overlay_window};
@@ -26,25 +26,6 @@ fn main() {
         .run(|cx| {
             gpuikit::init(cx);
             let overlay = SharedOverlay::new(&Graph::demo());
-
-            let editor_options = WindowOptions {
-                window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
-                    None,
-                    size(px(1440.0), px(900.0)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Hack Canvas".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                window_min_size: Some(size(px(980.0), px(640.0))),
-                ..Default::default()
-            };
-            cx.open_window(editor_options, |window, cx| {
-                cx.new(|cx| Shell::new(overlay.clone(), window, cx))
-            })
-            .expect("无法打开编辑器窗口");
 
             let overlay_options = WindowOptions {
                 window_bounds: Some(WindowBounds::Fullscreen(Bounds::centered(
@@ -62,10 +43,31 @@ fn main() {
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             };
-            cx.open_window(overlay_options, |window, cx| {
-                configure_overlay_window(window);
-                cx.new(|cx| OverlayView::new(overlay, cx))
+            let overlay_window = cx
+                .open_window(overlay_options, |window, cx| {
+                    configure_overlay_window(window, &overlay);
+                    cx.new(|cx| OverlayView::new(overlay.clone(), cx))
+                })
+                .expect("无法打开叠加层窗口");
+            let overlay_handle: AnyWindowHandle = overlay_window.into();
+
+            let editor_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
+                    None,
+                    size(px(1440.0), px(900.0)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("HackStudio".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(980.0), px(640.0))),
+                ..Default::default()
+            };
+            cx.open_window(editor_options, |window, cx| {
+                cx.new(|cx| Shell::new(overlay_handle, overlay, window, cx))
             })
-            .expect("无法打开叠加层窗口");
+            .expect("无法打开编辑器窗口");
         });
 }

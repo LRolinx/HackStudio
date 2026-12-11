@@ -1,6 +1,6 @@
-# Hack Canvas
+# HackStudio
 
-Hack Canvas 是一个纯 Rust 的 Windows 内存工具与自动化工作台。界面使用 GPUI 和 GPUikit，左侧菜单可在“透视画布”和“KMAuto”之间切换，不再使用 Tauri、WebView、Vue 或 Pixi。
+HackStudio 是一个纯 Rust 的 Windows 内存工具与自动化工作台。界面使用 GPUI 和 GPUikit，左侧菜单可在“透视画布”和“KMAuto”之间切换，不再使用 Tauri、WebView、Vue 或 Pixi。
 
 ## 功能
 
@@ -36,7 +36,8 @@ cargo build --release --locked
 - 拖动节点标题或主体：移动节点。
 - 双击或右键画布：打开节点菜单。
 - 拖动输出端口到输入端口：建立连线。
-- 点击“运行”：启动节点流程；再次点击“停止”结束。
+- 点击“F5 绘制”：启动节点流程和绘制；再次点击“F5 停止”结束。
+- `F5`：启动节点流程并开始 GPU 绘制，再次按下停止流程并关闭绘制。
 - `Delete` / `Backspace`：删除所选节点或连线。
 - `F`：适应全部节点。
 - `Ctrl+O` / `Ctrl+S`：打开、保存流程。
