@@ -625,7 +625,7 @@ impl RuntimeEvaluator<'_> {
 
 fn parse_offsets(text: &str) -> Result<Vec<usize>, String> {
     if text.trim().is_empty() {
-        return Ok(vec![0]);
+        return Ok(Vec::new());
     }
     text.split(',')
         .map(|part| parse_usize(part.trim()))
@@ -703,6 +703,7 @@ mod tests {
     #[test]
     fn parses_hex_offsets_and_values() {
         assert_eq!(parse_offsets("0x10, 32").unwrap(), vec![16, 32]);
+        assert!(parse_offsets("  ").unwrap().is_empty());
         assert_eq!(
             encode_value(ValueType::U32, "100").unwrap(),
             100u32.to_le_bytes()

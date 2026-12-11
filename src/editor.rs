@@ -2626,7 +2626,13 @@ impl Editor {
                         *value_type,
                         live_bytes.as_deref(),
                         cx,
-                    ));
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("地址可接句柄或模块地址；偏移留空时直接读取绝对地址"),
+                    );
             }
             NodeKind::WriteMemory {
                 address,

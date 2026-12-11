@@ -697,7 +697,8 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
-        list_processes, resolve_memory_chain_address, write_memory_bytes, write_memory_chain,
+        list_processes, read_memory_chain_bytes, resolve_memory_chain_address, write_memory_bytes,
+        write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -709,6 +710,20 @@ mod tests {
         let handle = HANDLE(std::ptr::null_mut());
         let address = resolve_memory_chain_address(handle, 0x1000, &[0x24]).unwrap();
         assert_eq!(address, 0x1024);
+    }
+
+    #[test]
+    fn absolute_address_reads_without_pointer_chain() {
+        let value = 0x1234_5678u32;
+        let address = std::ptr::addr_of!(value) as usize;
+        let process_handle =
+            unsafe { OpenProcess(PROCESS_ALL_ACCESS, false, GetCurrentProcessId()).unwrap() };
+        let handle = HANDLE(process_handle.0);
+        let (resolved, bytes) = read_memory_chain_bytes(handle, 0, &[address], Some(4)).unwrap();
+        let _ = unsafe { CloseHandle(handle) };
+
+        assert_eq!(resolved, address);
+        assert_eq!(bytes, value.to_le_bytes());
     }
 
     #[test]
