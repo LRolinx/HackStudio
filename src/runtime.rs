@@ -465,6 +465,7 @@ impl RuntimeEvaluator<'_> {
             NodeKind::Start
             | NodeKind::Loop { .. }
             | NodeKind::LoopDispatch { .. }
+            | NodeKind::Group { .. }
             | NodeKind::Comment { .. } => None,
             NodeKind::Process { name, .. } => {
                 let (pid, handle) = if let Some(cached) = self.cache.processes.get(&name) {

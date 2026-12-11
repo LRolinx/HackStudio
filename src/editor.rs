@@ -3,7 +3,7 @@ use crate::canvas_core::{self, CanvasViewport, PaintEdge as CorePaintEdge};
 use crate::hack::ProcessIcon;
 use crate::model::{
     Edge, Graph, NODE_DIVIDER_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
-    NodeKind, ValueType, node_height, port_color,
+    NodeKind, ValueType, node_height, node_width, port_color,
 };
 use crate::overlay::SharedOverlay;
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
@@ -125,6 +125,9 @@ enum NodeField {
     TextSize,
     ImagePath,
     ImageAlpha,
+    GroupTitle,
+    GroupWidth,
+    GroupHeight,
     Comment,
 }
 
@@ -137,6 +140,7 @@ enum ColorTarget {
     Curve,
     Circle,
     Text,
+    Group,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -193,6 +197,8 @@ struct ProcessPickerEntry {
 struct MatrixLookupJob {
     receiver: Receiver<Result<crate::hack::MatrixCandidate, String>>,
     matrix_node: u64,
+    stage: MatrixJobStage,
+    original_position: [f32; 3],
 }
 
 impl MatrixLookupJob {
@@ -203,6 +209,12 @@ impl MatrixLookupJob {
             Err(TryRecvError::Disconnected) => Some(Err("矩阵扫描线程异常结束".to_owned())),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatrixJobStage {
+    Rotate,
+    Validate,
 }
 
 pub struct Editor {
@@ -240,6 +252,7 @@ pub struct Editor {
     executed_nodes: HashSet<u64>,
     node_errors: HashMap<u64, String>,
     matrix_job: Option<MatrixLookupJob>,
+    matrix_calibration: Option<(crate::hack::MatrixCandidate, [f32; 3], u64)>,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
@@ -374,6 +387,7 @@ impl Editor {
             executed_nodes: HashSet::new(),
             node_errors: HashMap::new(),
             matrix_job: None,
+            matrix_calibration: None,
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
@@ -553,6 +567,16 @@ impl Editor {
             (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => {
                 set_f32_field(&text, 0.0, 100.0, alpha)
             }
+            (NodeKind::Group { title, .. }, NodeField::GroupTitle) => {
+                *title = text.trim().to_owned();
+                true
+            }
+            (NodeKind::Group { width, .. }, NodeField::GroupWidth) => {
+                set_f32_field(&text, 280.0, 3000.0, width)
+            }
+            (NodeKind::Group { height, .. }, NodeField::GroupHeight) => {
+                set_f32_field(&text, 180.0, 3000.0, height)
+            }
             (NodeKind::Comment { text: comment }, NodeField::Comment) => {
                 *comment = text;
                 true
@@ -652,6 +676,9 @@ impl Editor {
             }
             (NodeKind::ImageOverlay { path, .. }, NodeField::ImagePath) => path.clone(),
             (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => format!("{alpha:.0}"),
+            (NodeKind::Group { title, .. }, NodeField::GroupTitle) => title.clone(),
+            (NodeKind::Group { width, .. }, NodeField::GroupWidth) => format!("{width:.0}"),
+            (NodeKind::Group { height, .. }, NodeField::GroupHeight) => format!("{height:.0}"),
             (NodeKind::Comment { text }, NodeField::Comment) => text.clone(),
             _ => String::new(),
         }
@@ -747,6 +774,12 @@ impl Editor {
             (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => {
                 *alpha = value.clamp(0.0, 100.0);
             }
+            (NodeKind::Group { width, .. }, NodeField::GroupWidth) => {
+                *width = value.clamp(280.0, 3000.0);
+            }
+            (NodeKind::Group { height, .. }, NodeField::GroupHeight) => {
+                *height = value.clamp(180.0, 3000.0);
+            }
             _ => {}
         }
         self.sync_runtime_graph();
@@ -791,15 +824,37 @@ impl Editor {
             self.select_node(id, cx);
         }
         if allow_drag {
-            let nodes = self
-                .selected_nodes
-                .iter()
-                .filter_map(|selected_id| {
-                    self.graph
-                        .node(*selected_id)
-                        .map(|node| (node.id, node.x, node.y))
-                })
-                .collect();
+            let group_bounds = self.graph.node(id).and_then(|node| match node.kind {
+                NodeKind::Group { width, height, .. } => Some((node.x, node.y, width, height)),
+                _ => None,
+            });
+            let nodes = if let Some((left, top, width, height)) = group_bounds {
+                self.graph
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        if node.id == id {
+                            return true;
+                        }
+                        let center_x = node.x + node_width(&node.kind) / 2.0;
+                        let center_y = node.y + node_height(&node.kind) / 2.0;
+                        center_x >= left
+                            && center_x <= left + width
+                            && center_y >= top
+                            && center_y <= top + height
+                    })
+                    .map(|node| (node.id, node.x, node.y))
+                    .collect()
+            } else {
+                self.selected_nodes
+                    .iter()
+                    .filter_map(|selected_id| {
+                        self.graph
+                            .node(*selected_id)
+                            .map(|node| (node.id, node.x, node.y))
+                    })
+                    .collect()
+            };
             self.drag = Some(DragMode::MoveSelection {
                 nodes,
                 start_x: pointer.0,
@@ -847,7 +902,7 @@ impl Editor {
 
     fn add_node_at(&mut self, kind: NodeKind, position: (f32, f32), cx: &mut Context<Self>) {
         let world = (
-            (position.0 - self.pan_x) / self.zoom - NODE_WIDTH / 2.0,
+            (position.0 - self.pan_x) / self.zoom - node_width(&kind) / 2.0,
             (position.1 - self.pan_y) / self.zoom - 50.0,
         );
         let id = self.graph.add_node(kind, world.0, world.1);
@@ -982,12 +1037,12 @@ impl Editor {
         };
         let mut min_x = first.x;
         let mut min_y = first.y;
-        let mut max_x = first.x + NODE_WIDTH;
+        let mut max_x = first.x + node_width(&first.kind);
         let mut max_y = first.y + node_height(&first.kind);
         for node in self.graph.nodes.iter().skip(1) {
             min_x = min_x.min(node.x);
             min_y = min_y.min(node.y);
-            max_x = max_x.max(node.x + NODE_WIDTH);
+            max_x = max_x.max(node.x + node_width(&node.kind));
             max_y = max_y.max(node.y + node_height(&node.kind));
         }
         let graph_width = (max_x - min_x).max(1.0);
@@ -1784,7 +1839,7 @@ impl Editor {
                         for node in &this.graph.nodes {
                             let node_left = this.pan_x + node.x * this.zoom;
                             let node_top = this.pan_y + node.y * this.zoom;
-                            let node_right = node_left + NODE_WIDTH * this.zoom;
+                            let node_right = node_left + node_width(&node.kind) * this.zoom;
                             let node_bottom = node_top + node_height(&node.kind) * this.zoom;
                             let node_rect = (
                                 node_left,
@@ -1841,7 +1896,7 @@ impl Editor {
         for node in &self.graph.nodes {
             let left = self.pan_x + node.x * self.zoom;
             let top = self.pan_y + node.y * self.zoom;
-            let node_width = NODE_WIDTH * self.zoom;
+            let node_width = node_width(&node.kind) * self.zoom;
             let node_height = node_height(&node.kind) * self.zoom;
             if left + node_width < -margin
                 || left > width + margin
@@ -1852,7 +1907,11 @@ impl Editor {
             }
             visible_nodes.push((node, left, top, node_width, node_height));
         }
+        visible_nodes.sort_by_key(|(node, ..)| !matches!(node.kind, NodeKind::Group { .. }));
         for (node, left, top, node_width, node_height) in &visible_nodes {
+            if matches!(node.kind, NodeKind::Group { .. }) {
+                continue;
+            }
             canvas_layer = canvas_layer.child(
                 div()
                     .absolute()
@@ -1866,7 +1925,9 @@ impl Editor {
             );
             let has_error = self.node_errors.contains_key(&node.id);
             let executing = self.executed_nodes.contains(&node.id);
-            if has_error || executing || self.selected_nodes.contains(&node.id) {
+            if !matches!(node.kind, NodeKind::Group { .. })
+                && (has_error || executing || self.selected_nodes.contains(&node.id))
+            {
                 let color = if has_error {
                     COLOR_ERROR
                 } else if executing {
@@ -1945,11 +2006,14 @@ impl Editor {
     }
 
     fn render_node(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(node.kind, NodeKind::Group { .. }) {
+            return self.render_group_node(node, cx);
+        }
         let id = node.id;
         let zoom = self.zoom;
         let left = self.pan_x + node.x * zoom;
         let top = self.pan_y + node.y * zoom;
-        let width = NODE_WIDTH * zoom;
+        let width = node_width(&node.kind) * zoom;
         let height = node_height(&node.kind) * zoom;
         let selected = self.selected_nodes.contains(&id);
         let executing = self.executed_nodes.contains(&id);
@@ -2191,7 +2255,111 @@ impl Editor {
         card.into_any_element()
     }
 
+    fn render_group_node(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        let NodeKind::Group {
+            title,
+            width,
+            height,
+            color,
+        } = &node.kind
+        else {
+            return div().into_any_element();
+        };
+        let id = node.id;
+        let zoom = self.zoom;
+        let left = self.pan_x + node.x * zoom;
+        let top = self.pan_y + node.y * zoom;
+        let group_width = *width * zoom;
+        let group_height = *height * zoom;
+        let selected = self.selected_nodes.contains(&id);
+        let mut group = div()
+            .id(format!("group-{id}"))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(group_width))
+            .h(px(group_height))
+            .rounded(px(14.0))
+            .border_2()
+            .border_color(rgb(if selected {
+                COLOR_ACCENT
+            } else {
+                color & 0xFF_FFFF
+            }))
+            .bg(rgb(color & 0xFF_FFFF).opacity(0.07))
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_node(id, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .h(px(38.0 * zoom))
+                    .px(px(12.0 * zoom))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0 * zoom))
+                    .bg(rgb(color & 0xFF_FFFF).opacity(0.16))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.handle_node_pointer_down(id, event, true, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("group-close-{id}"))
+                            .w(px(12.0 * zoom))
+                            .h(px(12.0 * zoom))
+                            .rounded_full()
+                            .bg(rgb(0xE37676))
+                            .flex_none()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.selected = Some(id);
+                                    this.delete_selected(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(13.0))
+                            .text_color(rgb(color & 0xFF_FFFF))
+                            .child(if title.trim().is_empty() {
+                                "分组备注".to_owned()
+                            } else {
+                                title.clone()
+                            }),
+                    ),
+            );
+        if selected {
+            group = group.child(
+                div()
+                    .absolute()
+                    .left(px(10.0 * zoom))
+                    .top(px(46.0 * zoom))
+                    .w(px(280.0 * zoom))
+                    .child(self.render_node_detail(node, true, cx)),
+            );
+        }
+        group.into_any_element()
+    }
+
     fn render_node_compact(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(node.kind, NodeKind::Group { .. }) {
+            return self.render_group_node(node, cx);
+        }
         let id = node.id;
         let zoom = self.zoom;
         let left = self.pan_x + node.x * zoom;
@@ -2569,6 +2737,25 @@ impl Editor {
                             ),
                     );
             }
+            NodeKind::Group {
+                title,
+                width,
+                height,
+                color,
+            } => {
+                detail = detail
+                    .child(parameter_row("分组", title, zoom))
+                    .child(parameter_row(
+                        "尺寸",
+                        &format!("{width:.0} × {height:.0}"),
+                        zoom,
+                    ))
+                    .child(parameter_row(
+                        "颜色",
+                        &format!("#{:06X}", color & 0xFF_FFFF),
+                        zoom,
+                    ));
+            }
             NodeKind::Comment { text } => {
                 detail = detail.child(
                     div()
@@ -2837,10 +3024,15 @@ impl Editor {
                     .child(
                         button(
                             format!("matrix-autofind-{}", node.id),
-                            if self.matrix_job.is_some() {
-                                "正在扫描矩阵…"
+                            if let Some(job) = self.matrix_job.as_ref() {
+                                match job.stage {
+                                    MatrixJobStage::Rotate => "正在筛选变化矩阵…",
+                                    MatrixJobStage::Validate => "正在验证视角…",
+                                }
+                            } else if self.matrix_calibration.is_some() {
+                                "验证视角并写入"
                             } else {
-                                "自动查找矩阵"
+                                "开始旋转筛选"
                             },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2848,12 +3040,13 @@ impl Editor {
                             cx.stop_propagation();
                         })),
                     )
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .text_color(rgb(COLOR_MUTED))
-                            .child("把世界坐标、相机矩阵和窗口信息转换为方框位置"),
-                    );
+                    .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
+                        if self.matrix_calibration.is_some() {
+                            "移动到新位置，把准星对准最初站立点后点击验证"
+                        } else {
+                            "点击后切回游戏，原地持续转动镜头5秒"
+                        },
+                    ));
             }
             NodeKind::WriteMemory {
                 address,
@@ -3302,6 +3495,36 @@ impl Editor {
                         &format!("{alpha:.0}%"),
                         cx,
                     ));
+            }
+            NodeKind::Group {
+                title,
+                width,
+                height,
+                color,
+            } => {
+                detail = detail
+                    .child(self.text_field_row(node.id, NodeField::GroupTitle, "分组", title, cx))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::GroupWidth,
+                        "宽",
+                        *width,
+                        280.0,
+                        3000.0,
+                        &format!("{width:.0}"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::GroupHeight,
+                        "高",
+                        *height,
+                        180.0,
+                        3000.0,
+                        &format!("{height:.0}"),
+                        cx,
+                    ))
+                    .child(self.color_field_row(node, *color, ColorTarget::Group, cx));
             }
             NodeKind::Comment { text } => {
                 detail = detail.child(self.text_field_row(
@@ -4019,6 +4242,28 @@ impl Editor {
                 return;
             }
         };
+        if let Some((candidate, original_position, matrix_node)) = self.matrix_calibration.clone() {
+            let current_position = camera_position;
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(crate::hack::finish_matrix_calibration(
+                    pid,
+                    candidate,
+                    original_position,
+                    current_position,
+                ));
+            });
+            self.matrix_job = Some(MatrixLookupJob {
+                receiver,
+                matrix_node,
+                stage: MatrixJobStage::Validate,
+                original_position,
+            });
+            self.status = "正在验证准星与原始站立点".to_owned();
+            self.poll_matrix_lookup(cx);
+            cx.notify();
+            return;
+        }
         let matrix_node = if let Some(matrix_node) = self.input_node(projection_node, "matrix") {
             if !self
                 .graph
@@ -4069,13 +4314,19 @@ impl Editor {
         self.overlay.update_graph(&self.graph);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(crate::hack::find_view_matrix(pid, Some(camera_position)));
+            let _ = sender.send(crate::hack::begin_matrix_calibration(
+                pid,
+                camera_position,
+                5000,
+            ));
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
             matrix_node,
+            stage: MatrixJobStage::Rotate,
+            original_position: camera_position,
         });
-        self.status = format!("正在扫描 {name} 的视角矩阵");
+        self.status = format!("切回 {name}，原地持续转动镜头5秒");
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
@@ -4087,25 +4338,41 @@ impl Editor {
                 executor.timer(std::time::Duration::from_millis(150)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
-                        let Some((matrix_node, result)) = this
-                            .matrix_job
-                            .as_ref()
-                            .and_then(|job| job.try_take().map(|result| (job.matrix_node, result)))
+                        let Some((stage, matrix_node, original_position, result)) =
+                            this.matrix_job.as_ref().and_then(|job| {
+                                job.try_take().map(|result| {
+                                    (job.stage, job.matrix_node, job.original_position, result)
+                                })
+                            })
                         else {
                             return this.matrix_job.is_some();
                         };
                         this.matrix_job = None;
-                        match result {
-                            Ok(candidate) => {
+                        match (stage, result) {
+                            (MatrixJobStage::Rotate, Ok(candidate)) => {
+                                this.matrix_calibration =
+                                    Some((candidate, original_position, matrix_node));
+                                this.status =
+                                    "转动筛选完成：移动到新位置，把准星对准最初站立点后点击验证"
+                                        .to_owned();
+                            }
+                            (MatrixJobStage::Rotate, Err(error)) => {
+                                this.matrix_calibration = None;
+                                this.status = format!("矩阵筛选失败：{error}");
+                            }
+                            (MatrixJobStage::Validate, Ok(candidate)) => {
                                 match this.apply_matrix_candidate(matrix_node, candidate) {
-                                    Ok(status) => this.status = status,
+                                    Ok(status) => {
+                                        this.matrix_calibration = None;
+                                        this.status = status;
+                                    }
                                     Err(error) => {
                                         this.status = format!("矩阵写入失败：{error}");
                                     }
                                 }
                             }
-                            Err(error) => {
-                                this.status = format!("矩阵扫描失败：{error}");
+                            (MatrixJobStage::Validate, Err(error)) => {
+                                this.status = format!("视角验证失败：{error}");
                             }
                         }
                         cx.notify();
@@ -4221,7 +4488,7 @@ impl Editor {
     ) -> AnyElement {
         let zoom = self.zoom;
         let node_id = node.id;
-        let left = self.pan_x + (node.x + NODE_WIDTH) * zoom + 10.0;
+        let left = self.pan_x + (node.x + node_width(&node.kind)) * zoom + 10.0;
         let top = self.pan_y + (node.y + 70.0) * zoom;
         div()
             .flex()
@@ -4322,6 +4589,7 @@ impl Editor {
             (NodeKind::CurveOverlay { color, .. }, ColorTarget::Curve) => Some(*color),
             (NodeKind::CircleOverlay { color, .. }, ColorTarget::Circle) => Some(*color),
             (NodeKind::TextOverlay { color, .. }, ColorTarget::Text) => Some(*color),
+            (NodeKind::Group { color, .. }, ColorTarget::Group) => Some(*color),
             _ => None,
         }
     }
@@ -4393,6 +4661,10 @@ impl Editor {
                 true
             }
             (NodeKind::TextOverlay { color: current, .. }, ColorTarget::Text) => {
+                *current = color;
+                true
+            }
+            (NodeKind::Group { color: current, .. }, ColorTarget::Group) => {
                 *current = color;
                 true
             }
@@ -4979,6 +5251,17 @@ impl Editor {
                 "loop_dispatch",
                 "循环分发",
                 NodeKind::LoopDispatch { outputs: 2 },
+            ),
+            (
+                "流程",
+                "group",
+                "分组备注",
+                NodeKind::Group {
+                    title: "分组备注".to_owned(),
+                    width: 760.0,
+                    height: 520.0,
+                    color: 0xFF7E8CE0,
+                },
             ),
             (
                 "进程与模块",
@@ -6351,7 +6634,7 @@ impl Editor {
         for node in &self.graph.nodes {
             min_x = min_x.min(node.x);
             min_y = min_y.min(node.y);
-            max_x = max_x.max(node.x + NODE_WIDTH);
+            max_x = max_x.max(node.x + node_width(&node.kind));
             max_y = max_y.max(node.y + node_height(&node.kind));
         }
         let graph_width = (max_x - min_x).max(1.0);
@@ -6373,7 +6656,7 @@ impl Editor {
                     .absolute()
                     .left(px((node.x - min_x) * scale))
                     .top(px((node.y - min_y) * scale))
-                    .w(px((NODE_WIDTH * scale).max(3.0)))
+                    .w(px((node_width(&node.kind) * scale).max(3.0)))
                     .h(px((node_height(&node.kind) * scale).max(2.0)))
                     .rounded(px(2.0))
                     .bg(rgb(node.kind.accent())),

@@ -855,6 +855,77 @@ pub fn find_view_matrix(
     })
 }
 
+pub fn begin_matrix_calibration(
+    pid: u32,
+    player_position: [f32; 3],
+    rotate_ms: u64,
+) -> Result<MatrixCandidate, String> {
+    let mut candidate = find_view_matrix(pid, Some(player_position))?;
+    let handle =
+        HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+    let result = (|| {
+        let before = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)?;
+        std::thread::sleep(std::time::Duration::from_millis(rotate_ms));
+        let after = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)?;
+        if before == after {
+            return Err("转动视角期间矩阵没有变化，请确认相机在移动".to_owned());
+        }
+        let matrix = matrix_values(&after).ok_or_else(|| "矩阵数据不是有效浮点数".to_owned())?;
+        let score =
+            view_matrix_score(&matrix).ok_or_else(|| "矩阵已不符合视角矩阵特征".to_owned())?;
+        let camera_error = matrix_camera_error(&matrix, player_position);
+        if camera_error > 5.0 {
+            return Err("矩阵反推的摄像机位置与自身坐标不一致".to_owned());
+        }
+        candidate.score = score;
+        candidate.camera_error = Some(camera_error);
+        Ok(candidate)
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+pub fn finish_matrix_calibration(
+    pid: u32,
+    mut candidate: MatrixCandidate,
+    original_position: [f32; 3],
+    current_position: [f32; 3],
+) -> Result<MatrixCandidate, String> {
+    if horizontal_distance(original_position, current_position) < 1.0 {
+        return Err("请先移动到新的位置，再把准星对准最初站立点".to_owned());
+    }
+    let handle =
+        HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+    let result = (|| {
+        let bytes = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)?;
+        let matrix = matrix_values(&bytes).ok_or_else(|| "矩阵数据不是有效浮点数".to_owned())?;
+        let score =
+            view_matrix_score(&matrix).ok_or_else(|| "矩阵已不符合视角矩阵特征".to_owned())?;
+        let camera_error = matrix_camera_error(&matrix, current_position);
+        if camera_error > 5.0 {
+            return Err("矩阵反推的摄像机位置与当前位置不一致".to_owned());
+        }
+        let hwnd =
+            find_winhwnd_by_pid(pid).ok_or_else(|| format!("进程 {pid} 没有可见游戏窗口"))?;
+        let info = get_window_info(Some(hwnd)).ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
+        let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
+        let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
+        let [screen_x, screen_y] = world_to_screen(original_position, matrix, width, height)
+            .ok_or_else(|| "最初站立点不在当前相机前方".to_owned())?;
+        let center_x = width / 2.0;
+        let center_y = height / 2.0;
+        if (screen_x - center_x).abs() > width * 0.08 || (screen_y - center_y).abs() > height * 0.08
+        {
+            return Err("准星还没有对准最初站立点，请靠近屏幕中心后重试".to_owned());
+        }
+        candidate.score = score;
+        candidate.camera_error = Some(camera_error);
+        Ok(candidate)
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
 // pub fn read_memory_u32(process_handle: HANDLE, address: usize, size: Option<usize>) -> Option<String> {
 //     unsafe {
 //         // 默认读取 4 字节

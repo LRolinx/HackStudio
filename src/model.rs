@@ -302,6 +302,12 @@ pub enum NodeKind {
         path: String,
         alpha: f32,
     },
+    Group {
+        title: String,
+        width: f32,
+        height: f32,
+        color: u32,
+    },
     Comment {
         text: String,
     },
@@ -497,6 +503,7 @@ impl NodeKind {
             Self::CircleOverlay { .. } => "绘制圆形",
             Self::TextOverlay { .. } => "绘制文字",
             Self::ImageOverlay { .. } => "绘制图片",
+            Self::Group { .. } => "分组备注",
             Self::Comment { .. } => "注释",
         }
     }
@@ -518,13 +525,14 @@ impl NodeKind {
             Self::CircleOverlay { .. } => 0xE8D06A,
             Self::TextOverlay { .. } => 0xE0A6FF,
             Self::ImageOverlay { .. } => 0x6AD1E8,
+            Self::Group { .. } => 0x7E8CE0,
             Self::Comment { .. } => 0x919AAA,
         }
     }
 
     pub fn inputs(&self) -> Vec<Port> {
         match self {
-            Self::Start | Self::Comment { .. } => Vec::new(),
+            Self::Start | Self::Group { .. } | Self::Comment { .. } => Vec::new(),
             Self::Loop { .. } | Self::LoopDispatch { .. } => vec![FLOW_IN],
             Self::Process { .. } => vec![FLOW_IN],
             Self::HandleDispatch { .. } => vec![HANDLE_IN],
@@ -564,7 +572,10 @@ impl NodeKind {
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WorldToScreen { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
-            Self::BoxOverlay { .. } | Self::Crosshair { .. } | Self::Comment { .. } => Vec::new(),
+            Self::BoxOverlay { .. }
+            | Self::Crosshair { .. }
+            | Self::Group { .. }
+            | Self::Comment { .. } => Vec::new(),
             Self::FillRect { .. }
             | Self::LineOverlay { .. }
             | Self::CurveOverlay { .. }
@@ -691,6 +702,7 @@ impl NodeKind {
             } => Some(format!(
                 "{x:.1}, {y:.1}, {width:.1}, {height:.1}, {path}, {alpha:.0}"
             )),
+            Self::Group { title, .. } => Some(title.clone()),
             Self::Comment { text } => Some(text.clone()),
         }
     }
@@ -715,6 +727,7 @@ impl NodeKind {
             Self::CircleOverlay { .. } => "X, Y, 半径（屏幕高度%）, 实心(1/0), 颜色",
             Self::TextOverlay { .. } => "X, Y, 字号, 文字, 颜色",
             Self::ImageOverlay { .. } => "X, Y, 宽, 高, 图片路径, 透明度(0-100)",
+            Self::Group { .. } => "分组标题 ; 宽 ; 高 ; 颜色",
             Self::Comment { .. } => "说明文字",
         }
     }
@@ -800,6 +813,12 @@ impl NodeKind {
                     .unwrap_or("未指定图片");
                 format!("{name}  {alpha:.0}%")
             }
+            Self::Group {
+                title,
+                width,
+                height,
+                ..
+            } => format!("{title} · {width:.0} × {height:.0}"),
             Self::Comment { text } => text.lines().next().unwrap_or_default().to_owned(),
         }
     }
@@ -1082,6 +1101,31 @@ impl NodeKind {
                 *height = values[3].clamp(0.1, 100.0);
                 *path = parts[4..parts.len() - 1].join(",").trim().to_owned();
                 *alpha = next_alpha.clamp(0.0, 100.0);
+                true
+            }
+            Self::Group {
+                title,
+                width,
+                height,
+                color,
+            } => {
+                let parts = text.split(';').map(str::trim).collect::<Vec<_>>();
+                if parts.len() != 4 {
+                    return false;
+                }
+                let Ok(next_width) = parts[1].parse::<f32>() else {
+                    return false;
+                };
+                let Ok(next_height) = parts[2].parse::<f32>() else {
+                    return false;
+                };
+                let Some(next_color) = parse_overlay_color(parts[3]) else {
+                    return false;
+                };
+                *title = parts[0].to_owned();
+                *width = next_width.clamp(280.0, 3000.0);
+                *height = next_height.clamp(180.0, 3000.0);
+                *color = next_color;
                 true
             }
             Self::Comment { text: comment } => {
@@ -1386,8 +1430,19 @@ impl Graph {
 }
 
 pub fn node_height(kind: &NodeKind) -> f32 {
+    if let NodeKind::Group { height, .. } = kind {
+        return height.clamp(180.0, 3000.0);
+    }
     let rows = kind.inputs().len().max(kind.outputs().len());
     node_base_height(kind) + NODE_DIVIDER_HEIGHT + NODE_PORT_ROW_HEIGHT * rows as f32
+}
+
+pub fn node_width(kind: &NodeKind) -> f32 {
+    if let NodeKind::Group { width, .. } = kind {
+        width.clamp(280.0, 3000.0)
+    } else {
+        NODE_WIDTH
+    }
 }
 
 fn node_base_height(kind: &NodeKind) -> f32 {
@@ -1414,6 +1469,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         NodeKind::CircleOverlay { .. } => 340.0,
         NodeKind::TextOverlay { .. } => 340.0,
         NodeKind::ImageOverlay { .. } => 360.0,
+        NodeKind::Group { .. } => 0.0,
     }
 }
 
@@ -1469,6 +1525,23 @@ mod tests {
         assert_eq!(projection.outputs()[1].kind, PortKind::Value);
         assert!(PortKind::Window.accepts(PortKind::Window));
         assert!(!PortKind::Value.accepts(PortKind::Window));
+    }
+
+    #[test]
+    fn group_note_has_custom_size_and_no_ports() {
+        let mut group = NodeKind::Group {
+            title: "目标数据".to_owned(),
+            width: 900.0,
+            height: 600.0,
+            color: 0xFF7E8CE0,
+        };
+        assert!(group.inputs().is_empty());
+        assert!(group.outputs().is_empty());
+        assert_eq!(node_width(&group), 900.0);
+        assert_eq!(node_height(&group), 600.0);
+        assert!(group.apply_property("目标数据 ; 1000 ; 700 ; #7E8CE0"));
+        assert_eq!(node_width(&group), 1000.0);
+        assert_eq!(node_height(&group), 700.0);
     }
 
     #[test]
