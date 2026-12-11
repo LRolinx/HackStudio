@@ -222,6 +222,26 @@ enum MatrixJobResult {
     Filtered(Vec<crate::hack::MatrixCandidate>),
 }
 
+fn matrix_count_text(label: &str, count: usize) -> OverlayShape {
+    OverlayShape::Text {
+        x: 2.0,
+        y: 2.0,
+        size: 16.0,
+        text: format!("{label}：{count} 个"),
+        color: 0xFFFFD34D,
+    }
+}
+
+fn matrix_status_text(text: impl Into<String>) -> OverlayShape {
+    OverlayShape::Text {
+        x: 2.0,
+        y: 2.0,
+        size: 16.0,
+        text: text.into(),
+        color: 0xFFFFD34D,
+    }
+}
+
 struct MatrixCalibrationState {
     target_node: u64,
     camera_node: u64,
@@ -4369,6 +4389,9 @@ impl Editor {
         }
         self.sync_runtime_graph();
         self.overlay.update_graph(&self.graph);
+        let overlay = Arc::clone(&self.overlay);
+        overlay.set_shapes(vec![matrix_status_text("矩阵地址扫描中")]);
+        overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let countdown = std::thread::spawn(|| {
@@ -4378,10 +4401,12 @@ impl Editor {
             let _ = countdown.join();
             match scanned {
                 Ok(candidates) => {
+                    overlay.set_shapes(vec![matrix_count_text("扫描到地址", candidates.len())]);
                     voice::announce_blocking(format!("扫描到 {} 个地址", candidates.len()));
                     let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
                 }
                 Err(error) => {
+                    overlay.set_shapes(vec![matrix_status_text("矩阵地址扫描失败")]);
                     voice::play_blocking(VoicePrompt::MatrixRetry);
                     let _ = sender.send(Err(error));
                 }
@@ -4432,6 +4457,9 @@ impl Editor {
         if let Some(state) = self.matrix_calibration.as_mut() {
             state.auto_validate_started = true;
         }
+        let overlay = Arc::clone(&self.overlay);
+        overlay.set_shapes(vec![matrix_count_text("剩余候选地址", candidates.len())]);
+        overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let mut remaining = candidates;
@@ -4451,6 +4479,7 @@ impl Editor {
                     screen,
                 ) {
                     remaining = next;
+                    overlay.set_shapes(vec![matrix_count_text("剩余候选地址", remaining.len())]);
                 }
             }
             voice::play_blocking(VoicePrompt::MatrixQuadComplete);
@@ -4664,53 +4693,63 @@ impl Editor {
     fn update_matrix_preview(&mut self, cx: &mut Context<Self>) {
         let Some((pid, candidate, original_position, index, count)) =
             self.matrix_calibration.as_ref().and_then(|state| {
-                state.preview_ready.then(|| {
-                    state.candidates.get(state.preview_index).map(|candidate| {
-                        (
-                            state.pid,
-                            candidate.clone(),
-                            state.original_position,
-                            state.preview_index,
-                            state.candidates.len(),
-                        )
-                    })
-                })?
+                state.preview_ready.then_some((
+                    state.pid,
+                    state.candidates.get(state.preview_index).cloned(),
+                    state.original_position,
+                    state.preview_index,
+                    state.candidates.len(),
+                ))
             })
         else {
             self.overlay.set_shapes(Vec::new());
             self.overlay.set_enabled(false);
             return;
         };
-        let shapes = match crate::hack::project_matrix_candidate(pid, &candidate, original_position)
-        {
-            Ok((screen_x, screen_y, screen_width, screen_height)) => {
-                let x = screen_x / screen_width * 100.0;
-                let y = screen_y / screen_height * 100.0;
-                vec![
-                    OverlayShape::Box {
-                        x: (x - 1.5).clamp(0.0, 100.0),
-                        y: (y - 2.0).clamp(0.0, 100.0),
-                        width: 3.0,
-                        height: 4.0,
-                        color: 0xFFFFD34D,
-                    },
-                    OverlayShape::Text {
-                        x: (x + 2.0).clamp(0.0, 96.0),
-                        y: (y - 2.5).clamp(0.0, 96.0),
-                        size: 13.0,
-                        text: format!("{}/{}  0x{:X}", index + 1, count, candidate.matrix_address),
-                        color: 0xFFFFD34D,
-                    },
-                ]
+        let mut shapes = vec![matrix_count_text("剩余地址", count)];
+        match candidate {
+            Some(candidate) => {
+                match crate::hack::project_matrix_candidate(pid, &candidate, original_position) {
+                    Ok((screen_x, screen_y, screen_width, screen_height)) => {
+                        let x = screen_x / screen_width * 100.0;
+                        let y = screen_y / screen_height * 100.0;
+                        shapes.push(OverlayShape::Box {
+                            x: (x - 1.5).clamp(0.0, 100.0),
+                            y: (y - 2.0).clamp(0.0, 100.0),
+                            width: 3.0,
+                            height: 4.0,
+                            color: 0xFFFFD34D,
+                        });
+                        shapes.push(OverlayShape::Text {
+                            x: (x + 2.0).clamp(0.0, 96.0),
+                            y: (y - 2.5).clamp(0.0, 96.0),
+                            size: 13.0,
+                            text: format!(
+                                "{}/{}  0x{:X}",
+                                index + 1,
+                                count,
+                                candidate.matrix_address
+                            ),
+                            color: 0xFFFFD34D,
+                        });
+                    }
+                    Err(error) => shapes.push(OverlayShape::Text {
+                        x: 2.0,
+                        y: 6.0,
+                        size: 14.0,
+                        text: format!("矩阵 {} 绘制失败：{error}", index + 1),
+                        color: 0xFFFF5C6C,
+                    }),
+                }
             }
-            Err(error) => vec![OverlayShape::Text {
+            None => shapes.push(OverlayShape::Text {
                 x: 2.0,
-                y: 2.0,
+                y: 6.0,
                 size: 14.0,
-                text: format!("矩阵 {} 绘制失败：{error}", index + 1),
+                text: "没有剩余地址".to_owned(),
                 color: 0xFFFF5C6C,
-            }],
-        };
+            }),
+        }
         self.overlay.set_shapes(shapes);
         self.overlay.set_enabled(true);
         let _ = cx;
