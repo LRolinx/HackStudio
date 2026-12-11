@@ -1,0 +1,30 @@
+[package]
+name = "hack_canvas"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-unofficial", version = "=1.14.2" }
+gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.14.2", features = ["font-kit"] }
+gpuikit = "=0.9.0"
+raw-window-handle = "0.6"
+rfd = "0.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

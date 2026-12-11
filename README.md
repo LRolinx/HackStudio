@@ -1,115 +1,70 @@
-# 说明
+# Hack Canvas
 
-![alt text](readme-img/Snipaste_2025-02-05_21-11-56.png)
+Hack Canvas 是一个纯 Rust 的 Windows 内存工具与可视化流程编辑器。界面使用 GPUI 和 GPUikit，流程由无限画布上的节点与连线组成，不再使用 Tauri、WebView、Vue 或 Pixi。
 
-`本项目使用 Tauri + Vue + TypeScript创建`
+## 功能
 
-`⭐ 鉴于大部分学习者的需要将测试游戏的CE工程文件放置项目内`
+- 无限画布：自适应网格、鼠标中心缩放、中键或空格拖动平移、节点拖拽、视口裁剪和缩略图。
+- 节点流程：开始、进程、模块、内存链读取、内存链写入、叠加方框、准星和注释。
+- 类型端口：流程、进程、基址和数值端口分色显示，并校验连接类型。
+- 流程运行：解析进程、模块、内存链和叠加节点；读取节点逐帧刷新，写入节点每次运行执行一次。
+- 原生叠加层：透明、置顶、输入穿透的 GPUI 窗口，绘制由 GPU 提交，不在 CPU 生成整屏位图。
+- 流程文件：`.hackflow` 为 JSON，可保存和打开。
+- 内存后端：保留 64 位地址、多层指针链读写和 Win32 错误信息。
 
+## 运行
 
-使用 Vue 前端和 Rust 后端打造 FPS 透视
-前端使用 `pixi.js` 进行绘制
-后端封装内存读写工具，前端快速编写代码无需重启调试
-Vue 前端与后端实时通讯获取内存数据并在前端渲染
-
-
-
-## 运行命令
-```bash
-    # 安装依赖
-	pnpm i
-
-    # 运行项目
-    pnpm tauri run
+```powershell
+cargo run --locked
 ```
 
-hack.ts 可用函数
+发布构建：
 
-```ts
-findPidByName(进程名) // 通过进程名来查找进程pid
-
-findProcessHandleByPid(进程PID) // 通过进程pid获取进程句柄
-
-findWinhwndByPid(进程PID) // 通过进程pid查找主窗口句柄
-
-findModuleBaseAddressByPid(进程PID,模块名) // 通过进程pid和模块名获取模块基址
-
-getWindowInfoByWinhwnd(窗口句柄) // 通过窗口句柄获取窗口信息（通过Socket返回值）
-
-readMemoryChain(唯一ID,进程句柄,内存地址,[偏移数组],数据大小) // 读取内存+多层偏移（通过Socket返回值）
-
-writeMemory(进程句柄,内存地址,数据) // 写入原始字节
-
-writeMemoryChain(进程句柄,基址,[偏移数组],数据) // 按指针链写入原始字节
-
-writeU8 / writeU16 / writeI16 / writeU32 / writeI32 / writeU64 / writeI64 / writeF32 / writeF64(进程句柄,地址,值,[偏移数组]) // 写入对应数值
-
-writeUtf8 / writeUtf16(进程句柄,地址,字符串,[偏移数组],是否添加结束符) // 写入字符串
-
-byteOffset(内存数组，偏移，数据大小) // 内存偏移工具 offset使用数字为10进制 使用0x00为16进制
-
-byteArrayToU32(内存数组) // 字节转整数
-
-byteArrayToF32(内存数组) // 字节转浮点数
-
-worldToScreen(世界坐标,相机矩阵,窗口信息) // 世界坐标转屏幕坐标
-
+```powershell
+cargo build --release --locked
 ```
 
+## 画布操作
 
+- 滚轮：以鼠标位置缩放。
+- Shift + 滚轮：平移画布。
+- 中键拖动：平移画布。
+- 空格 + 左键拖动：平移画布。
+- 拖动节点标题或主体：移动节点。
+- 双击或右键画布：打开节点菜单。
+- 拖动输出端口到输入端口：建立连线。
+- 点击“运行”：启动节点流程；再次点击“停止”结束。
+- `Delete` / `Backspace`：删除所选节点或连线。
+- `F`：适应全部节点。
+- `Ctrl+O` / `Ctrl+S`：打开、保存流程。
+- `Esc`：取消连线或关闭菜单。
 
-#### readMemoryChain函数使用 示例图片
-![alt text](readme-img/image1.png)
+## 节点参数
 
-### 内存写入
+右侧检查器使用单行文本编辑参数，按 `Enter` 或点击“应用”提交。
 
-写入函数通过 Tauri 调用，返回 `{ address, bytesWritten }`。读取订阅仍使用 WebSocket。
+| 节点 | 参数格式 |
+| --- | --- |
+| 查找进程 | `cstrike_win64.exe` |
+| 获取模块 | `server.dll` |
+| 读取内存链 | `0x70A478 ; 0x164, 0x220 ; 12 ; f32` |
+| 写入内存链 | `0x70A478 ; 0x164 ; u32 ; 100` |
+| 绘制方框 | `42, 24, 16, 44, #78B5FF`，坐标为屏幕百分比 |
+| 绘制准星 | `18, #59C98E` |
+| 注释 | 任意说明文字 |
 
-```ts
-import { writeU32, writeF32, writeMemory, writeMemoryChain } from './hack'
+支持的内存类型为 `u8`、`u16`、`u32`、`u64`、`f32`、`f64` 和 `bytes`。偏移链前面的元素按指针解引用，最后一个元素作为最终偏移。
 
-// 直接写入 32 位整数
-await writeU32(processHandle, serverDll + 0x703d0c, 100)
+## 工程结构
 
-// 直接写入浮点数
-await writeF32(processHandle, engineDll + 0x6da960, 1.25)
-
-// offsets 前的元素按指针解引用，最后一个元素作为最终偏移
-await writeU32(processHandle, serverDll, 100, [0x0070a458, 0x384])
-
-// 写入任意字节
-await writeMemory(processHandle, address, new Uint8Array([0x90, 0x90, 0x90]))
-
-// 指针链写入任意字节
-await writeMemoryChain(processHandle, serverDll, [0x0070a458, 0x384], [0x01, 0x00, 0x00, 0x00])
+```text
+src/main.rs      原生窗口与启动
+src/editor.rs    无限画布、节点、连线和检查器
+src/overlay.rs   GPU 透明叠加层与输入穿透
+src/model.rs     流程模型、端口类型和序列化
+src/hack.rs      Windows 进程与内存读写
 ```
 
-写入失败会抛出包含 Win32 错误信息的异常。目标进程需要具备内存写入权限。
+## 说明
 
-### 感谢以下作者
-
-#### 快速查找矩阵工具 `非常推荐 ⭐⭐⭐⭐⭐`
-
-
-作者B站主页:https://space.bilibili.com/73296699 哈呢猪
-
-![img_1.png](readme-img/img_1.png)
-
-
-### 游戏测试效果
-![alt text](readme-img/image2.png)
-
-### TODO
-1.  ~~高频实时的数据通过WebSocket双向传输~~
-2.  ~~WebSocket连接中断自动重连~~
-3.  ~~通过进程名来查找进程pid~~
-4.  ~~通过进程pid获取进程句柄~~
-5.  ~~通过进程pid查找主窗口句柄~~
-6.  ~~通过进程pid和模块名获取模块基址~~
-7.  ~~支持读取64位程序内存~~
-8.  ~~hack库添加内存偏移函数~~
-9.  ~~hack库添加新的读取内存函数，支持快速偏移读取内存~~
-10. ~~支持写入原始字节、数值、字符串和多层指针链内存~~
-
-### 作者声明
-#### [仅供学习 请勿非法用途 从事非法用途出现任何问题与作者无关]
+叠加层窗口需要目标程序具备可读取或可写入权限；权限不足时，Win32 接口会返回对应错误。项目仅用于学习和本地调试，请勿用于非法用途。

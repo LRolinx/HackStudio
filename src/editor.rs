@@ -1,0 +1,1513 @@
+use crate::model::{
+    Edge, Graph, NODE_BODY_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
+    NodeKind, ValueType, node_height, port_color,
+};
+use crate::overlay::SharedOverlay;
+use crate::runtime::{RuntimeHandle, stop as stop_runtime};
+use gpui::{
+    AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    PathBuilder, Pixels, Render, ScrollWheelEvent, Styled, Window, canvas, div, fill, point,
+    prelude::FluentBuilder, px, rgb, size,
+};
+use gpuikit::elements::button::button;
+use gpuikit::elements::input::input;
+use gpuikit::input::InputState;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const HEADER_HEIGHT: f32 = 52.0;
+const MIN_ZOOM: f32 = 0.18;
+const MAX_ZOOM: f32 = 2.4;
+const GRID_STEP: f32 = 28.0;
+const PORT_HIT_RADIUS: f32 = 28.0;
+const COLOR_BG: u32 = 0x0C1016;
+const COLOR_PANEL: u32 = 0x141A23;
+const COLOR_CARD: u32 = 0x1A222E;
+const COLOR_BORDER: u32 = 0x2C3747;
+const COLOR_TEXT: u32 = 0xE6ECF5;
+const COLOR_MUTED: u32 = 0x8C98AA;
+const COLOR_ACCENT: u32 = 0x79B8FF;
+
+#[derive(Clone, Copy)]
+struct PaintEdge {
+    start: (f32, f32),
+    control_a: (f32, f32),
+    control_b: (f32, f32),
+    end: (f32, f32),
+    color: u32,
+    selected: bool,
+}
+
+#[derive(Clone)]
+enum DragMode {
+    Pan {
+        last_x: f32,
+        last_y: f32,
+    },
+    MoveNode {
+        id: u64,
+        start_x: f32,
+        start_y: f32,
+        node_x: f32,
+        node_y: f32,
+    },
+}
+
+pub struct Editor {
+    graph: Graph,
+    overlay: Arc<SharedOverlay>,
+    current_path: Option<PathBuf>,
+    selected: Option<u64>,
+    selected_edge: Option<usize>,
+    pending_connection: Option<(u64, String)>,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+    pointer: (f32, f32),
+    canvas_size: (f32, f32),
+    drag: Option<DragMode>,
+    space_held: bool,
+    palette_open: bool,
+    palette_anchor: (f32, f32),
+    status: String,
+    property_input: Entity<InputState>,
+    focus_handle: FocusHandle,
+    pending_initial_fit: bool,
+    runtime: Option<RuntimeHandle>,
+}
+
+impl Editor {
+    pub fn new(overlay: Arc<SharedOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let graph = Graph::demo();
+        overlay.update_graph(&graph);
+        let property_input = cx.new(|cx| InputState::new_singleline(cx));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+        let mut editor = Self {
+            graph,
+            overlay,
+            current_path: None,
+            selected: Some(1),
+            selected_edge: None,
+            pending_connection: None,
+            pan_x: 40.0,
+            pan_y: 40.0,
+            zoom: 0.9,
+            pointer: (0.0, 0.0),
+            canvas_size: (1440.0, 840.0),
+            drag: None,
+            space_held: false,
+            palette_open: false,
+            palette_anchor: (320.0, 180.0),
+            status: "就绪".to_owned(),
+            property_input,
+            focus_handle,
+            pending_initial_fit: true,
+            runtime: None,
+        };
+        editor.sync_property_input(cx);
+        editor
+    }
+
+    fn sync_property_input(&mut self, cx: &mut Context<Self>) {
+        let value = self
+            .selected
+            .and_then(|id| self.graph.node(id))
+            .and_then(|node| node.kind.property_text())
+            .unwrap_or_default();
+        self.property_input.update(cx, |input, cx| {
+            input.set_content_silent(value, cx);
+        });
+    }
+
+    fn apply_property(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        let text = self.property_input.read(cx).content().to_owned();
+        let Some(node) = self.graph.node_mut(id) else {
+            return;
+        };
+        if node.kind.apply_property(&text) {
+            self.overlay.update_graph(&self.graph);
+            self.status = "参数已更新".to_owned();
+        } else {
+            self.status = "参数格式无效".to_owned();
+        }
+        cx.notify();
+    }
+
+    fn select_node(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        self.selected_edge = None;
+        self.palette_open = false;
+        self.sync_property_input(cx);
+        cx.notify();
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(edge_index) = self.selected_edge.take() {
+            if edge_index < self.graph.edges.len() {
+                self.graph.edges.remove(edge_index);
+                self.status = "连线已删除".to_owned();
+            }
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.selected else {
+            return;
+        };
+        if self.graph.remove_node(id) {
+            self.selected = None;
+            self.overlay.update_graph(&self.graph);
+            self.status = "节点已删除".to_owned();
+        }
+        cx.notify();
+    }
+
+    fn add_node_at(&mut self, kind: NodeKind, position: (f32, f32), cx: &mut Context<Self>) {
+        let world = (
+            (position.0 - self.pan_x) / self.zoom - NODE_WIDTH / 2.0,
+            (position.1 - self.pan_y) / self.zoom - 50.0,
+        );
+        let id = self.graph.add_node(kind, world.0, world.1);
+        self.selected = Some(id);
+        self.selected_edge = None;
+        self.palette_open = false;
+        self.overlay.update_graph(&self.graph);
+        self.sync_property_input(cx);
+        self.status = "节点已添加".to_owned();
+        cx.notify();
+    }
+
+    fn add_node_from_palette(&mut self, kind: NodeKind, cx: &mut Context<Self>) {
+        let anchor = self.palette_anchor;
+        self.add_node_at(kind, anchor, cx);
+    }
+
+    fn complete_connection(&mut self, target: (u64, String), cx: &mut Context<Self>) {
+        let Some((from, output)) = self.pending_connection.take() else {
+            return;
+        };
+        if from == target.0 {
+            self.status = "不能连接同一节点".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(output_port) = self.graph.node(from).and_then(|node| {
+            node.kind
+                .outputs()
+                .into_iter()
+                .find(|port| port.name == output)
+        }) else {
+            return;
+        };
+        let Some(input_port) = self.graph.node(target.0).and_then(|node| {
+            node.kind
+                .inputs()
+                .into_iter()
+                .find(|port| port.name == target.1)
+        }) else {
+            return;
+        };
+        if output_port.kind != input_port.kind {
+            self.status = "端口类型不匹配".to_owned();
+            cx.notify();
+            return;
+        }
+        self.graph.edges.retain(|edge| {
+            !(edge.from == from && edge.output == output)
+                && !(edge.to == target.0 && edge.input == target.1)
+        });
+        self.graph.edges.push(Edge {
+            from,
+            output,
+            to: target.0,
+            input: target.1,
+        });
+        self.selected = Some(target.0);
+        self.selected_edge = None;
+        self.sync_property_input(cx);
+        self.status = "连线已建立".to_owned();
+        cx.notify();
+    }
+
+    fn connection_target(&self) -> Option<(u64, String)> {
+        let (from, output) = self.pending_connection.as_ref()?;
+        let output_kind = self
+            .graph
+            .node(*from)?
+            .kind
+            .outputs()
+            .into_iter()
+            .find(|port| port.name == output)?
+            .kind;
+        let mut best = None;
+        let mut best_distance = PORT_HIT_RADIUS * PORT_HIT_RADIUS;
+        for node in &self.graph.nodes {
+            for (index, port) in node.kind.inputs().into_iter().enumerate() {
+                if port.kind != output_kind {
+                    continue;
+                }
+                let (x, y) = self.port_screen_position(node, index, false);
+                let distance = (self.pointer.0 - x).powi(2) + (self.pointer.1 - y).powi(2);
+                if distance < best_distance {
+                    best_distance = distance;
+                    best = Some((node.id, port.name.to_owned()));
+                }
+            }
+        }
+        best
+    }
+
+    fn port_screen_position(&self, node: &Node, index: usize, output: bool) -> (f32, f32) {
+        let local_x = if output { NODE_WIDTH } else { 0.0 };
+        let local_y =
+            NODE_HEADER_HEIGHT + NODE_BODY_HEIGHT + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
+        (
+            self.pan_x + (node.x + local_x) * self.zoom,
+            self.pan_y + (node.y + local_y) * self.zoom,
+        )
+    }
+
+    fn edge_at(&self, pointer: (f32, f32)) -> Option<usize> {
+        self.graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(index, edge)| {
+                let from = self.graph.node(edge.from)?;
+                let to = self.graph.node(edge.to)?;
+                let output_index = from
+                    .kind
+                    .outputs()
+                    .iter()
+                    .position(|port| port.name == edge.output)?;
+                let input_index = to
+                    .kind
+                    .inputs()
+                    .iter()
+                    .position(|port| port.name == edge.input)?;
+                let start = self.port_screen_position(from, output_index, true);
+                let end = self.port_screen_position(to, input_index, false);
+                let curve = ((end.0 - start.0).abs() * 0.5).max(42.0);
+                let distance = cubic_wire_distance_squared(
+                    pointer,
+                    start,
+                    (start.0 + curve, start.1),
+                    (end.0 - curve, end.1),
+                    end,
+                );
+                (distance <= 12.0_f32.powi(2)).then_some((index, distance))
+            })
+            .min_by(|left, right| left.1.total_cmp(&right.1))
+            .map(|(index, _)| index)
+    }
+
+    fn fit_graph(&mut self, width: f32, height: f32) {
+        let Some(first) = self.graph.nodes.first() else {
+            return;
+        };
+        let mut min_x = first.x;
+        let mut min_y = first.y;
+        let mut max_x = first.x + NODE_WIDTH;
+        let mut max_y = first.y + node_height(&first.kind);
+        for node in self.graph.nodes.iter().skip(1) {
+            min_x = min_x.min(node.x);
+            min_y = min_y.min(node.y);
+            max_x = max_x.max(node.x + NODE_WIDTH);
+            max_y = max_y.max(node.y + node_height(&node.kind));
+        }
+        let graph_width = (max_x - min_x).max(1.0);
+        let graph_height = (max_y - min_y).max(1.0);
+        let margin = 70.0;
+        self.zoom = ((width - margin * 2.0) / graph_width)
+            .min((height - margin * 2.0) / graph_height)
+            .clamp(MIN_ZOOM, 1.4);
+        self.pan_x = (width - graph_width * self.zoom) / 2.0 - min_x * self.zoom;
+        self.pan_y = (height - graph_height * self.zoom) / 2.0 - min_y * self.zoom;
+    }
+
+    fn zoom_to(&mut self, next_zoom: f32, anchor_x: f32, anchor_y: f32) {
+        let next_zoom = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let world_x = (anchor_x - self.pan_x) / self.zoom;
+        let world_y = (anchor_y - self.pan_y) / self.zoom;
+        self.zoom = next_zoom;
+        self.pan_x = anchor_x - world_x * next_zoom;
+        self.pan_y = anchor_y - world_y * next_zoom;
+    }
+
+    fn new_graph(&mut self, cx: &mut Context<Self>) {
+        stop_runtime(&mut self.runtime);
+        self.graph = Graph::new();
+        self.current_path = None;
+        self.selected = Some(1);
+        self.selected_edge = None;
+        self.pending_connection = None;
+        self.overlay.update_graph(&self.graph);
+        self.pending_initial_fit = true;
+        self.sync_property_input(cx);
+        self.status = "已新建流程".to_owned();
+        cx.notify();
+    }
+
+    fn save_graph(&mut self, cx: &mut Context<Self>) {
+        let path = if let Some(path) = self.current_path.clone() {
+            Some(path)
+        } else {
+            rfd::FileDialog::new()
+                .add_filter("Hack Canvas", &["hackflow", "json"])
+                .set_file_name("hackflow.hackflow")
+                .save_file()
+        };
+        let Some(path) = path else {
+            return;
+        };
+        match serde_json::to_vec_pretty(&self.graph)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| fs::write(&path, bytes).map_err(|error| error.to_string()))
+        {
+            Ok(()) => {
+                self.current_path = Some(path);
+                self.status = "流程已保存".to_owned();
+            }
+            Err(error) => self.status = format!("保存失败：{error}"),
+        }
+        cx.notify();
+    }
+
+    fn open_graph(&mut self, cx: &mut Context<Self>) {
+        stop_runtime(&mut self.runtime);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Hack Canvas", &["hackflow", "json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let graph = fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<Graph>(&bytes).map_err(|error| error.to_string())
+            })
+            .and_then(|graph| graph.validate().map(|_| graph));
+        match graph {
+            Ok(graph) => {
+                self.graph = graph;
+                self.current_path = Some(path);
+                self.selected = self.graph.nodes.first().map(|node| node.id);
+                self.selected_edge = None;
+                self.pending_connection = None;
+                self.overlay.update_graph(&self.graph);
+                self.pending_initial_fit = true;
+                self.sync_property_input(cx);
+                self.status = "流程已打开".to_owned();
+            }
+            Err(error) => self.status = format!("打开失败：{error}"),
+        }
+        cx.notify();
+    }
+
+    fn toggle_runtime(&mut self, cx: &mut Context<Self>) {
+        if let Some(runtime) = self.runtime.take() {
+            let mut runtime = runtime;
+            runtime.stop();
+            self.status = "流程已停止".to_owned();
+            self.overlay.update_graph(&self.graph);
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.graph.validate() {
+            self.status = error;
+            cx.notify();
+            return;
+        }
+        self.runtime = Some(RuntimeHandle::start(
+            self.graph.clone(),
+            self.overlay.clone(),
+        ));
+        self.status = "流程运行中".to_owned();
+        self.watch_runtime(cx);
+        cx.notify();
+    }
+
+    fn watch_runtime(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            loop {
+                executor.timer(std::time::Duration::from_millis(100)).await;
+                let keep_watching = this
+                    .update(cx, |this, cx| {
+                        let Some(runtime) = this.runtime.as_ref() else {
+                            return false;
+                        };
+                        if runtime.is_running() {
+                            return true;
+                        }
+                        let status = runtime.status();
+                        this.runtime = None;
+                        this.status = status;
+                        this.overlay.update_graph(&this.graph);
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_watching {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if key == "space" {
+            self.space_held = true;
+            return;
+        }
+        if command && key == "s" {
+            self.save_graph(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if command && key == "o" {
+            self.open_graph(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if command && key == "0" {
+            self.fit_graph(self.canvas_size.0, self.canvas_size.1);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if key == "delete" || key == "backspace" {
+            self.delete_selected(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "f" {
+            self.fit_graph(self.canvas_size.0, self.canvas_size.1);
+            cx.notify();
+            return;
+        }
+        if key == "escape" {
+            self.pending_connection = None;
+            self.palette_open = false;
+            self.drag = None;
+            cx.notify();
+            return;
+        }
+        if key == "enter" && self.selected.is_some() && self.palette_open == false {
+            self.apply_property(cx);
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_canvas(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.canvas_size = (width, height);
+        if self.pending_initial_fit && width > 200.0 {
+            self.fit_graph(width, height);
+            self.pending_initial_fit = false;
+        }
+
+        let nodes_by_id = self
+            .graph
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<std::collections::HashMap<_, _>>();
+        let edges = prepare_edges(
+            &self.graph,
+            &nodes_by_id,
+            self.selected_edge,
+            self.pan_x,
+            self.pan_y,
+            self.zoom,
+            width,
+            height,
+        );
+        let pending_start = self.pending_connection.as_ref().and_then(|(id, output)| {
+            let node = nodes_by_id.get(id)?;
+            let index = node
+                .kind
+                .outputs()
+                .iter()
+                .position(|port| port.name == output)?;
+            Some(self.port_screen_position(node, index, true))
+        });
+        let pending_end = self
+            .connection_target()
+            .and_then(|(id, input)| {
+                let node = nodes_by_id.get(&id)?;
+                let index = node
+                    .kind
+                    .inputs()
+                    .iter()
+                    .position(|port| port.name == input)?;
+                Some(self.port_screen_position(node, index, false))
+            })
+            .unwrap_or(self.pointer);
+        let pan_x = self.pan_x;
+        let pan_y = self.pan_y;
+        let zoom = self.zoom;
+        let painter = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                paint_grid(bounds, pan_x, pan_y, zoom, window);
+                paint_edges(bounds, &edges, window);
+                if let Some(start) = pending_start {
+                    paint_pending_wire(bounds, start, pending_end, window);
+                }
+            },
+        )
+        .size_full();
+
+        let mut canvas_layer = div()
+            .id("infinite-canvas")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(COLOR_BG))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                let pointer = canvas_position(event);
+                this.pointer = pointer;
+                if let Some(drag) = this.drag.clone() {
+                    match drag {
+                        DragMode::Pan { last_x, last_y } => {
+                            this.pan_x += pointer.0 - last_x;
+                            this.pan_y += pointer.1 - last_y;
+                            this.drag = Some(DragMode::Pan {
+                                last_x: pointer.0,
+                                last_y: pointer.1,
+                            });
+                        }
+                        DragMode::MoveNode {
+                            id,
+                            start_x,
+                            start_y,
+                            node_x,
+                            node_y,
+                        } => {
+                            if let Some(node) = this.graph.node_mut(id) {
+                                node.x = node_x + (pointer.0 - start_x) / this.zoom;
+                                node.y = node_y + (pointer.1 - start_y) / this.zoom;
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let pointer = canvas_position(event);
+                    this.pointer = pointer;
+                    this.palette_open = false;
+                    if this.space_held {
+                        this.drag = Some(DragMode::Pan {
+                            last_x: pointer.0,
+                            last_y: pointer.1,
+                        });
+                    } else if let Some(index) = this.edge_at(pointer) {
+                        this.selected_edge = Some(index);
+                        this.selected = None;
+                        this.sync_property_input(cx);
+                    } else {
+                        this.selected = None;
+                        this.selected_edge = None;
+                        this.pending_connection = None;
+                        this.sync_property_input(cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let pointer = canvas_position(event);
+                    this.pointer = pointer;
+                    this.drag = Some(DragMode::Pan {
+                        last_x: pointer.0,
+                        last_y: pointer.1,
+                    });
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let pointer = canvas_position(event);
+                    this.pointer = pointer;
+                    this.palette_anchor = pointer;
+                    this.palette_open = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(target) = this.connection_target() {
+                        this.complete_connection(target, cx);
+                    } else if this.pending_connection.take().is_some() {
+                        this.status = "连线已取消".to_owned();
+                        cx.notify();
+                    }
+                    this.drag = None;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    this.drag = None;
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(18.0));
+                if event.modifiers.shift {
+                    this.pan_x += f32::from(delta.x);
+                    this.pan_y += f32::from(delta.y);
+                } else if delta.y != px(0.0) {
+                    let pointer = canvas_position(event);
+                    this.zoom_to(
+                        this.zoom * 1.1_f32.powf(f32::from(delta.y) / 54.0),
+                        pointer.0,
+                        pointer.1,
+                    );
+                }
+                cx.notify();
+            }))
+            .child(painter);
+
+        let margin = 180.0;
+        for node in &self.graph.nodes {
+            let left = self.pan_x + node.x * self.zoom;
+            let top = self.pan_y + node.y * self.zoom;
+            let node_width = NODE_WIDTH * self.zoom;
+            let node_height = node_height(&node.kind) * self.zoom;
+            if left + node_width < -margin
+                || left > width + margin
+                || top + node_height < -margin
+                || top > height + margin
+            {
+                continue;
+            }
+            canvas_layer = canvas_layer.child(self.render_node(node, cx));
+        }
+
+        if self.palette_open {
+            canvas_layer = canvas_layer.child(self.render_palette(cx));
+        }
+        if let Some(id) = self.selected {
+            if let Some(node) = self.graph.node(id) {
+                canvas_layer = canvas_layer.child(self.render_inspector(node, cx));
+            }
+        }
+        canvas_layer = canvas_layer.child(self.render_minimap(width, height));
+        canvas_layer
+            .child(
+                div()
+                    .absolute()
+                    .left(px(14.0))
+                    .bottom(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child(format!(
+                        "{:.0}%  ·  {} 节点  ·  {}",
+                        self.zoom * 100.0,
+                        self.graph.nodes.len(),
+                        self.status
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_node(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        let id = node.id;
+        let zoom = self.zoom;
+        let left = self.pan_x + node.x * zoom;
+        let top = self.pan_y + node.y * zoom;
+        let width = NODE_WIDTH * zoom;
+        let height = node_height(&node.kind) * zoom;
+        let selected = self.selected == Some(id);
+        let border = if selected {
+            rgb(COLOR_ACCENT)
+        } else {
+            rgb(COLOR_BORDER)
+        };
+        let connection_target = self.connection_target();
+        let mut card = div()
+            .id(format!("node-{id}"))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .rounded(px((12.0 * zoom).max(5.0)))
+            .border_1()
+            .border_color(border)
+            .bg(rgb(COLOR_CARD))
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let pointer = canvas_position(event);
+                    this.pointer = pointer;
+                    if this.space_held {
+                        this.drag = Some(DragMode::Pan {
+                            last_x: pointer.0,
+                            last_y: pointer.1,
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.select_node(id, cx);
+                    if let Some(node) = this.graph.node(id) {
+                        this.drag = Some(DragMode::MoveNode {
+                            id,
+                            start_x: pointer.0,
+                            start_y: pointer.1,
+                            node_x: node.x,
+                            node_y: node.y,
+                        });
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .h(px(NODE_HEADER_HEIGHT * zoom))
+                    .px(px(12.0 * zoom))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(node.kind.accent()))
+                    .child(
+                        div()
+                            .text_size(px((13.0 * zoom).clamp(8.0, 13.0)))
+                            .text_color(rgb(0x091018))
+                            .child(node.kind.title()),
+                    )
+                    .when(!matches!(node.kind, NodeKind::Start), |header| {
+                        header.child(
+                            div()
+                                .w(px((9.0 * zoom).max(5.0)))
+                                .h(px((9.0 * zoom).max(5.0)))
+                                .rounded_full()
+                                .bg(rgb(0xE37676))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.selected = Some(id);
+                                        this.delete_selected(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(NODE_BODY_HEIGHT * zoom))
+                    .px(px(12.0 * zoom))
+                    .pt(px(8.0 * zoom))
+                    .text_size(px((11.0 * zoom).clamp(7.0, 11.0)))
+                    .text_color(rgb(COLOR_MUTED))
+                    .overflow_hidden()
+                    .child(node.kind.summary()),
+            );
+
+        for (index, port) in node.kind.inputs().into_iter().enumerate() {
+            let y =
+                NODE_HEADER_HEIGHT + NODE_BODY_HEIGHT + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
+            let highlighted = connection_target
+                .as_ref()
+                .is_some_and(|target| target.0 == id && target.1 == port.name);
+            card = card.child(
+                div()
+                    .absolute()
+                    .left(px(-6.0 * zoom))
+                    .top(px((y - 6.0) * zoom))
+                    .w(px(12.0 * zoom))
+                    .h(px(12.0 * zoom))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if highlighted {
+                        rgb(0xFFFFFF)
+                    } else {
+                        rgb(COLOR_CARD)
+                    })
+                    .bg(rgb(port_color(port.kind)))
+                    .child(div()),
+            );
+            card = card.child(
+                div()
+                    .absolute()
+                    .left(px(10.0 * zoom))
+                    .top(px((y - 7.0) * zoom))
+                    .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
+                    .text_color(rgb(port_color(port.kind)))
+                    .child(port.label),
+            );
+        }
+
+        for (index, port) in node.kind.outputs().into_iter().enumerate() {
+            let y =
+                NODE_HEADER_HEIGHT + NODE_BODY_HEIGHT + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
+            let output = port.name;
+            card = card.child(
+                div()
+                    .id(format!("output-{id}-{output}"))
+                    .absolute()
+                    .right(px(-6.0 * zoom))
+                    .top(px((y - 6.0) * zoom))
+                    .w(px(12.0 * zoom))
+                    .h(px(12.0 * zoom))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(0xFFFFFF))
+                    .bg(rgb(port_color(port.kind)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.pointer = canvas_position(event);
+                            this.pending_connection = Some((id, output.to_owned()));
+                            this.status = format!("连接 {}", port.label);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            );
+            card = card.child(
+                div()
+                    .absolute()
+                    .right(px(10.0 * zoom))
+                    .top(px((y - 7.0) * zoom))
+                    .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
+                    .text_color(rgb(port_color(port.kind)))
+                    .child(port.label),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
+        let left = self
+            .palette_anchor
+            .0
+            .clamp(12.0, (self.canvas_size.0 - 230.0).max(12.0));
+        let top = self
+            .palette_anchor
+            .1
+            .clamp(12.0, (self.canvas_size.1 - 390.0).max(12.0));
+        let items = [
+            (
+                "添加进程",
+                NodeKind::Process {
+                    name: "cstrike_win64.exe".to_owned(),
+                },
+                "查找目标进程并输出句柄",
+            ),
+            (
+                "添加模块",
+                NodeKind::Module {
+                    module: "server.dll".to_owned(),
+                },
+                "读取进程模块基址",
+            ),
+            (
+                "读取内存链",
+                NodeKind::ReadMemory {
+                    address: 0,
+                    offsets: "0x0".to_owned(),
+                    size: 4,
+                    value_type: ValueType::U32,
+                },
+                "按多层指针读取数据",
+            ),
+            (
+                "写入内存链",
+                NodeKind::WriteMemory {
+                    address: 0,
+                    offsets: "0x0".to_owned(),
+                    value_type: ValueType::U32,
+                    value: "0".to_owned(),
+                },
+                "按多层指针写入数据",
+            ),
+            (
+                "绘制方框",
+                NodeKind::BoxOverlay {
+                    x: 40.0,
+                    y: 25.0,
+                    width: 20.0,
+                    height: 50.0,
+                    color: 0x78B5FF,
+                },
+                "在 GPU 叠加层绘制方框",
+            ),
+            (
+                "绘制准星",
+                NodeKind::Crosshair {
+                    size: 18.0,
+                    color: 0x59C98E,
+                },
+                "在屏幕中心绘制准星",
+            ),
+            (
+                "添加注释",
+                NodeKind::Comment {
+                    text: "说明".to_owned(),
+                },
+                "画布说明，不参与运行",
+            ),
+        ];
+        let mut panel = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(218.0))
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(COLOR_PANEL))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            );
+        for (index, (label, kind, _description)) in items.into_iter().enumerate() {
+            panel = panel.child(
+                button(format!("palette-{index}"), label).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.add_node_from_palette(kind.clone(), cx);
+                    },
+                )),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    fn render_inspector(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .right(px(14.0))
+            .top(px(14.0))
+            .w(px(294.0))
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(COLOR_PANEL))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(node.kind.title()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(format!("#{}", node.id)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child(node.kind.property_hint()),
+            )
+            .child(
+                input(&self.property_input, cx)
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(COLOR_BG))
+                    .text_color(rgb(COLOR_TEXT)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(button("apply-property", "应用").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.apply_property(cx);
+                            window.focus(&this.focus_handle, cx);
+                        },
+                    )))
+                    .when(!matches!(node.kind, NodeKind::Start), |row| {
+                        row.child(
+                            button("delete-node", "删除")
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_minimap(&self, width: f32, height: f32) -> AnyElement {
+        if self.graph.nodes.is_empty() {
+            return div().into_any_element();
+        }
+        let map_width = 184.0;
+        let map_height = 112.0;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for node in &self.graph.nodes {
+            min_x = min_x.min(node.x);
+            min_y = min_y.min(node.y);
+            max_x = max_x.max(node.x + NODE_WIDTH);
+            max_y = max_y.max(node.y + node_height(&node.kind));
+        }
+        let graph_width = (max_x - min_x).max(1.0);
+        let graph_height = (max_y - min_y).max(1.0);
+        let scale = (map_width / graph_width).min(map_height / graph_height);
+        let mut panel = div()
+            .absolute()
+            .left(px((width - map_width - 14.0).max(8.0)))
+            .bottom(px(14.0))
+            .w(px(map_width))
+            .h(px(map_height))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(COLOR_PANEL).opacity(0.92));
+        for node in &self.graph.nodes {
+            panel = panel.child(
+                div()
+                    .absolute()
+                    .left(px((node.x - min_x) * scale))
+                    .top(px((node.y - min_y) * scale))
+                    .w(px((NODE_WIDTH * scale).max(3.0)))
+                    .h(px((node_height(&node.kind) * scale).max(2.0)))
+                    .rounded(px(2.0))
+                    .bg(rgb(node.kind.accent())),
+            );
+        }
+        let view_left = (-self.pan_x / self.zoom - min_x) * scale;
+        let view_top = (-self.pan_y / self.zoom - min_y) * scale;
+        let view_width = (width / self.zoom * scale).min(map_width);
+        let view_height = (height / self.zoom * scale).min(map_height);
+        panel
+            .child(
+                div()
+                    .absolute()
+                    .left(px(view_left.clamp(0.0, map_width - 2.0)))
+                    .top(px(view_top.clamp(0.0, map_height - 2.0)))
+                    .w(px(view_width.max(2.0)))
+                    .h(px(view_height.max(2.0)))
+                    .border_1()
+                    .border_color(rgb(COLOR_ACCENT)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = (f32::from(viewport.height) - HEADER_HEIGHT).max(1.0);
+        let overlay_label = if self.overlay.enabled() {
+            "叠加层 开"
+        } else {
+            "叠加层 关"
+        };
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| !runtime.is_running())
+        {
+            if let Some(runtime) = self.runtime.take() {
+                self.status = runtime.status();
+                self.overlay.update_graph(&self.graph);
+            }
+        }
+        let runtime_label = if self.runtime.is_some() {
+            "停止"
+        } else {
+            "运行"
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .bg(rgb(COLOR_BG))
+            .text_color(rgb(COLOR_TEXT))
+            .child(
+                div()
+                    .h(px(HEADER_HEIGHT))
+                    .w_full()
+                    .px(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(COLOR_PANEL))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(9.0))
+                                    .h(px(9.0))
+                                    .rounded_full()
+                                    .bg(rgb(COLOR_ACCENT)),
+                            )
+                            .child(div().text_size(px(16.0)).child("Hack Canvas"))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .child("原生 GPU 流程"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                button("new-flow", "新建")
+                                    .on_click(cx.listener(|this, _, _, cx| this.new_graph(cx))),
+                            )
+                            .child(
+                                button("open-flow", "打开")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_graph(cx))),
+                            )
+                            .child(
+                                button("save-flow", "保存")
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_graph(cx))),
+                            )
+                            .child(button("fit-flow", "适应").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.fit_graph(this.canvas_size.0, this.canvas_size.1);
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button("add-node", "添加").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.palette_anchor = (this.canvas_size.0 / 2.0, 110.0);
+                                    this.palette_open = !this.palette_open;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                button("toggle-overlay", overlay_label).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        let enabled = this.overlay.toggle();
+                                        this.status = if enabled {
+                                            "叠加层已开启".to_owned()
+                                        } else {
+                                            "叠加层已关闭".to_owned()
+                                        };
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button("toggle-runtime", runtime_label).on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_runtime(cx)),
+                                ),
+                            ),
+                    ),
+            )
+            .child(self.render_canvas(width, height, cx))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                if event.keystroke.key == "space" {
+                    this.space_held = false;
+                }
+            }))
+    }
+}
+
+fn prepare_edges(
+    graph: &Graph,
+    nodes_by_id: &std::collections::HashMap<u64, &Node>,
+    selected_edge: Option<usize>,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+    canvas_width: f32,
+    canvas_height: f32,
+) -> Vec<PaintEdge> {
+    graph
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, edge)| {
+            let from = nodes_by_id.get(&edge.from).copied()?;
+            let to = nodes_by_id.get(&edge.to).copied()?;
+            let output_index = from
+                .kind
+                .outputs()
+                .iter()
+                .position(|port| port.name == edge.output)?;
+            let output = from.kind.outputs()[output_index];
+            let input_index = to
+                .kind
+                .inputs()
+                .iter()
+                .position(|port| port.name == edge.input)?;
+            let y_from = NODE_HEADER_HEIGHT
+                + NODE_BODY_HEIGHT
+                + NODE_PORT_ROW_HEIGHT * (output_index as f32 + 0.5);
+            let y_to = NODE_HEADER_HEIGHT
+                + NODE_BODY_HEIGHT
+                + NODE_PORT_ROW_HEIGHT * (input_index as f32 + 0.5);
+            let start = (
+                pan_x + (from.x + NODE_WIDTH) * zoom,
+                pan_y + (from.y + y_from) * zoom,
+            );
+            let end = (pan_x + to.x * zoom, pan_y + (to.y + y_to) * zoom);
+            let curve = ((end.0 - start.0).abs() * 0.5).max(42.0);
+            let control_a = (start.0 + curve, start.1);
+            let control_b = (end.0 - curve, end.1);
+            let min_x = start.0.min(end.0).min(control_a.0).min(control_b.0);
+            let max_x = start.0.max(end.0).max(control_a.0).max(control_b.0);
+            let min_y = start.1.min(end.1);
+            let max_y = start.1.max(end.1);
+            if max_x < -10.0
+                || min_x > canvas_width + 10.0
+                || max_y < -10.0
+                || min_y > canvas_height + 10.0
+            {
+                return None;
+            }
+            Some(PaintEdge {
+                start,
+                control_a,
+                control_b,
+                end,
+                color: port_color(output.kind),
+                selected: selected_edge == Some(index),
+            })
+        })
+        .collect()
+}
+
+fn paint_grid(bounds: Bounds<Pixels>, pan_x: f32, pan_y: f32, zoom: f32, window: &mut Window) {
+    let mut step = GRID_STEP * zoom;
+    if step < 5.0 {
+        return;
+    }
+    while step < 22.0 {
+        step *= 2.0;
+    }
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let offset_x = pan_x.rem_euclid(step);
+    let offset_y = pan_y.rem_euclid(step);
+    let origin_x = f32::from(bounds.origin.x);
+    let origin_y = f32::from(bounds.origin.y);
+    let columns = ((width - offset_x) / step).ceil().max(0.0) as i32;
+    let rows = ((height - offset_y) / step).ceil().max(0.0) as i32;
+    for column in 0..=columns {
+        let x = offset_x + column as f32 * step;
+        if x > width {
+            break;
+        }
+        for row in 0..=rows {
+            let y = offset_y + row as f32 * step;
+            if y > height {
+                break;
+            }
+            let major = column % 4 == 0 && row % 4 == 0;
+            let dot = if major { 2.4 } else { 1.5 };
+            let rect = gpui::bounds(
+                point(px(origin_x + x), px(origin_y + y)),
+                size(px(dot), px(dot)),
+            );
+            window.paint_quad(fill(rect, rgb(if major { 0x344052 } else { 0x243040 })));
+        }
+    }
+}
+
+fn paint_edges(bounds: Bounds<Pixels>, edges: &[PaintEdge], window: &mut Window) {
+    for edge in edges {
+        paint_cubic(
+            bounds,
+            edge.start,
+            edge.control_a,
+            edge.control_b,
+            edge.end,
+            rgb(0x05070B).opacity(0.55),
+            if edge.selected { 7.0 } else { 5.0 },
+            window,
+        );
+        paint_cubic(
+            bounds,
+            edge.start,
+            edge.control_a,
+            edge.control_b,
+            edge.end,
+            if edge.selected {
+                rgb(COLOR_ACCENT)
+            } else {
+                rgb(edge.color)
+            },
+            if edge.selected { 3.5 } else { 2.0 },
+            window,
+        );
+    }
+}
+
+fn paint_pending_wire(
+    bounds: Bounds<Pixels>,
+    start: (f32, f32),
+    end: (f32, f32),
+    window: &mut Window,
+) {
+    let curve = ((end.0 - start.0).abs() * 0.5).max(42.0);
+    paint_cubic(
+        bounds,
+        start,
+        (start.0 + curve, start.1),
+        (end.0 - curve, end.1),
+        end,
+        rgb(COLOR_ACCENT).opacity(0.92),
+        2.0,
+        window,
+    );
+}
+
+fn paint_cubic(
+    bounds: Bounds<Pixels>,
+    start: (f32, f32),
+    control_a: (f32, f32),
+    control_b: (f32, f32),
+    end: (f32, f32),
+    color: gpui::Rgba,
+    width: f32,
+    window: &mut Window,
+) {
+    let origin_x = f32::from(bounds.origin.x);
+    let origin_y = f32::from(bounds.origin.y);
+    let mut path = PathBuilder::stroke(px(width));
+    path.move_to(point(px(origin_x + start.0), px(origin_y + start.1)));
+    path.cubic_bezier_to(
+        point(px(origin_x + end.0), px(origin_y + end.1)),
+        point(px(origin_x + control_a.0), px(origin_y + control_a.1)),
+        point(px(origin_x + control_b.0), px(origin_y + control_b.1)),
+    );
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn cubic_wire_distance_squared(
+    point: (f32, f32),
+    start: (f32, f32),
+    control_a: (f32, f32),
+    control_b: (f32, f32),
+    end: (f32, f32),
+) -> f32 {
+    const SEGMENTS: u32 = 24;
+    let mut nearest = f32::INFINITY;
+    let mut previous = start;
+    for segment in 1..=SEGMENTS {
+        let t = segment as f32 / SEGMENTS as f32;
+        let inverse = 1.0 - t;
+        let current = (
+            inverse.powi(3) * start.0
+                + 3.0 * inverse.powi(2) * t * control_a.0
+                + 3.0 * inverse * t.powi(2) * control_b.0
+                + t.powi(3) * end.0,
+            inverse.powi(3) * start.1
+                + 3.0 * inverse.powi(2) * t * control_a.1
+                + 3.0 * inverse * t.powi(2) * control_b.1
+                + t.powi(3) * end.1,
+        );
+        nearest = nearest.min(point_segment_distance_squared(point, previous, current));
+        previous = current;
+    }
+    nearest
+}
+
+fn point_segment_distance_squared(point: (f32, f32), start: (f32, f32), end: (f32, f32)) -> f32 {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared > 0.0 {
+        (((point.0 - start.0) * dx + (point.1 - start.1) * dy) / length_squared).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let nearest_x = start.0 + dx * t;
+    let nearest_y = start.1 + dy * t;
+    (point.0 - nearest_x).powi(2) + (point.1 - nearest_y).powi(2)
+}
+
+fn canvas_position<P: HasPosition>(event: &P) -> (f32, f32) {
+    let position = event.position();
+    (f32::from(position.x), f32::from(position.y) - HEADER_HEIGHT)
+}
+
+trait HasPosition {
+    fn position(&self) -> gpui::Point<Pixels>;
+}
+
+impl HasPosition for MouseDownEvent {
+    fn position(&self) -> gpui::Point<Pixels> {
+        self.position
+    }
+}
+
+impl HasPosition for MouseMoveEvent {
+    fn position(&self) -> gpui::Point<Pixels> {
+        self.position
+    }
+}
+
+impl HasPosition for ScrollWheelEvent {
+    fn position(&self) -> gpui::Point<Pixels> {
+        self.position
+    }
+}
