@@ -15,7 +15,18 @@ const READ_BUFFER_BYTES: usize = 64;
 
 #[derive(Clone)]
 enum RuntimeValue {
-    Process { pid: u32, handle: usize },
+    Process {
+        pid: u32,
+        handle: usize,
+    },
+    Window {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        screen_width: f32,
+        screen_height: f32,
+    },
     Base(usize),
     Bytes(Vec<u8>),
 }
@@ -405,7 +416,9 @@ impl RuntimeEvaluator<'_> {
                 NodeKind::Process { .. }
                     | NodeKind::HandleDispatch { .. }
                     | NodeKind::Module { .. }
+                    | NodeKind::GameWindow
                     | NodeKind::ReadMemory { .. }
+                    | NodeKind::WorldToScreen { .. }
                     | NodeKind::WriteMemory { .. }
             );
             let is_overlay = node.kind.is_overlay();
@@ -489,6 +502,28 @@ impl RuntimeEvaluator<'_> {
                 };
                 Some(RuntimeValue::Base(base))
             }
+            NodeKind::GameWindow => {
+                let process_id = self.input_source(id, "process")?;
+                let Some(RuntimeValue::Process { pid, .. }) = self.eval(process_id)? else {
+                    return Err(format!("节点 {id} 的进程输入无效"));
+                };
+                let hwnd = hack::find_winhwnd_by_pid(pid)
+                    .ok_or_else(|| format!("进程 {pid} 没有可见游戏窗口"))?;
+                let info = hack::get_window_info(Some(hwnd))
+                    .ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
+                let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
+                let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
+                let (screen_width, screen_height) =
+                    hack::get_screen_size().ok_or_else(|| "读取桌面尺寸失败".to_owned())?;
+                Some(RuntimeValue::Window {
+                    x: info.rcClient.left as f32,
+                    y: info.rcClient.top as f32,
+                    width,
+                    height,
+                    screen_width: screen_width as f32,
+                    screen_height: screen_height as f32,
+                })
+            }
             NodeKind::ReadMemory {
                 address,
                 offsets,
@@ -513,6 +548,60 @@ impl RuntimeEvaluator<'_> {
                 )?;
                 self.reads.insert(id, bytes.clone());
                 Some(RuntimeValue::Bytes(bytes))
+            }
+            NodeKind::WorldToScreen { width, height } => {
+                let world_id = self.input_source(id, "world")?;
+                let matrix_id = self.input_source(id, "matrix")?;
+                let window_id = self.input_source(id, "window")?;
+                let Some(RuntimeValue::Bytes(world_bytes)) = self.eval(world_id)? else {
+                    return Err(format!("节点 {id} 的世界坐标输入无效"));
+                };
+                let Some(RuntimeValue::Bytes(matrix_bytes)) = self.eval(matrix_id)? else {
+                    return Err(format!("节点 {id} 的相机矩阵输入无效"));
+                };
+                let Some(RuntimeValue::Window {
+                    x: window_x,
+                    y: window_y,
+                    width: window_width,
+                    height: window_height,
+                    screen_width,
+                    screen_height,
+                }) = self.eval(window_id)?
+                else {
+                    return Err(format!("节点 {id} 的窗口输入无效"));
+                };
+                let Some(world) = read_f32_values(&world_bytes, 3) else {
+                    return Err(format!("节点 {id} 的世界坐标至少需要 3 个 f32"));
+                };
+                let Some(matrix) = read_f32_values(&matrix_bytes, 16) else {
+                    return Err(format!("节点 {id} 的相机矩阵至少需要 16 个 f32"));
+                };
+                let world = [world[0], world[1], world[2]];
+                let matrix: [f32; 16] = matrix[..16]
+                    .try_into()
+                    .map_err(|_| format!("节点 {id} 的相机矩阵无效"))?;
+                let Some([screen_x, screen_y]) =
+                    hack::world_to_screen(world, matrix, window_width, window_height)
+                else {
+                    return Ok(Some(RuntimeValue::Bytes(Vec::new())));
+                };
+                if screen_x < 0.0
+                    || screen_y < 0.0
+                    || screen_x > window_width
+                    || screen_y > window_height
+                {
+                    return Ok(Some(RuntimeValue::Bytes(Vec::new())));
+                }
+                let x = (window_x + screen_x - width / 2.0) / screen_width * 100.0;
+                let y = (window_y + screen_y - height / 2.0) / screen_height * 100.0;
+                let box_width = width / screen_width * 100.0;
+                let box_height = height / screen_height * 100.0;
+                Some(RuntimeValue::Bytes(
+                    [x, y, box_width, box_height]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                ))
             }
             NodeKind::WriteMemory {
                 address,
@@ -544,26 +633,13 @@ impl RuntimeEvaluator<'_> {
                 color,
             } => {
                 let dynamic = if let Some(source) = self.incoming(id, "value") {
-                    match self.eval(source)? {
-                        Some(RuntimeValue::Bytes(bytes)) if bytes.len() >= 16 => {
-                            let values = (0..4)
-                                .map(|index| {
-                                    let start = index * 4;
-                                    f32::from_le_bytes([
-                                        bytes[start],
-                                        bytes[start + 1],
-                                        bytes[start + 2],
-                                        bytes[start + 3],
-                                    ])
-                                })
-                                .collect::<Vec<_>>();
-                            values
-                                .iter()
-                                .all(|value| value.is_finite())
-                                .then_some(values)
-                        }
-                        _ => None,
-                    }
+                    let Some(RuntimeValue::Bytes(bytes)) = self.eval(source)? else {
+                        return Ok(None);
+                    };
+                    let Some(values) = read_f32_values(&bytes, 4) else {
+                        return Ok(None);
+                    };
+                    Some(values)
                 } else {
                     None
                 };
@@ -752,6 +828,27 @@ fn combine_offsets(address: usize, offsets: &[usize]) -> Vec<usize> {
     result.push(address);
     result.extend_from_slice(offsets);
     result
+}
+
+fn read_f32_values(bytes: &[u8], count: usize) -> Option<Vec<f32>> {
+    if bytes.len() < count.saturating_mul(4) {
+        return None;
+    }
+    let values = (0..count)
+        .map(|index| {
+            let start = index * 4;
+            f32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ])
+        })
+        .collect::<Vec<_>>();
+    values
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(values)
 }
 
 fn parse_usize(text: &str) -> Result<usize, String> {
@@ -1133,6 +1230,109 @@ mod tests {
                 handle: 0x456
             })
         ));
+    }
+
+    #[test]
+    fn world_to_screen_drives_dynamic_box_position() {
+        let mut graph = Graph::new();
+        let window = graph.add_node(NodeKind::GameWindow, 0.0, 0.0);
+        let world = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0,
+                offsets: "0".to_owned(),
+                size: 12,
+                value_type: ValueType::F32,
+                count: 3,
+            },
+            0.0,
+            0.0,
+        );
+        let matrix = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0,
+                offsets: "0".to_owned(),
+                size: 64,
+                value_type: ValueType::F32,
+                count: 16,
+            },
+            0.0,
+            0.0,
+        );
+        let projection = graph.add_node(
+            NodeKind::WorldToScreen {
+                width: 50.0,
+                height: 100.0,
+            },
+            0.0,
+            0.0,
+        );
+        let overlay = graph.add_node(
+            NodeKind::BoxOverlay {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: 0xFF375FAD,
+            },
+            0.0,
+            0.0,
+        );
+        for (from, output, to, input) in [
+            (world, "value", projection, "world"),
+            (matrix, "value", projection, "matrix"),
+            (window, "window", projection, "window"),
+            (projection, "value", overlay, "value"),
+        ] {
+            graph.edges.push(crate::model::Edge {
+                from,
+                output: output.to_owned(),
+                to,
+                input: input.to_owned(),
+            });
+        }
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        evaluator.values.insert(
+            window,
+            RuntimeValue::Window {
+                x: 100.0,
+                y: 50.0,
+                width: 1920.0,
+                height: 1080.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+            },
+        );
+        evaluator.values.insert(
+            world,
+            RuntimeValue::Bytes([0.0f32; 3].into_iter().flat_map(f32::to_le_bytes).collect()),
+        );
+        let identity = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        evaluator.values.insert(
+            matrix,
+            RuntimeValue::Bytes(identity.into_iter().flat_map(f32::to_le_bytes).collect()),
+        );
+
+        evaluator.eval(overlay).unwrap();
+        let Some(OverlayShape::Box {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }) = evaluator.shapes.first()
+        else {
+            panic!("世界坐标方框没有生成");
+        };
+        assert!((*x - 53.90625).abs() < 0.001);
+        assert!((*y - 50.0).abs() < 0.001);
+        assert!((*width - 50.0 / 1920.0 * 100.0).abs() < 0.001);
+        assert!((*height - 100.0 / 1080.0 * 100.0).abs() < 0.001);
     }
 
     fn evaluator_for<'a>(graph: &'a Graph, cache: &'a mut RuntimeCache) -> RuntimeEvaluator<'a> {

@@ -15,7 +15,8 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Diagnostics::ToolHelp::Process32NextW;
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetIconInfo, GetWindowThreadProcessId, ICONINFO, IsWindowVisible,
+    DestroyIcon, EnumWindows, GetIconInfo, GetSystemMetrics, GetWindowThreadProcessId, ICONINFO,
+    IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
 };
 use windows::Win32::{
     Foundation::{HANDLE, HWND},
@@ -63,6 +64,12 @@ pub fn get_window_info(window_handle: Option<HWND>) -> Option<WINDOWINFO> {
     } else {
         None // 失败返回 None
     }
+}
+
+pub fn get_screen_size() -> Option<(u32, u32)> {
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    (width > 0 && height > 0).then_some((width as u32, height as u32))
 }
 
 /// 通过进程名来查找进程pid
@@ -668,8 +675,8 @@ pub fn world_to_screen(
     let _ndc_z = clipCoordsZ / clipCoordsW;
 
     // 转换成屏幕坐标
-    let screenX = (windowWidth / 2.0 * ndcX) + (ndcX + windowWidth / 2.0);
-    let screenY = -(windowHeight / 2.0 * ndcY) + (ndcY + windowHeight / 2.0);
+    let screenX = (ndcX + 1.0) * windowWidth / 2.0;
+    let screenY = (1.0 - ndcY) * windowHeight / 2.0;
 
     Some([screenX, screenY])
 }
@@ -697,8 +704,8 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
-        list_processes, read_memory_chain_bytes, resolve_memory_chain_address, write_memory_bytes,
-        write_memory_chain,
+        list_processes, read_memory_chain_bytes, resolve_memory_chain_address, world_to_screen,
+        write_memory_bytes, write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -710,6 +717,25 @@ mod tests {
         let handle = HANDLE(std::ptr::null_mut());
         let address = resolve_memory_chain_address(handle, 0x1000, &[0x24]).unwrap();
         assert_eq!(address, 0x1024);
+    }
+
+    #[test]
+    fn world_to_screen_uses_standard_ndc_projection() {
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        assert_eq!(
+            world_to_screen([0.0, 0.0, 0.0], identity, 1920.0, 1080.0),
+            Some([960.0, 540.0])
+        );
+        assert_eq!(
+            world_to_screen([1.0, 1.0, 0.0], identity, 1920.0, 1080.0),
+            Some([1920.0, 0.0])
+        );
+        assert_eq!(
+            world_to_screen([0.0, 0.0, 0.0], [0.0; 16], 1920.0, 1080.0),
+            None
+        );
     }
 
     #[test]

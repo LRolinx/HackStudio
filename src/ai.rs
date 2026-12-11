@@ -706,10 +706,13 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - loop：持续循环控制节点，无 props。输入 flow；输出 next，不放多个分支。\n\
 - loop_dispatch：循环分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 flow；按输出 1、2、3…依次执行各分支。\n\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
+- game_window：获取游戏窗口，无 props。输入 flow、process；输出 next、window。window 包含客户端位置、宽高和桌面尺寸。\n\
 - handle_dispatch：句柄分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
+- world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
+value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\
 输入 flow、base，输出 next。\n\
 - box_overlay：绘制方框 {\"x\":42,\"y\":24,\"width\":16,\"height\":44,\"color\":\"#78B5FF\"}。输入 flow、value（可选，接读取结果动态驱动）。\n\
@@ -721,7 +724,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - image：绘制图片 {\"x\":40,\"y\":20,\"width\":20,\"height\":20,\"path\":\"C:\\\\img\\\\logo.png\",\"alpha\":100}。输入 flow。\n\
 - crosshair：绘制准星 {\"size\":18,\"color\":\"#59C98E\"}。输入 flow。\n\
 - comment：画布注释 {\"text\":\"说明文字\"}，不参与运行。\n\
-端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。基址输入/输出都叫 base；数值输入/输出都叫 value。\n";
+端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。窗口输入/输出都叫 window；基址输入/输出都叫 base；普通数值输入/输出都叫 value。world_to_screen 的数值输入为 world、matrix。\n";
 
 /// AI 指令应用到流程图后的结果。
 #[derive(Debug, Default)]
@@ -1225,6 +1228,7 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
         "module" | "模块" | "获取模块" => NodeKind::Module {
             module: prop_string(props, "module", "server.dll"),
         },
+        "game_window" | "游戏窗口" | "获取游戏窗口" => NodeKind::GameWindow,
         "read_memory" | "read" | "读取内存链" => NodeKind::ReadMemory {
             address: prop_u64(props, "address", 0),
             offsets: prop_string(props, "offsets", "0x0"),
@@ -1235,6 +1239,10 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
                 .and_then(ValueType::parse)
                 .unwrap_or(ValueType::U32),
             count: prop_u32(props, "count", 1).clamp(1, 16),
+        },
+        "world_to_screen" | "世界坐标转屏幕" => NodeKind::WorldToScreen {
+            width: prop_f32(props, "width", 50.0).clamp(1.0, 500.0),
+            height: prop_f32(props, "height", 100.0).clamp(1.0, 500.0),
         },
         "write_memory" | "write" | "写入内存链" => NodeKind::WriteMemory {
             address: prop_u64(props, "address", 0),
@@ -1312,7 +1320,7 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
         return Err("props 必须是对象".to_owned());
     }
     match kind {
-        NodeKind::Start => Ok(()),
+        NodeKind::Start | NodeKind::GameWindow => Ok(()),
         NodeKind::Loop { outputs } => {
             if props.get("outputs").is_some() {
                 *outputs = prop_u32(props, "outputs", *outputs).clamp(1, 8);
@@ -1368,6 +1376,15 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             }
             if props.get("count").is_some() {
                 *count = prop_u32(props, "count", *count).clamp(1, 16);
+            }
+            Ok(())
+        }
+        NodeKind::WorldToScreen { width, height } => {
+            if props.get("width").is_some() {
+                *width = prop_f32(props, "width", *width).clamp(1.0, 500.0);
+            }
+            if props.get("height").is_some() {
+                *height = prop_f32(props, "height", *height).clamp(1.0, 500.0);
             }
             Ok(())
         }
@@ -1643,6 +1660,15 @@ mod tests {
         assert!(matches!(
             node_kind_from_ai("loop", &json!({})).unwrap(),
             NodeKind::Loop { .. }
+        ));
+        assert!(matches!(
+            node_kind_from_ai("game_window", &json!({})).unwrap(),
+            NodeKind::GameWindow
+        ));
+        assert!(matches!(
+            node_kind_from_ai("world_to_screen", &json!({"width":60,"height":120})).unwrap(),
+            NodeKind::WorldToScreen { width, height }
+                if (width - 60.0).abs() < f32::EPSILON && (height - 120.0).abs() < f32::EPSILON
         ));
         assert!(node_kind_from_ai("not_a_node", &json!({})).is_err());
     }

@@ -104,6 +104,8 @@ enum NodeField {
     WriteAddress,
     WriteOffsets,
     WriteValue,
+    WorldBoxWidth,
+    WorldBoxHeight,
     BoxX,
     BoxY,
     BoxWidth,
@@ -439,6 +441,12 @@ impl Editor {
                 *value = text.trim().to_owned();
                 true
             }
+            (NodeKind::WorldToScreen { width, .. }, NodeField::WorldBoxWidth) => {
+                set_f32_field(&text, 1.0, 500.0, width)
+            }
+            (NodeKind::WorldToScreen { height, .. }, NodeField::WorldBoxHeight) => {
+                set_f32_field(&text, 1.0, 500.0, height)
+            }
             (NodeKind::BoxOverlay { x, .. }, NodeField::BoxX) => {
                 set_f32_field(&text, 0.0, 100.0, x)
             }
@@ -581,6 +589,12 @@ impl Editor {
             }
             (NodeKind::WriteMemory { offsets, .. }, NodeField::WriteOffsets) => offsets.clone(),
             (NodeKind::WriteMemory { value, .. }, NodeField::WriteValue) => value.clone(),
+            (NodeKind::WorldToScreen { width, .. }, NodeField::WorldBoxWidth) => {
+                format!("{width:.1}")
+            }
+            (NodeKind::WorldToScreen { height, .. }, NodeField::WorldBoxHeight) => {
+                format!("{height:.1}")
+            }
             (NodeKind::BoxOverlay { x, .. }, NodeField::BoxX) => format!("{x:.1}"),
             (NodeKind::BoxOverlay { y, .. }, NodeField::BoxY) => format!("{y:.1}"),
             (NodeKind::BoxOverlay { width, .. }, NodeField::BoxWidth) => format!("{width:.1}"),
@@ -630,6 +644,12 @@ impl Editor {
         match (&mut node.kind, field) {
             (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => {
                 *count = value.round().clamp(1.0, 16.0) as u32;
+            }
+            (NodeKind::WorldToScreen { width, .. }, NodeField::WorldBoxWidth) => {
+                *width = value.clamp(1.0, 500.0);
+            }
+            (NodeKind::WorldToScreen { height, .. }, NodeField::WorldBoxHeight) => {
+                *height = value.clamp(1.0, 500.0);
             }
             (NodeKind::BoxOverlay { x, .. }, NodeField::BoxX) => {
                 *x = value.clamp(0.0, 100.0);
@@ -2428,6 +2448,14 @@ impl Editor {
                         .child("读取模块基址"),
                 );
             }
+            NodeKind::GameWindow => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("读取进程客户区的位置和尺寸"),
+                );
+            }
             NodeKind::ReadMemory {
                 address,
                 offsets,
@@ -2439,6 +2467,11 @@ impl Editor {
                     .child(parameter_row("地址", &format!("0x{address:X}"), zoom))
                     .child(parameter_row("偏移", offsets, zoom))
                     .child(parameter_row("类型", value_type.label(), zoom));
+            }
+            NodeKind::WorldToScreen { width, height } => {
+                detail = detail
+                    .child(parameter_row("方框宽", &format!("{width:.0} px"), zoom))
+                    .child(parameter_row("方框高", &format!("{height:.0} px"), zoom));
             }
             NodeKind::WriteMemory {
                 address,
@@ -2679,6 +2712,14 @@ impl Editor {
                             .child("读取模块基址"),
                     );
             }
+            NodeKind::GameWindow => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("读取进程客户区的位置和尺寸"),
+                );
+            }
             NodeKind::ReadMemory {
                 address,
                 offsets,
@@ -2750,6 +2791,35 @@ impl Editor {
                         .text_color(rgb(COLOR_MUTED))
                         .child("句柄输入直读绝对地址；数量按当前类型读取连续值"),
                 );
+            }
+            NodeKind::WorldToScreen { width, height } => {
+                detail = detail
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::WorldBoxWidth,
+                        "方框宽",
+                        *width,
+                        1.0,
+                        500.0,
+                        &format!("{width:.0} px"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::WorldBoxHeight,
+                        "方框高",
+                        *height,
+                        1.0,
+                        500.0,
+                        &format!("{height:.0} px"),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("把世界坐标、相机矩阵和窗口信息转换为方框位置"),
+                    );
             }
             NodeKind::WriteMemory {
                 address,
@@ -4600,6 +4670,12 @@ impl Editor {
                 },
             ),
             (
+                "进程与模块",
+                "game_window",
+                "获取游戏窗口",
+                NodeKind::GameWindow,
+            ),
+            (
                 "内存",
                 "read_memory",
                 "读取内存链",
@@ -4609,6 +4685,15 @@ impl Editor {
                     size: 4,
                     value_type: ValueType::U32,
                     count: 1,
+                },
+            ),
+            (
+                "内存",
+                "world_to_screen",
+                "世界坐标转屏幕",
+                NodeKind::WorldToScreen {
+                    width: 50.0,
+                    height: 100.0,
                 },
             ),
             (
