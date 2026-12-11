@@ -73,6 +73,7 @@ pub fn wire_controls(start: (f32, f32), end: (f32, f32)) -> ((f32, f32), (f32, f
 }
 
 pub fn paint_grid(bounds: Bounds<Pixels>, pan_x: f32, pan_y: f32, zoom: f32, window: &mut Window) {
+    const MAX_GRID_DOTS: f32 = 6000.0;
     let mut step = GRID_STEP * zoom;
     if step < 5.0 {
         return;
@@ -82,6 +83,14 @@ pub fn paint_grid(bounds: Bounds<Pixels>, pan_x: f32, pan_y: f32, zoom: f32, win
     }
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
+    loop {
+        let columns = (width / step).ceil() + 1.0;
+        let rows = (height / step).ceil() + 1.0;
+        if columns * rows <= MAX_GRID_DOTS {
+            break;
+        }
+        step *= 2.0;
+    }
     let offset_x = pan_x.rem_euclid(step);
     let offset_y = pan_y.rem_euclid(step);
     let origin_x = f32::from(bounds.origin.x);

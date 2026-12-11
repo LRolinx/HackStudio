@@ -1942,7 +1942,9 @@ impl Editor {
                         }
                     }
                 }
-                cx.notify();
+                if this.drag.is_some() || this.pending_connection.is_some() {
+                    cx.notify();
+                }
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -8082,18 +8084,16 @@ fn prepare_edges(
         .filter_map(|(index, edge)| {
             let from = nodes_by_id.get(&edge.from).copied()?;
             let to = nodes_by_id.get(&edge.to).copied()?;
-            let output_index = from
-                .kind
-                .outputs()
+            let from_outputs = from.kind.outputs();
+            let output_index = from_outputs
                 .iter()
                 .position(|port| port.name.as_ref() == edge.output)?;
-            let output = from.kind.outputs()[output_index].clone();
-            let input_index = to
-                .kind
-                .inputs()
+            let output = from_outputs[output_index].clone();
+            let to_inputs = to.kind.inputs();
+            let input_index = to_inputs
                 .iter()
                 .position(|port| port.name.as_ref() == edge.input)?;
-            let input = to.kind.inputs()[input_index].clone();
+            let input = to_inputs[input_index].clone();
             let y_from = NODE_HEADER_HEIGHT
                 + NODE_DIVIDER_HEIGHT
                 + NODE_PORT_ROW_HEIGHT * (output_index as f32 + 0.5);
