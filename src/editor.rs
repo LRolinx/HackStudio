@@ -4155,8 +4155,8 @@ impl Editor {
                     .h_full()
                     .bg(linear_gradient(
                         90.0,
-                        linear_color_stop(rgba(0xFFFFFF00), 0.0),
-                        linear_color_stop(rgba(0xFFFFFFFF), 1.0),
+                        linear_color_stop(rgba(0xFFFFFFFF), 0.0),
+                        linear_color_stop(rgba(0xFFFFFF00), 1.0),
                     )),
             )
             .child(
