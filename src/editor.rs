@@ -1,5 +1,6 @@
 use crate::ai::{self, AiAction, AiSettings, ChatMessage};
 use crate::canvas_core::{self, CanvasViewport, PaintEdge as CorePaintEdge};
+use crate::hack::ProcessInfo;
 use crate::model::{
     Edge, Graph, NODE_DIVIDER_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
     NodeKind, ValueType, node_height, port_color,
@@ -183,6 +184,12 @@ pub struct Editor {
     focus_handle: FocusHandle,
     pending_initial_fit: bool,
     runtime: Option<RuntimeHandle>,
+    process_picker_open: bool,
+    process_picker_node: Option<u64>,
+    process_picker_processes: Vec<ProcessInfo>,
+    process_picker_search: Entity<InputState>,
+    process_picker_scroll: ScrollHandle,
+    _process_picker_subscription: Subscription,
     ai_settings: AiSettings,
     ai_panel_open: bool,
     ai_settings_open: bool,
@@ -221,6 +228,16 @@ impl Editor {
             });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let process_picker_search = cx.new(|cx| InputState::new_singleline(cx));
+        let process_picker_subscription = cx.subscribe(
+            &process_picker_search,
+            |this, _, event: &InputStateEvent, cx| {
+                if matches!(event, InputStateEvent::TextChanged) {
+                    this.process_picker_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+            },
+        );
         let menu_search_input = cx.new(|cx| InputState::new_singleline(cx));
         let menu_search_subscription = cx.subscribe(
             &menu_search_input,
@@ -275,6 +292,12 @@ impl Editor {
             focus_handle,
             pending_initial_fit: true,
             runtime: None,
+            process_picker_open: false,
+            process_picker_node: None,
+            process_picker_processes: Vec::new(),
+            process_picker_search,
+            process_picker_scroll: ScrollHandle::new(),
+            _process_picker_subscription: process_picker_subscription,
             ai_settings,
             ai_panel_open: true,
             ai_settings_open: false,
@@ -2426,6 +2449,13 @@ impl Editor {
                 detail = detail
                     .child(self.text_field_row(node.id, NodeField::ProcessName, "进程名", name, cx))
                     .child(
+                        button(format!("process-picker-{}", node.id), "打开进程列表").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_process_picker(detail_node_id, window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb(COLOR_MUTED))
@@ -3265,6 +3295,57 @@ impl Editor {
             self.status = format!("读取类型已切换为 {}", next.label());
             cx.notify();
         }
+    }
+
+    fn open_process_picker(&mut self, node_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .graph
+            .node(node_id)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Process { .. }))
+        {
+            return;
+        }
+        self.process_picker_processes = crate::hack::list_processes();
+        self.process_picker_node = Some(node_id);
+        self.process_picker_open = true;
+        self.process_picker_search
+            .update(cx, |input, cx| input.set_content_silent("", cx));
+        let search_input = self.process_picker_search.clone();
+        window.on_next_frame(move |window, cx| {
+            search_input.update(cx, |input, cx| {
+                input.focus_handle(cx).focus(window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn close_process_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.process_picker_open = false;
+        self.process_picker_node = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn refresh_process_picker(&mut self, cx: &mut Context<Self>) {
+        self.process_picker_processes = crate::hack::list_processes();
+        cx.notify();
+    }
+
+    fn choose_process(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node_id) = self.process_picker_node else {
+            return;
+        };
+        let Some(node) = self.graph.node_mut(node_id) else {
+            self.close_process_picker(window, cx);
+            return;
+        };
+        let NodeKind::Process { name: current } = &mut node.kind else {
+            self.close_process_picker(window, cx);
+            return;
+        };
+        *current = name.to_owned();
+        self.status = format!("已选择进程 {name}");
+        self.close_process_picker(window, cx);
     }
 
     fn color_field_row(
@@ -5150,6 +5231,202 @@ impl Editor {
             .into_any_element()
     }
 
+    fn render_process_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self
+            .process_picker_search
+            .read(cx)
+            .content()
+            .trim()
+            .to_ascii_lowercase();
+        let selected_name = self
+            .process_picker_node
+            .and_then(|node_id| self.graph.node(node_id))
+            .and_then(|node| match &node.kind {
+                NodeKind::Process { name } => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let visible_processes = self
+            .process_picker_processes
+            .iter()
+            .filter(|process| {
+                query.is_empty()
+                    || process.name.to_ascii_lowercase().contains(&query)
+                    || process.pid.to_string().contains(&query)
+            })
+            .collect::<Vec<_>>();
+        let mut rows = div().w_full().flex().flex_col().gap(px(2.0));
+        if visible_processes.is_empty() {
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .py(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child("没有匹配的进程"),
+            );
+        }
+        for process in visible_processes {
+            let name = process.name.clone();
+            let pid = process.pid;
+            let selected = process.name.eq_ignore_ascii_case(&selected_name);
+            rows = rows.child(
+                div()
+                    .id(format!("process-row-{pid}"))
+                    .w_full()
+                    .min_h(px(36.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(if selected { COLOR_ACCENT } else { COLOR_BORDER }))
+                    .when(selected, |row| row.bg(rgb(COLOR_ACCENT).opacity(0.18)))
+                    .when(!selected, |row| row.bg(rgb(COLOR_CARD)))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child(process.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(format!("PID {pid}")),
+                    )
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_process(&name, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+
+        let modal = div()
+            .id("process-picker-panel")
+            .w(px(620.0))
+            .max_h(px((self.canvas_size.1 - 60.0).max(360.0)))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(0x141A23))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .text_color(rgb(COLOR_TEXT))
+                                    .child("选择进程"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(COLOR_MUTED))
+                                    .child(format!(
+                                        "{} 个进程 · 搜索名称或 PID",
+                                        self.process_picker_processes.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(button("process-refresh", "刷新").on_click(
+                                cx.listener(|this, _, _, cx| this.refresh_process_picker(cx)),
+                            ))
+                            .child(button("process-close", "关闭").on_click(cx.listener(
+                                |this, _, window, cx| this.close_process_picker(window, cx),
+                            ))),
+                    ),
+            )
+            .child(
+                input(&self.process_picker_search, cx)
+                    .placeholder("搜索进程名或 PID")
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_BORDER))
+                    .bg(rgb(COLOR_BG))
+                    .text_size(px(11.0))
+                    .text_color(rgb(COLOR_TEXT)),
+            )
+            .child(
+                div()
+                    .id("process-picker-list")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .max_h(px(430.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.process_picker_scroll)
+                    .child(rows),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .text_size(px(9.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child("Esc 关闭"),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            );
+
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x05070B).opacity(0.78))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_process_picker(window, cx);
+                }),
+            )
+            .child(modal)
+            .into_any_element()
+    }
+
     fn render_minimap(&self, width: f32, height: f32) -> AnyElement {
         if self.graph.nodes.is_empty() {
             return div().into_any_element();
@@ -5358,6 +5635,9 @@ impl Render for Editor {
             .when(self.ai_settings_open, |root| {
                 root.child(self.render_ai_settings(cx))
             })
+            .when(self.process_picker_open, |root| {
+                root.child(self.render_process_picker(cx))
+            })
             .capture_action::<Up>(cx.listener(|this, _: &Up, _, cx| {
                 if this.palette_open {
                     this.menu_move(-1, cx);
@@ -5377,7 +5657,10 @@ impl Render for Editor {
                 }
             }))
             .capture_action::<Escape>(cx.listener(|this, _: &Escape, window, cx| {
-                if this.palette_open {
+                if this.process_picker_open {
+                    this.close_process_picker(window, cx);
+                    cx.stop_propagation();
+                } else if this.palette_open {
                     this.palette_open = false;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();

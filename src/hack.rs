@@ -28,6 +28,12 @@ use windows::Win32::{
 };
 use windows::core::BOOL;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+}
+
 pub fn get_window_info(window_handle: Option<HWND>) -> Option<WINDOWINFO> {
     let mut window_info = WINDOWINFO {
         cbSize: std::mem::size_of::<WINDOWINFO>() as u32, // 重要: 初始化 cbSize
@@ -43,8 +49,18 @@ pub fn get_window_info(window_handle: Option<HWND>) -> Option<WINDOWINFO> {
 
 /// 通过进程名来查找进程pid
 pub fn find_pid_by_name(name: &str) -> Option<u32> {
+    list_processes()
+        .into_iter()
+        .find(|process| process.name.eq_ignore_ascii_case(name))
+        .map(|process| process.pid)
+}
+
+pub fn list_processes() -> Vec<ProcessInfo> {
+    let mut processes = Vec::new();
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return processes;
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -58,10 +74,10 @@ pub fn find_pid_by_name(name: &str) -> Option<u32> {
                 .to_string_lossy()
                 .to_string();
 
-                if exe.eq_ignore_ascii_case(name) {
-                    let _ = CloseHandle(snapshot);
-                    return Some(entry.th32ProcessID);
-                }
+                processes.push(ProcessInfo {
+                    pid: entry.th32ProcessID,
+                    name: exe,
+                });
 
                 if !Process32NextW(snapshot, &mut entry).is_ok() {
                     break;
@@ -70,8 +86,14 @@ pub fn find_pid_by_name(name: &str) -> Option<u32> {
         }
 
         let _ = CloseHandle(snapshot);
-        None
     }
+    processes.sort_by(|left, right| {
+        left.name
+            .to_ascii_lowercase()
+            .cmp(&right.name.to_ascii_lowercase())
+            .then_with(|| left.pid.cmp(&right.pid))
+    });
+    processes
 }
 
 // /// 通过进程名获取PID 这个太慢了不建议使用
@@ -492,7 +514,9 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_memory_chain_address, write_memory_bytes, write_memory_chain};
+    use super::{
+        list_processes, resolve_memory_chain_address, write_memory_bytes, write_memory_chain,
+    };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
         System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_ALL_ACCESS},
@@ -510,6 +534,16 @@ mod tests {
         let handle = HANDLE(std::ptr::null_mut());
         let error = write_memory_bytes(handle, 0, &[]).unwrap_err();
         assert_eq!(error, "写入数据不能为空");
+    }
+
+    #[test]
+    fn process_list_contains_current_process() {
+        let current_pid = std::process::id();
+        let processes = list_processes();
+        assert!(
+            processes.iter().any(|process| process.pid == current_pid),
+            "进程 {current_pid} 未出现在进程列表中"
+        );
     }
 
     #[test]
