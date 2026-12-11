@@ -22,7 +22,7 @@ use gpuikit::input::bindings::{Down, Enter, Escape, SelectAll, Up};
 use gpuikit::input::{InputState, InputStateEvent, SubmitOn};
 use image::Frame;
 use smallvec::SmallVec;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +57,8 @@ const COLOR_BORDER: u32 = 0x2C3747;
 const COLOR_TEXT: u32 = 0xE6ECF5;
 const COLOR_MUTED: u32 = 0x8C98AA;
 const COLOR_ACCENT: u32 = 0x79B8FF;
+const COLOR_RUNNING: u32 = 0x59C98E;
+const COLOR_ERROR: u32 = 0xFF5C6C;
 
 type PaintEdge = CorePaintEdge;
 
@@ -193,6 +195,8 @@ pub struct Editor {
     focus_handle: FocusHandle,
     pending_initial_fit: bool,
     runtime: Option<RuntimeHandle>,
+    executed_nodes: HashSet<u64>,
+    node_errors: HashMap<u64, String>,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
@@ -318,6 +322,8 @@ impl Editor {
             focus_handle,
             pending_initial_fit: true,
             runtime: None,
+            executed_nodes: HashSet::new(),
+            node_errors: HashMap::new(),
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
@@ -939,6 +945,8 @@ impl Editor {
 
     fn new_graph(&mut self, cx: &mut Context<Self>) {
         stop_runtime(&mut self.runtime);
+        self.executed_nodes.clear();
+        self.node_errors.clear();
         self.overlay.set_enabled(false);
         self.graph = Graph::new();
         self.saved_graph = Arc::new(self.graph.clone());
@@ -1007,6 +1015,8 @@ impl Editor {
                 stop_runtime(&mut self.runtime);
                 self.overlay.set_enabled(false);
                 self.graph = graph;
+                self.executed_nodes.clear();
+                self.node_errors.clear();
                 let _ = crate::app_state::AppState::record_last_graph(&path);
                 self.current_path = Some(path);
                 self.saved_graph = Arc::new(self.graph.clone());
@@ -1039,6 +1049,8 @@ impl Editor {
             return;
         }
         self.overlay.set_shapes(Vec::new());
+        self.executed_nodes.clear();
+        self.node_errors.clear();
         self.runtime = Some(RuntimeHandle::start(
             self.graph.clone(),
             self.overlay.clone(),
@@ -1053,6 +1065,7 @@ impl Editor {
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let mut seen_read_revision = 0;
+            let mut seen_execution_revision = 0;
             loop {
                 executor.timer(std::time::Duration::from_millis(50)).await;
                 if crate::ui_dialog::is_open() {
@@ -1074,9 +1087,18 @@ impl Editor {
                                 seen_read_revision = read_revision;
                                 cx.notify();
                             }
+                            let execution_revision = runtime.execution_revision();
+                            if seen_execution_revision != execution_revision {
+                                seen_execution_revision = execution_revision;
+                                this.executed_nodes = runtime.executed_nodes();
+                                this.node_errors = runtime.node_errors();
+                                cx.notify();
+                            }
                             return true;
                         }
                         let status = runtime.status();
+                        this.executed_nodes = runtime.executed_nodes();
+                        this.node_errors = runtime.node_errors();
                         this.runtime = None;
                         this.status = status;
                         this.overlay.set_enabled(false);
@@ -1772,7 +1794,16 @@ impl Editor {
                     .bg(rgb(0x05070B).opacity(0.42))
                     .into_any_element(),
             );
-            if self.selected_nodes.contains(&node.id) {
+            let has_error = self.node_errors.contains_key(&node.id);
+            let executing = self.executed_nodes.contains(&node.id);
+            if has_error || executing || self.selected_nodes.contains(&node.id) {
+                let color = if has_error {
+                    COLOR_ERROR
+                } else if executing {
+                    COLOR_RUNNING
+                } else {
+                    COLOR_ACCENT
+                };
                 canvas_layer = canvas_layer.child(
                     div()
                         .absolute()
@@ -1782,7 +1813,7 @@ impl Editor {
                         .h(px(*node_height + 7.0))
                         .rounded(px(15.0))
                         .border_2()
-                        .border_color(rgb(COLOR_ACCENT).opacity(0.22))
+                        .border_color(rgb(color).opacity(if has_error { 0.7 } else { 0.4 }))
                         .into_any_element(),
                 );
             }
@@ -1851,7 +1882,13 @@ impl Editor {
         let width = NODE_WIDTH * zoom;
         let height = node_height(&node.kind) * zoom;
         let selected = self.selected_nodes.contains(&id);
-        let border = if selected {
+        let executing = self.executed_nodes.contains(&id);
+        let has_error = self.node_errors.contains_key(&id);
+        let border = if has_error {
+            rgb(COLOR_ERROR)
+        } else if executing {
+            rgb(COLOR_RUNNING)
+        } else if selected {
             rgb(COLOR_ACCENT)
         } else {
             rgb(COLOR_BORDER)
@@ -2092,7 +2129,13 @@ impl Editor {
         let width = NODE_WIDTH * zoom;
         let height = node_height(&node.kind) * zoom;
         let selected = self.selected_nodes.contains(&id);
-        let border = if selected {
+        let executing = self.executed_nodes.contains(&id);
+        let has_error = self.node_errors.contains_key(&id);
+        let border = if has_error {
+            rgb(COLOR_ERROR)
+        } else if executing {
+            rgb(COLOR_RUNNING)
+        } else if selected {
             rgb(COLOR_ACCENT)
         } else {
             rgb(COLOR_BORDER)
@@ -2177,7 +2220,13 @@ impl Editor {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px((12.0 * zoom).clamp(8.0, 12.0)))
-                            .text_color(rgb(if selected { COLOR_TEXT } else { 0xD8E1EE }))
+                            .text_color(rgb(if has_error {
+                                COLOR_ERROR
+                            } else if selected {
+                                COLOR_TEXT
+                            } else {
+                                0xD8E1EE
+                            }))
                             .child(node.kind.title()),
                     ),
             );
@@ -2471,6 +2520,21 @@ impl Editor {
             .pt(px(9.0 * zoom))
             .pb(px(9.0 * zoom))
             .overflow_hidden();
+
+        if let Some(error) = self.node_errors.get(&node.id) {
+            detail = detail.child(
+                div()
+                    .w_full()
+                    .p(px(6.0 * zoom))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(COLOR_ERROR))
+                    .bg(rgb(COLOR_ERROR).opacity(0.16))
+                    .text_size(px((10.0 * zoom).clamp(8.0, 10.0)))
+                    .text_color(rgb(COLOR_ERROR))
+                    .child(format!("错误：{error}")),
+            );
+        }
 
         match &node.kind {
             NodeKind::Start => {

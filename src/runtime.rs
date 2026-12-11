@@ -36,6 +36,8 @@ struct RuntimeEvaluator<'a> {
     written: HashSet<u64>,
     shapes: Vec<OverlayShape>,
     reads: HashMap<u64, Vec<u8>>,
+    executed: HashSet<u64>,
+    errors: HashMap<u64, String>,
 }
 
 pub struct RuntimeHandle {
@@ -43,6 +45,9 @@ pub struct RuntimeHandle {
     status: Arc<Mutex<String>>,
     reads: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
     read_revision: Arc<AtomicU64>,
+    executed: Arc<Mutex<HashSet<u64>>>,
+    node_errors: Arc<Mutex<HashMap<u64, String>>>,
+    execution_revision: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -56,10 +61,16 @@ impl RuntimeHandle {
         let status = Arc::new(Mutex::new("运行中".to_owned()));
         let reads = Arc::new(Mutex::new(HashMap::new()));
         let read_revision = Arc::new(AtomicU64::new(0));
+        let executed = Arc::new(Mutex::new(HashSet::new()));
+        let node_errors = Arc::new(Mutex::new(HashMap::new()));
+        let execution_revision = Arc::new(AtomicU64::new(0));
         let running_worker = running.clone();
         let status_worker = status.clone();
         let reads_worker = reads.clone();
         let read_revision_worker = read_revision.clone();
+        let executed_worker = executed.clone();
+        let node_errors_worker = node_errors.clone();
+        let execution_revision_worker = execution_revision.clone();
         let thread = thread::spawn(move || {
             let plan = execution_plan(&graph);
             let mut cache = RuntimeCache {
@@ -68,6 +79,8 @@ impl RuntimeHandle {
             };
             let mut prefix_shapes = Vec::new();
             let mut prefix_reads = HashMap::new();
+            let mut executed_nodes = HashSet::new();
+            let mut node_errors = HashMap::new();
             let mut first_pass = true;
             let mut final_status = "已停止".to_owned();
             while running_worker.load(Ordering::Acquire) {
@@ -79,6 +92,8 @@ impl RuntimeHandle {
                     written: HashSet::new(),
                     shapes: Vec::new(),
                     reads: HashMap::new(),
+                    executed: executed_nodes.clone(),
+                    errors: node_errors.clone(),
                 };
                 let mut next_prefix = None;
                 let frame: Result<(Vec<OverlayShape>, HashMap<u64, Vec<u8>>), String> = (|| {
@@ -104,6 +119,15 @@ impl RuntimeHandle {
                     }
                 })(
                 );
+                executed_nodes = std::mem::take(&mut evaluator.executed);
+                node_errors = std::mem::take(&mut evaluator.errors);
+                if let Ok(mut current) = executed_worker.lock() {
+                    *current = executed_nodes.clone();
+                }
+                if let Ok(mut current) = node_errors_worker.lock() {
+                    *current = node_errors.clone();
+                }
+                execution_revision_worker.fetch_add(1, Ordering::Release);
                 match frame {
                     Ok((shapes, frame_reads)) => {
                         if let Some((next_prefix_shapes, next_prefix_reads)) = next_prefix {
@@ -154,6 +178,9 @@ impl RuntimeHandle {
             status,
             reads,
             read_revision,
+            executed,
+            node_errors,
+            execution_revision,
             thread: Some(thread),
         }
     }
@@ -178,6 +205,24 @@ impl RuntimeHandle {
 
     pub fn read_revision(&self) -> u64 {
         self.read_revision.load(Ordering::Acquire)
+    }
+
+    pub fn execution_revision(&self) -> u64 {
+        self.execution_revision.load(Ordering::Acquire)
+    }
+
+    pub fn executed_nodes(&self) -> HashSet<u64> {
+        self.executed
+            .lock()
+            .map(|nodes| nodes.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn node_errors(&self) -> HashMap<u64, String> {
+        self.node_errors
+            .lock()
+            .map(|errors| errors.clone())
+            .unwrap_or_default()
     }
 
     pub fn stop(&mut self) {
@@ -267,6 +312,9 @@ impl RuntimeEvaluator<'_> {
             .iter()
             .filter(|node| nodes.contains(&node.id))
         {
+            if matches!(node.kind, NodeKind::Start | NodeKind::Loop) {
+                self.executed.insert(node.id);
+            }
             if execute_actions
                 && matches!(
                     node.kind,
@@ -276,13 +324,27 @@ impl RuntimeEvaluator<'_> {
                         | NodeKind::WriteMemory { .. }
                 )
             {
-                self.eval(node.id)?;
+                self.execute_node(node.id)?;
             }
             if execute_overlays && node.kind.is_overlay() {
-                self.eval(node.id)?;
+                self.execute_node(node.id)?;
             }
         }
         Ok(())
+    }
+
+    fn execute_node(&mut self, id: u64) -> Result<(), String> {
+        match self.eval(id) {
+            Ok(_) => {
+                self.executed.insert(id);
+                self.errors.remove(&id);
+                Ok(())
+            }
+            Err(error) => {
+                self.errors.insert(id, error.clone());
+                Err(error)
+            }
+        }
     }
 
     fn eval(&mut self, id: u64) -> Result<Option<RuntimeValue>, String> {
@@ -670,7 +732,19 @@ mod tests {
     #[test]
     fn frame_errors_end_a_flow_without_loop() {
         let mut graph = Graph::new();
-        graph.nodes.push(graph.nodes[0].clone());
+        let process = graph.add_node(
+            NodeKind::Process {
+                name: "__hackstudio_missing_process__".to_owned(),
+            },
+            0.0,
+            0.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: process,
+            input: "flow".to_owned(),
+        });
         let overlay = SharedOverlay::new(&graph);
         let mut runtime = RuntimeHandle::start(graph, overlay);
 
@@ -678,6 +752,12 @@ mod tests {
 
         assert!(!runtime.is_running());
         assert!(runtime.status().starts_with("流程执行失败："));
+        assert!(
+            runtime
+                .node_errors()
+                .get(&process)
+                .is_some_and(|error| error.contains("未找到进程"))
+        );
         runtime.stop();
     }
 
@@ -705,6 +785,9 @@ mod tests {
 
         assert!(!runtime.is_running());
         assert_eq!(runtime.status(), "流程执行完成");
+        assert!(runtime.executed_nodes().contains(&1));
+        assert!(runtime.executed_nodes().contains(&crosshair));
+        assert!(runtime.node_errors().is_empty());
         runtime.stop();
     }
 
@@ -751,6 +834,8 @@ mod tests {
             written: HashSet::new(),
             shapes: Vec::new(),
             reads: HashMap::new(),
+            executed: HashSet::new(),
+            errors: HashMap::new(),
         }
     }
 
