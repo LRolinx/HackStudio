@@ -396,13 +396,7 @@ impl RuntimeEvaluator<'_> {
                 size,
                 ..
             } => {
-                let base_id = self.input_source(id, "base")?;
-                let Some(RuntimeValue::Base(base)) = self.eval(base_id)? else {
-                    return Err(format!("节点 {id} 的基址输入无效"));
-                };
-                let RuntimeValue::Process { handle, .. } = self.process_for_base(base_id)? else {
-                    return Err("进程输入无效".to_owned());
-                };
+                let (handle, base) = self.memory_context(id)?;
                 let offsets = parse_offsets(&offsets)?;
                 let address = usize::try_from(address).map_err(|_| "地址超出当前架构范围")?;
                 let (_, bytes) = hack::read_memory_chain_bytes(
@@ -420,25 +414,20 @@ impl RuntimeEvaluator<'_> {
                 value_type,
                 value,
             } => {
-                let base_id = self.input_source(id, "base")?;
-                let Some(RuntimeValue::Base(base)) = self.eval(base_id)? else {
-                    return Err(format!("节点 {id} 的基址输入无效"));
-                };
-                if self.written.insert(id) {
-                    let RuntimeValue::Process { handle, .. } = self.process_for_base(base_id)?
-                    else {
-                        return Err("进程输入无效".to_owned());
-                    };
-                    let data = encode_value(value_type, &value)?;
-                    let offsets = parse_offsets(&offsets)?;
-                    let address = usize::try_from(address).map_err(|_| "地址超出当前架构范围")?;
-                    hack::write_memory_chain(
-                        HANDLE(handle as *mut _),
-                        base,
-                        &combine_offsets(address, &offsets),
-                        &data,
-                    )?;
+                if self.written.contains(&id) {
+                    return Ok(None);
                 }
+                let (handle, base) = self.memory_context(id)?;
+                let data = encode_value(value_type, &value)?;
+                let offsets = parse_offsets(&offsets)?;
+                let address = usize::try_from(address).map_err(|_| "地址超出当前架构范围")?;
+                hack::write_memory_chain(
+                    HANDLE(handle as *mut _),
+                    base,
+                    &combine_offsets(address, &offsets),
+                    &data,
+                )?;
+                self.written.insert(id);
                 None
             }
             NodeKind::BoxOverlay {
@@ -617,6 +606,20 @@ impl RuntimeEvaluator<'_> {
         self.eval(process_node)?
             .filter(|value| matches!(value, RuntimeValue::Process { .. }))
             .ok_or_else(|| format!("基址节点 {base_node} 的进程输入无效"))
+    }
+
+    fn memory_context(&mut self, node_id: u64) -> Result<(usize, usize), String> {
+        let source_id = self.input_source(node_id, "base")?;
+        match self.eval(source_id)? {
+            Some(RuntimeValue::Process { handle, .. }) => Ok((handle, 0)),
+            Some(RuntimeValue::Base(base)) => {
+                let RuntimeValue::Process { handle, .. } = self.process_for_base(source_id)? else {
+                    return Err("进程输入无效".to_owned());
+                };
+                Ok((handle, base))
+            }
+            _ => Err(format!("节点 {node_id} 的地址输入无效")),
+        }
     }
 }
 

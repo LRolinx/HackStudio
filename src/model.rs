@@ -40,6 +40,12 @@ pub enum PortKind {
     Value,
 }
 
+impl PortKind {
+    pub fn accepts(self, output: Self) -> bool {
+        self == output || (self == Self::Base && output == Self::Process)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Port {
     pub name: &'static str,
@@ -69,12 +75,12 @@ const PROCESS_OUT: Port = Port {
 };
 const BASE_IN: Port = Port {
     name: "base",
-    label: "基址",
+    label: "地址",
     kind: PortKind::Base,
 };
 const BASE_OUT: Port = Port {
     name: "base",
-    label: "模块基址",
+    label: "模块地址",
     kind: PortKind::Base,
 };
 const VALUE_IN: Port = Port {
@@ -1130,7 +1136,7 @@ impl Graph {
                 .into_iter()
                 .find(|port| port.name == edge.input)
                 .ok_or_else(|| format!("节点 {} 没有输入端口 {}", edge.to, edge.input))?;
-            if output.kind != input.kind {
+            if !input.kind.accepts(output.kind) {
                 return Err(format!(
                     "端口类型不匹配：{}.{} → {}.{}",
                     edge.from, edge.output, edge.to, edge.input
@@ -1192,6 +1198,37 @@ mod tests {
         };
         assert_eq!(read.inputs()[1].kind, PortKind::Base);
         assert_eq!(read.outputs()[1].kind, PortKind::Value);
+        assert!(PortKind::Base.accepts(PortKind::Process));
+        assert!(!PortKind::Process.accepts(PortKind::Base));
+    }
+
+    #[test]
+    fn process_handle_can_feed_memory_address_input() {
+        let mut graph = Graph::new();
+        let process = graph.add_node(
+            NodeKind::Process {
+                name: "game.exe".to_owned(),
+            },
+            0.0,
+            0.0,
+        );
+        let read = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0x1000,
+                offsets: "0".to_owned(),
+                size: 4,
+                value_type: ValueType::U32,
+            },
+            0.0,
+            0.0,
+        );
+        graph.edges.push(Edge {
+            from: process,
+            output: "process".to_owned(),
+            to: read,
+            input: "base".to_owned(),
+        });
+        assert!(graph.validate().is_ok());
     }
 
     #[test]

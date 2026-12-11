@@ -817,7 +817,7 @@ impl Editor {
         }) else {
             return;
         };
-        if output_port.kind != input_port.kind {
+        if !input_port.kind.accepts(output_port.kind) {
             self.status = "端口类型不匹配".to_owned();
             cx.notify();
             return;
@@ -1992,7 +1992,7 @@ impl Editor {
             let target = connection_target
                 .as_ref()
                 .is_some_and(|target| target.0 == id && target.1 == port.name);
-            let compatible = pending_type == Some(port.kind);
+            let compatible = pending_type.is_some_and(|kind| port.kind.accepts(kind));
             let incompatible = pending_type.is_some() && !compatible;
             let dot_size = (12.0 * zoom).clamp(8.0, 14.0);
             let hit_size = 32.0;
@@ -2238,7 +2238,7 @@ impl Editor {
             let target = connection_target
                 .as_ref()
                 .is_some_and(|target| target.0 == id && target.1 == port.name);
-            let compatible = pending_type == Some(port.kind);
+            let compatible = pending_type.is_some_and(|kind| port.kind.accepts(kind));
             let incompatible = pending_type.is_some() && !compatible;
             let input_name = port.name.to_owned();
             card = card.child(
