@@ -1,11 +1,10 @@
 mod hack;
 use serde::{Deserialize, Serialize};
-use std::char::from_u32;
 use std::ffi::c_void;
 use tauri::Manager;
 use windows::Win32::Foundation::{HANDLE, HWND};
 
-use crate::hack::{find_pid_by_name, find_winhwnd_by_pid, read_memory_chain};
+use crate::hack::read_memory_chain;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
@@ -20,6 +19,13 @@ struct WindowInfo {
     err: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryWriteResult {
+    address: usize,
+    bytes_written: usize,
+}
+
 /**通过进程名来查找进程pid*/
 #[tauri::command]
 fn findPidByName(name: &str) -> Option<u32> {
@@ -30,8 +36,7 @@ fn findPidByName(name: &str) -> Option<u32> {
 /**通过进程pid查找主窗口句柄*/
 #[tauri::command]
 fn findWinhwndByPid(pid: u32) -> Option<u32> {
-    let winhwnd = crate::hack::find_winhwnd_by_pid(pid);
-    Some(winhwnd.unwrap().0 as u32)
+    crate::hack::find_winhwnd_by_pid(pid).map(|winhwnd| winhwnd.0 as u32)
 }
 
 /**通过进程pid获取基础模块地址*/
@@ -77,7 +82,7 @@ fn get_process_id_by_name(name: &str) -> Option<u32> {
 
 // 通过进程pid获取进程句柄
 #[tauri::command]
-fn findProcessHandleByPid(pid: u32) -> Option<u32> {
+fn findProcessHandleByPid(pid: u32) -> Option<usize> {
     // // 将 u32 转换为 HWND
     // let hwnd = HWND(pid as *mut c_void);
     let process_handle = hack::get_process_handle(pid);
@@ -93,8 +98,7 @@ fn get_module_base_address(pid: u32, name: &str) -> Option<usize> {
 
 // 读内存
 #[tauri::command]
-fn read_memory(handle: u32, baseAddress: usize, size: Option<usize>) -> Option<String> {
-    // 将 u32 转换为 HWND
+fn read_memory(handle: usize, baseAddress: usize, size: Option<usize>) -> Option<String> {
     let hwnd = HANDLE(handle as *mut c_void);
     let memory_data = hack::read_memory(hwnd, baseAddress, size)?;
     Some(memory_data)
@@ -120,12 +124,36 @@ fn read_memory(handle: u32, baseAddress: usize, size: Option<usize>) -> Option<S
 
 // 写内存
 #[tauri::command]
-fn write_memory(baseAddr: u32, offset: usize, value: &str) -> Option<bool> {
-    // 将 u32 转换为 HWND
-    // let hwnd = HANDLE(base_addr as *mut c_void);
-    // let memory_data = hack::write_memory(hwnd, offset, value)?;
-    // Some(memory_data)
-    Some(false)
+fn write_memory(
+    handle: usize,
+    address: usize,
+    bytes: Vec<u8>,
+) -> Result<MemoryWriteResult, String> {
+    let process_handle = HANDLE(handle as *mut c_void);
+    let bytes_written = hack::write_memory_bytes(process_handle, address, &bytes)?;
+
+    Ok(MemoryWriteResult {
+        address,
+        bytes_written,
+    })
+}
+
+// 写内存+多层偏移
+#[tauri::command]
+fn write_memory_chain(
+    handle: usize,
+    baseAddress: usize,
+    offsets: Vec<usize>,
+    bytes: Vec<u8>,
+) -> Result<MemoryWriteResult, String> {
+    let process_handle = HANDLE(handle as *mut c_void);
+    let (address, bytes_written) =
+        hack::write_memory_chain(process_handle, baseAddress, &offsets, &bytes)?;
+
+    Ok(MemoryWriteResult {
+        address,
+        bytes_written,
+    })
 }
 
 // 世界坐标转屏幕
@@ -191,6 +219,7 @@ pub fn run() {
             get_module_base_address,
             read_memory,
             write_memory,
+            write_memory_chain,
             world_to_screen,
             calculate_size_based_on_distance
         ])
@@ -252,7 +281,7 @@ async fn start_ws_server() {
                                 let str_offsets = &args[3].split(",").map(|s| s.parse().unwrap()).collect::<Vec<usize>>();
                                 let str_size: &str = &args[4];
 
-                                let ph: u32 = str_processHandle.parse().unwrap();
+                                let ph: usize = str_processHandle.parse().unwrap();
                                 let process_handle = HANDLE(ph as *mut c_void);
                                 let base_address = str_baseAddress.parse().unwrap();
                                 let offsets = str_offsets;
@@ -279,5 +308,23 @@ async fn start_ws_server() {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemoryWriteResult;
+
+    #[test]
+    fn memory_write_result_uses_frontend_field_names() {
+        let result = MemoryWriteResult {
+            address: 0x1000,
+            bytes_written: 4,
+        };
+        let value = serde_json::to_value(result).unwrap();
+
+        assert_eq!(value["address"], 0x1000);
+        assert_eq!(value["bytesWritten"], 4);
+        assert!(value.get("bytes_written").is_none());
     }
 }

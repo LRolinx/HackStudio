@@ -28,6 +28,13 @@ export type MemoryReadResult = {
 	value: any[]
 }
 
+export type MemoryWriteResult = {
+	address: number
+	bytesWritten: number
+}
+
+export type MemoryWriteData = ArrayBuffer | ArrayBufferView | ArrayLike<number>
+
 /**
  * 通过进程名来查找进程pid
  */
@@ -76,6 +83,128 @@ export const getWindowInfoByWinhwnd = (handle?: number) => {
  */
 export const readMemoryChain = (id: string, processHandle: number, baseAddress: number, offsets: number[] = [0x0], size: number = 4) => {
 	window.socket!.send(`readMemoryChain ${id} ${processHandle} ${baseAddress} ${offsets} ${size}`)
+}
+
+const normalizeMemoryData = (data: MemoryWriteData): number[] => {
+	if (ArrayBuffer.isView(data)) {
+		return Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+	}
+
+	if (data instanceof ArrayBuffer) {
+		return Array.from(new Uint8Array(data))
+	}
+
+	return Array.from(data, (value) => value & 0xff)
+}
+
+/**
+ * 直接写入原始字节
+ */
+export const writeMemory = (processHandle: number, address: number, data: MemoryWriteData): Promise<MemoryWriteResult> => {
+	return invoke<MemoryWriteResult>('write_memory', {
+		handle: processHandle,
+		address,
+		bytes: normalizeMemoryData(data),
+	})
+}
+
+/**
+ * 写入原始字节，offsets 前面的元素按指针解引用，最后一个元素作为最终偏移
+ */
+export const writeMemoryChain = (
+	processHandle: number,
+	baseAddress: number,
+	offsets: number[],
+	data: MemoryWriteData,
+): Promise<MemoryWriteResult> => {
+	return invoke<MemoryWriteResult>('write_memory_chain', {
+		handle: processHandle,
+		baseAddress,
+		offsets,
+		bytes: normalizeMemoryData(data),
+	})
+}
+
+const writeWithOffsets = (
+	processHandle: number,
+	address: number,
+	data: MemoryWriteData,
+	offsets: number[],
+): Promise<MemoryWriteResult> => {
+	return offsets.length > 0 ? writeMemoryChain(processHandle, address, offsets, data) : writeMemory(processHandle, address, data)
+}
+
+const numberToBytes = (byteLength: number, write: (view: DataView) => void) => {
+	const buffer = new ArrayBuffer(byteLength)
+	write(new DataView(buffer))
+	return new Uint8Array(buffer)
+}
+
+/** 写入无符号 8 位整数 */
+export const writeU8 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, new Uint8Array([value & 0xff]), offsets)
+
+/** 写入无符号 16 位整数 */
+export const writeU16 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(2, (view) => view.setUint16(0, value, true)), offsets)
+
+/** 写入有符号 16 位整数 */
+export const writeI16 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(2, (view) => view.setInt16(0, value, true)), offsets)
+
+/** 写入无符号 32 位整数 */
+export const writeU32 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(4, (view) => view.setUint32(0, value, true)), offsets)
+
+/** 写入有符号 32 位整数 */
+export const writeI32 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(4, (view) => view.setInt32(0, value, true)), offsets)
+
+/** 写入无符号 64 位整数 */
+export const writeU64 = (processHandle: number, address: number, value: bigint, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(8, (view) => view.setBigUint64(0, value, true)), offsets)
+
+/** 写入有符号 64 位整数 */
+export const writeI64 = (processHandle: number, address: number, value: bigint, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(8, (view) => view.setBigInt64(0, value, true)), offsets)
+
+/** 写入单精度浮点数 */
+export const writeF32 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(4, (view) => view.setFloat32(0, value, true)), offsets)
+
+/** 写入双精度浮点数 */
+export const writeF64 = (processHandle: number, address: number, value: number, offsets: number[] = []) =>
+	writeWithOffsets(processHandle, address, numberToBytes(8, (view) => view.setFloat64(0, value, true)), offsets)
+
+/** 写入 UTF-8 字符串 */
+export const writeUtf8 = (
+	processHandle: number,
+	address: number,
+	value: string,
+	offsets: number[] = [],
+	nullTerminated: boolean = true,
+) => {
+	const encoded = Array.from(new TextEncoder().encode(value))
+	if (nullTerminated) encoded.push(0)
+	return writeWithOffsets(processHandle, address, encoded, offsets)
+}
+
+/** 写入 UTF-16LE 字符串 */
+export const writeUtf16 = (
+	processHandle: number,
+	address: number,
+	value: string,
+	offsets: number[] = [],
+	nullTerminated: boolean = true,
+) => {
+	const encoded = new Uint8Array((value.length + (nullTerminated ? 1 : 0)) * 2)
+	const view = new DataView(encoded.buffer)
+
+	for (let i = 0; i < value.length; i++) {
+		view.setUint16(i * 2, value.charCodeAt(i), true)
+	}
+
+	return writeWithOffsets(processHandle, address, encoded, offsets)
 }
 
 
@@ -226,14 +355,6 @@ export const byteArrayToF32 = (byteArray: any[], isLittleEndian = true): number[
 // 	// const data = await readProcessMemory(processHandle, baseAddress, size)
 // 	// data.value = byteArrayToF32(data.bytes)
 // 	// return data
-// }
-
-// /**
-//  * 写入进程内存
-//  */
-// export const writeProcessMemory = (handle: number, baseAddress: number, buffer: number) => {
-// 	window.socket!.send(`writeProcessMemory ${handle} ${baseAddress} ${buffer}`)
-// 	// return await invoke('write_memory', { handle: handle, baseAddress: baseAddress, buffer: buffer })
 // }
 
 // /**

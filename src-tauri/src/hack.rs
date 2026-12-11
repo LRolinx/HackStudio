@@ -1,13 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use windows::Win32::Foundation::{CloseHandle, LPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::Process32NextW;
-use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use sysinfo::System;
-use widestring::U16CString;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HMODULE, HWND, MAX_PATH},
+        Foundation::{HANDLE, HWND},
         System::{
             Diagnostics::{
                 Debug::{ReadProcessMemory, WriteProcessMemory},
@@ -16,14 +14,17 @@ use windows::{
                 },
             },
             Threading::{
-                OpenProcess, PROCESS_ALL_ACCESS, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+                OpenProcess, PROCESS_ALL_ACCESS, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
+                PROCESS_VM_READ, PROCESS_VM_WRITE,
             },
         },
-        UI::WindowsAndMessaging::{FindWindowW, GetWindowInfo, WINDOWINFO},
-    }, core::PCWSTR
+        UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO},
+    }
 };
 use windows::core::BOOL;
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+};
 
 
 
@@ -62,7 +63,7 @@ pub fn find_pid_by_name(name: &str) -> Option<u32> {
                 .to_string();
 
                 if exe.eq_ignore_ascii_case(name) {
-                    CloseHandle(snapshot);
+                    let _ = CloseHandle(snapshot);
                     return Some(entry.th32ProcessID);
                 }
 
@@ -72,7 +73,7 @@ pub fn find_pid_by_name(name: &str) -> Option<u32> {
             }
         }
 
-        CloseHandle(snapshot);
+        let _ = CloseHandle(snapshot);
         None
     }
 }
@@ -92,14 +93,17 @@ pub fn find_pid_by_name(name: &str) -> Option<u32> {
 
 
 /// 通过进程pid获取进程句柄
-pub fn get_process_handle(pid: u32) -> Option<u32> {
+pub fn get_process_handle(pid: u32) -> Option<usize> {
     unsafe {
-        let handle = OpenProcess(PROCESS_ALL_ACCESS, false, pid).map(|h| h.0 as u32);
-        if handle.is_ok() {
-            Some(handle.unwrap())
-        } else {
-            None
-        }
+        let specific_access = PROCESS_QUERY_INFORMATION
+            | PROCESS_VM_READ
+            | PROCESS_VM_WRITE
+            | PROCESS_VM_OPERATION;
+
+        OpenProcess(PROCESS_ALL_ACCESS, false, pid)
+            .or_else(|_| OpenProcess(specific_access, false, pid))
+            .ok()
+            .map(|handle| handle.0 as usize)
     }
 }
 
@@ -139,7 +143,7 @@ pub fn find_all_hwnds_by_pid(pid: u32) -> Vec<HWND> {
     }
 
     unsafe {
-        EnumWindows(
+        let _ = EnumWindows(
             Some(enum_proc),
             LPARAM(&mut ctx as *mut _ as isize),
         );
@@ -171,7 +175,7 @@ pub fn get_module_base_address(pid: u32, module_name: &str) -> Option<usize> {
                     .to_string();
 
                 if name.eq_ignore_ascii_case(module_name) {
-                    CloseHandle(snapshot);
+                    let _ = CloseHandle(snapshot);
                     return Some(entry.modBaseAddr as usize);
                 }
 
@@ -181,7 +185,7 @@ pub fn get_module_base_address(pid: u32, module_name: &str) -> Option<usize> {
             }
         }
 
-        CloseHandle(snapshot);
+        let _ = CloseHandle(snapshot);
         None
     }
 }
@@ -226,6 +230,54 @@ pub fn read_memory(process_handle: HANDLE, address: usize, size: Option<usize>) 
     }
 }
 
+fn resolve_memory_chain_address(
+    process_handle: HANDLE,
+    base_address: usize,
+    offsets: &[usize],
+) -> Result<usize, String> {
+    if offsets.is_empty() {
+        return Ok(base_address);
+    }
+
+    let mut address = base_address;
+
+    for (index, &offset) in offsets[..offsets.len() - 1].iter().enumerate() {
+        let pointer_address = address
+            .checked_add(offset)
+            .ok_or_else(|| format!("第 {index} 层偏移地址溢出"))?;
+        let mut pointer = 0usize;
+        let mut bytes_read = 0usize;
+
+        unsafe {
+            ReadProcessMemory(
+                process_handle,
+                pointer_address as *const _,
+                &mut pointer as *mut _ as *mut _,
+                std::mem::size_of::<usize>(),
+                Some(&mut bytes_read),
+            )
+            .map_err(|error| format!("读取第 {index} 层指针失败: {error}"))?;
+        }
+
+        if bytes_read != std::mem::size_of::<usize>() {
+            return Err(format!(
+                "读取第 {index} 层指针不完整: {bytes_read}/{}",
+                std::mem::size_of::<usize>()
+            ));
+        }
+
+        if pointer == 0 {
+            return Err(format!("第 {index} 层指针为空"));
+        }
+
+        address = pointer;
+    }
+
+    address
+        .checked_add(*offsets.last().unwrap())
+        .ok_or_else(|| "最终偏移地址溢出".to_string())
+}
+
 // 读取内存+多层偏移
 pub fn read_memory_chain(
     process_handle: HANDLE,
@@ -239,30 +291,7 @@ pub fn read_memory_chain(
         }
 
         let size = size.unwrap_or(4);
-        let mut addr = base_address;
-
-        // 前 n-1 层：指针解引用
-        for &offset in &offsets[..offsets.len() - 1] {
-            let mut ptr: usize = 0;
-            let mut read = 0;
-
-            let ok = ReadProcessMemory(
-                process_handle,
-                (addr + offset) as *const _,
-                &mut ptr as *mut _ as *mut _,
-                std::mem::size_of::<usize>(),
-                Some(&mut read),
-            );
-
-            if !ok.is_ok() || read != std::mem::size_of::<usize>() || ptr == 0 {
-                return None;
-            }
-
-            addr = ptr;
-        }
-
-        // 最后一层：直接偏移
-        let final_address = addr + offsets[offsets.len() - 1];
+        let final_address = resolve_memory_chain_address(process_handle, base_address, offsets).ok()?;
 
         // 读取最终数据
         let mut buffer = vec![0u8; size];
@@ -363,27 +392,46 @@ pub fn read_memory_chain(
 //     }
 // }
 
-pub fn write_memory<T>(process_handle: HANDLE, address: usize, value: &T) -> Option<bool> {
-    // // Some(util::read_memory::<[f32; 16]>(base_addr, offset));
-    // let data_ptr = (base_addr + offset) as *const u32;
-    // Some(unsafe { *data_ptr })
+pub fn write_memory_bytes(
+    process_handle: HANDLE,
+    address: usize,
+    bytes: &[u8],
+) -> Result<usize, String> {
+    if bytes.is_empty() {
+        return Err("写入数据不能为空".to_string());
+    }
 
+    let mut bytes_written = 0usize;
     unsafe {
-        let mut bytes_written = 0;
-        let result = WriteProcessMemory(
+        WriteProcessMemory(
             process_handle,
             address as *mut _,
-            value as *const _ as *const _,
-            std::mem::size_of::<T>(),
+            bytes.as_ptr() as *const _,
+            bytes.len(),
             Some(&mut bytes_written),
-        );
-
-        if result.is_ok() && bytes_written == std::mem::size_of::<T>() {
-            Some(true)
-        } else {
-            Some(false)
-        }
+        )
+        .map_err(|error| format!("WriteProcessMemory 失败: {error}"))?;
     }
+
+    if bytes_written != bytes.len() {
+        return Err(format!(
+            "写入不完整: {bytes_written}/{} 字节",
+            bytes.len()
+        ));
+    }
+
+    Ok(bytes_written)
+}
+
+pub fn write_memory_chain(
+    process_handle: HANDLE,
+    base_address: usize,
+    offsets: &[usize],
+    bytes: &[u8],
+) -> Result<(usize, usize), String> {
+    let address = resolve_memory_chain_address(process_handle, base_address, offsets)?;
+    let bytes_written = write_memory_bytes(process_handle, address, bytes)?;
+    Ok((address, bytes_written))
 }
 
 pub fn world_to_screen(
@@ -448,4 +496,52 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
     // size.max(min_size);
 
     distance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_memory_chain_address, write_memory_bytes, write_memory_chain};
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_ALL_ACCESS},
+    };
+
+    #[test]
+    fn direct_address_does_not_require_pointer_read() {
+        let handle = HANDLE(std::ptr::null_mut());
+        let address = resolve_memory_chain_address(handle, 0x1000, &[0x24]).unwrap();
+        assert_eq!(address, 0x1024);
+    }
+
+    #[test]
+    fn empty_write_is_rejected_before_win32_call() {
+        let handle = HANDLE(std::ptr::null_mut());
+        let error = write_memory_bytes(handle, 0, &[]).unwrap_err();
+        assert_eq!(error, "写入数据不能为空");
+    }
+
+    #[test]
+    fn writes_direct_and_pointer_chain_memory_in_current_process() {
+        let mut direct_value = 0u32;
+        let direct_address = std::ptr::addr_of_mut!(direct_value) as usize;
+        let mut pointer_value = 0u32;
+        let pointer_storage = std::ptr::addr_of_mut!(pointer_value) as usize;
+        let pointer_storage_address = std::ptr::addr_of!(pointer_storage) as usize;
+
+        let process_handle = unsafe {
+            OpenProcess(PROCESS_ALL_ACCESS, false, GetCurrentProcessId()).unwrap()
+        };
+        let handle = HANDLE(process_handle.0);
+
+        write_memory_bytes(handle, direct_address, &0x11223344u32.to_le_bytes()).unwrap();
+        let (resolved_address, bytes_written) =
+            write_memory_chain(handle, pointer_storage_address, &[0, 0], &0x55667788u32.to_le_bytes())
+                .unwrap();
+        let _ = unsafe { CloseHandle(handle) };
+
+        assert_eq!(unsafe { std::ptr::read_volatile(std::ptr::addr_of!(direct_value)) }, 0x11223344);
+        assert_eq!(resolved_address, std::ptr::addr_of!(pointer_value) as usize);
+        assert_eq!(bytes_written, 4);
+        assert_eq!(unsafe { std::ptr::read_volatile(std::ptr::addr_of!(pointer_value)) }, 0x55667788);
+    }
 }

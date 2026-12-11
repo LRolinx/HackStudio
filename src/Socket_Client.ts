@@ -3,7 +3,7 @@ export class SocketClient {
 	ws?: WebSocket
 	onOpen?: () => void
 	onClose?: () => void
-	onMessage?: () => void
+	onMessage?: (event: MessageEvent) => void
 
 	constructor(url: string = 'ws://localhost:9001') {
 		this.uri = url
