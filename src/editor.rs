@@ -100,6 +100,7 @@ enum NodeField {
     ModuleName,
     ReadAddress,
     ReadOffsets,
+    ReadCount,
     WriteAddress,
     WriteOffsets,
     WriteValue,
@@ -392,6 +393,14 @@ impl Editor {
                 *offsets = text.trim().to_owned();
                 true
             }
+            (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => {
+                if let Ok(value) = text.trim().parse::<u32>() {
+                    *count = value.clamp(1, 16);
+                    true
+                } else {
+                    false
+                }
+            }
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 if let Some(value) = parse_u64(&text) {
                     *address = value;
@@ -544,6 +553,7 @@ impl Editor {
                 format!("0x{address:X}")
             }
             (NodeKind::ReadMemory { offsets, .. }, NodeField::ReadOffsets) => offsets.clone(),
+            (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => count.to_string(),
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 format!("0x{address:X}")
             }
@@ -596,6 +606,9 @@ impl Editor {
             return;
         };
         match (&mut node.kind, field) {
+            (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => {
+                *count = value.round().clamp(1.0, 16.0) as u32;
+            }
             (NodeKind::BoxOverlay { x, .. }, NodeField::BoxX) => {
                 *x = value.clamp(0.0, 100.0);
             }
@@ -673,6 +686,9 @@ impl Editor {
                 *alpha = value.clamp(0.0, 100.0);
             }
             _ => {}
+        }
+        if matches!(field, NodeField::ReadCount) {
+            self.sync_runtime_graph();
         }
     }
 
@@ -2397,6 +2413,7 @@ impl Editor {
                 offsets,
                 size: _,
                 value_type,
+                count: _,
             } => {
                 detail = detail
                     .child(parameter_row("地址", &format!("0x{address:X}"), zoom))
@@ -2581,11 +2598,32 @@ impl Editor {
                 offsets,
                 size: _,
                 value_type,
+                count,
             } => {
                 let live_bytes = self
                     .runtime
                     .as_ref()
                     .and_then(|runtime| runtime.read_bytes(node.id));
+                let sequence = (*count > 1).then(|| {
+                    let mut values = div().w_full().flex().flex_wrap().gap(px(3.0 * zoom));
+                    for index in 0..*count as usize {
+                        let value = live_bytes
+                            .as_deref()
+                            .map(|bytes| value_type.preview_at(bytes, index))
+                            .unwrap_or_else(|| "—".to_owned());
+                        values = values.child(
+                            div()
+                                .px(px(4.0 * zoom))
+                                .py(px(2.0 * zoom))
+                                .rounded(px(3.0))
+                                .bg(rgb(COLOR_BG))
+                                .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
+                                .text_color(rgb(COLOR_TEXT))
+                                .child(format!("#{index} {value}")),
+                        );
+                    }
+                    values.into_any_element()
+                });
                 detail = detail
                     .child(self.text_field_row(
                         node.id,
@@ -2601,18 +2639,31 @@ impl Editor {
                         offsets,
                         cx,
                     ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::ReadCount,
+                        "数量",
+                        *count as f32,
+                        1.0,
+                        16.0,
+                        &format!("{count} 个"),
+                        cx,
+                    ))
                     .child(self.read_value_type_grid(
                         node.id,
                         *value_type,
                         live_bytes.as_deref(),
                         cx,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .text_color(rgb(COLOR_MUTED))
-                            .child("句柄输入直读绝对地址；地址输入用于模块基址加偏移链"),
-                    );
+                    ));
+                if let Some(sequence) = sequence {
+                    detail = detail.child(sequence);
+                }
+                detail = detail.child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("句柄输入直读绝对地址；数量按当前类型读取连续值"),
+                );
             }
             NodeKind::WriteMemory {
                 address,
@@ -4249,6 +4300,7 @@ impl Editor {
                     offsets: "0x0".to_owned(),
                     size: 4,
                     value_type: ValueType::U32,
+                    count: 1,
                 },
             ),
             (

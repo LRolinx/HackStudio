@@ -1222,6 +1222,7 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
                 .and_then(Value::as_str)
                 .and_then(ValueType::parse)
                 .unwrap_or(ValueType::U32),
+            count: prop_u32(props, "count", 1).clamp(1, 16),
         },
         "write_memory" | "write" | "写入内存链" => NodeKind::WriteMemory {
             address: prop_u64(props, "address", 0),
@@ -1317,6 +1318,7 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             offsets,
             size,
             value_type,
+            count,
         } => {
             if props.get("address").is_some() {
                 *address = prop_u64(props, "address", *address);
@@ -1333,6 +1335,9 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
                 .and_then(ValueType::parse)
             {
                 *value_type = next;
+            }
+            if props.get("count").is_some() {
+                *count = prop_u32(props, "count", *count).clamp(1, 16);
             }
             Ok(())
         }

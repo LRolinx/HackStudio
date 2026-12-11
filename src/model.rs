@@ -115,6 +115,8 @@ pub enum NodeKind {
         offsets: String,
         size: u32,
         value_type: ValueType,
+        #[serde(default = "default_read_count")]
+        count: u32,
     },
     WriteMemory {
         address: u64,
@@ -180,6 +182,10 @@ pub enum NodeKind {
     },
 }
 
+fn default_read_count() -> u32 {
+    1
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValueType {
@@ -216,58 +222,62 @@ impl ValueType {
     }
 
     pub fn preview(self, bytes: &[u8]) -> String {
+        if self == Self::Bytes {
+            if bytes.is_empty() {
+                return "—".to_owned();
+            }
+            let mut text = bytes
+                .iter()
+                .take(4)
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if bytes.len() > 4 {
+                text.push('…');
+            }
+            return text;
+        }
+        self.preview_at(bytes, 0)
+    }
+
+    pub fn element_size(self) -> usize {
         match self {
-            Self::U8 => bytes
-                .first()
-                .map(u8::to_string)
-                .unwrap_or_else(|| "—".to_owned()),
-            Self::U16 => bytes
-                .get(..2)
-                .map(|raw| u16::from_le_bytes([raw[0], raw[1]]).to_string())
-                .unwrap_or_else(|| "—".to_owned()),
-            Self::U32 => bytes
-                .get(..4)
-                .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string())
-                .unwrap_or_else(|| "—".to_owned()),
-            Self::U64 => bytes
-                .get(..8)
-                .map(|raw| {
-                    u64::from_le_bytes([
-                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                    ])
-                    .to_string()
-                })
-                .unwrap_or_else(|| "—".to_owned()),
-            Self::F32 => bytes
-                .get(..4)
-                .map(|raw| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64)
-                .filter(|value| value.is_finite())
-                .map(format_preview_number)
-                .unwrap_or_else(|| "—".to_owned()),
-            Self::F64 => bytes
-                .get(..8)
-                .map(|raw| {
-                    f64::from_le_bytes([
-                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                    ])
-                })
-                .filter(|value| value.is_finite())
-                .map(format_preview_number)
-                .unwrap_or_else(|| "—".to_owned()),
-            Self::Bytes => {
-                if bytes.is_empty() {
-                    return "—".to_owned();
-                }
-                let mut text = bytes
-                    .iter()
-                    .take(4)
-                    .map(|byte| format!("{byte:02X}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if bytes.len() > 4 {
-                    text.push('…');
-                }
-                text
+            Self::U8 | Self::Bytes => 1,
+            Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+            Self::U64 | Self::F64 => 8,
+        }
+    }
+
+    pub fn preview_at(self, bytes: &[u8], index: usize) -> String {
+        let size = self.element_size();
+        let start = index.saturating_mul(size);
+        let Some(bytes) = bytes.get(start..start.saturating_add(size)) else {
+            return "—".to_owned();
+        };
+        match self {
+            Self::U8 | Self::Bytes => bytes[0].to_string(),
+            Self::U16 => u16::from_le_bytes([bytes[0], bytes[1]]).to_string(),
+            Self::U32 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).to_string(),
+            Self::U64 => u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+            .to_string(),
+            Self::F32 => {
+                let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64;
+                value
+                    .is_finite()
+                    .then(|| format_preview_number(value))
+                    .unwrap_or_else(|| "—".to_owned())
+            }
+            Self::F64 => {
+                let value = f64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                value
+                    .is_finite()
+                    .then(|| format_preview_number(value))
+                    .unwrap_or_else(|| "—".to_owned())
             }
         }
     }
@@ -406,6 +416,7 @@ impl NodeKind {
                 offsets,
                 size,
                 value_type,
+                count: _,
             } => Some(format!(
                 "0x{address:X} ; {offsets} ; {size} ; {}",
                 value_type.label()
@@ -528,6 +539,7 @@ impl NodeKind {
                 offsets,
                 size,
                 value_type,
+                count: _,
             } => format!(
                 "0x{address:X}  [{offsets}]  {size}B  {}",
                 value_type.label()
@@ -613,6 +625,7 @@ impl NodeKind {
                 offsets,
                 size,
                 value_type,
+                count: _,
             } => {
                 let parts = split_property(text, 4);
                 let Some(parts) = parts else {
@@ -996,6 +1009,7 @@ impl Graph {
                         offsets: "0x164, 0x220".to_owned(),
                         size: 12,
                         value_type: ValueType::F32,
+                        count: 1,
                     },
                     x: 960.0,
                     y: 145.0,
@@ -1165,7 +1179,14 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         NodeKind::Loop => 160.0,
         NodeKind::Comment { .. } => 180.0,
         NodeKind::Process { .. } | NodeKind::Module { .. } => 200.0,
-        NodeKind::ReadMemory { .. } | NodeKind::WriteMemory { .. } => 280.0,
+        NodeKind::ReadMemory { count, .. } => {
+            if *count <= 4 {
+                360.0
+            } else {
+                420.0
+            }
+        }
+        NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
         NodeKind::Crosshair { .. } => 230.0,
         NodeKind::FillRect { .. } => 300.0,
@@ -1202,6 +1223,7 @@ mod tests {
             offsets: "0".to_owned(),
             size: 4,
             value_type: ValueType::U32,
+            count: 1,
         };
         assert_eq!(read.inputs()[1].kind, PortKind::Process);
         assert_eq!(read.inputs()[2].kind, PortKind::Base);
@@ -1226,6 +1248,7 @@ mod tests {
                 offsets: "0".to_owned(),
                 size: 4,
                 value_type: ValueType::U32,
+                count: 1,
             },
             0.0,
             0.0,
@@ -1261,6 +1284,34 @@ mod tests {
         assert_eq!(ValueType::U64.preview(&integers), "8589934593");
         assert_eq!(ValueType::Bytes.preview(&integers), "01 00 00 00…");
         assert_eq!(ValueType::F64.preview(&[0, 0]), "—");
+    }
+
+    #[test]
+    fn value_type_previews_contiguous_elements() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.extend_from_slice(&2.5f32.to_le_bytes());
+        assert_eq!(ValueType::F32.preview_at(&bytes, 0), "1");
+        assert_eq!(ValueType::F32.preview_at(&bytes, 1), "2.5");
+        assert_eq!(ValueType::F32.preview_at(&bytes, 2), "—");
+    }
+
+    #[test]
+    fn legacy_read_node_defaults_to_one_value() {
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "kind": {
+                "type": "read_memory",
+                "address": 4096,
+                "offsets": "0",
+                "size": 4,
+                "value_type": "u32"
+            },
+            "x": 0.0,
+            "y": 0.0
+        }))
+        .unwrap();
+        assert!(matches!(node.kind, NodeKind::ReadMemory { count: 1, .. }));
     }
 
     #[test]

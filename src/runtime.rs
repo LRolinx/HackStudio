@@ -418,16 +418,23 @@ impl RuntimeEvaluator<'_> {
                 address,
                 offsets,
                 size,
-                ..
+                value_type,
+                count,
             } => {
                 let (handle, base) = self.memory_context(id)?;
                 let offsets = parse_offsets(&offsets)?;
                 let address = usize::try_from(address).map_err(|_| "地址超出当前架构范围")?;
+                let count = count.max(1) as usize;
+                let read_size = value_type
+                    .element_size()
+                    .saturating_mul(count)
+                    .max(size as usize)
+                    .max(READ_BUFFER_BYTES);
                 let (_, bytes) = hack::read_memory_chain_bytes(
                     HANDLE(handle as *mut _),
                     base,
                     &combine_offsets(address, &offsets),
-                    Some((size as usize).max(READ_BUFFER_BYTES)),
+                    Some(read_size),
                 )?;
                 self.reads.insert(id, bytes.clone());
                 Some(RuntimeValue::Bytes(bytes))
