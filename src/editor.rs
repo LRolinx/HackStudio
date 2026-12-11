@@ -815,7 +815,7 @@ impl Editor {
             node.kind
                 .outputs()
                 .into_iter()
-                .find(|port| port.name == output)
+                .find(|port| port.name.as_ref() == output)
         }) else {
             return;
         };
@@ -823,7 +823,7 @@ impl Editor {
             node.kind
                 .inputs()
                 .into_iter()
-                .find(|port| port.name == target.1)
+                .find(|port| port.name.as_ref() == target.1)
         }) else {
             return;
         };
@@ -857,7 +857,7 @@ impl Editor {
             .kind
             .outputs()
             .into_iter()
-            .find(|port| port.name == output)?
+            .find(|port| port.name.as_ref() == output)?
             .kind;
         let mut best = None;
         let mut best_distance = PORT_HIT_RADIUS * PORT_HIT_RADIUS;
@@ -870,7 +870,7 @@ impl Editor {
                 let distance = (self.pointer.0 - x).powi(2) + (self.pointer.1 - y).powi(2);
                 if distance < best_distance {
                     best_distance = distance;
-                    best = Some((node.id, port.name.to_owned()));
+                    best = Some((node.id, port.name.to_string()));
                 }
             }
         }
@@ -899,12 +899,12 @@ impl Editor {
                     .kind
                     .outputs()
                     .iter()
-                    .position(|port| port.name == edge.output)?;
+                    .position(|port| port.name.as_ref() == edge.output)?;
                 let input_index = to
                     .kind
                     .inputs()
                     .iter()
-                    .position(|port| port.name == edge.input)?;
+                    .position(|port| port.name.as_ref() == edge.input)?;
                 let start = self.port_screen_position(from, output_index, true);
                 let end = self.port_screen_position(to, input_index, false);
                 let (control_a, control_b) = canvas_core::wire_controls(start, end);
@@ -1536,7 +1536,7 @@ impl Editor {
                 .kind
                 .outputs()
                 .iter()
-                .position(|port| port.name == output)?;
+                .position(|port| port.name.as_ref() == output)?;
             Some(self.port_screen_position(node, index, true))
         });
         let pending_end = self
@@ -1547,7 +1547,7 @@ impl Editor {
                     .kind
                     .inputs()
                     .iter()
-                    .position(|port| port.name == input)?;
+                    .position(|port| port.name.as_ref() == input)?;
                 Some(self.port_screen_position(node, index, false))
             })
             .unwrap_or(self.pointer);
@@ -1914,7 +1914,7 @@ impl Editor {
                         node.kind
                             .outputs()
                             .into_iter()
-                            .find(|port| port.name == output)
+                            .find(|port| port.name.as_ref() == output)
                     })
                     .map(|port| port.kind)
             });
@@ -2001,12 +2001,12 @@ impl Editor {
                 + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
             let target = connection_target
                 .as_ref()
-                .is_some_and(|target| target.0 == id && target.1 == port.name);
+                .is_some_and(|target| target.0 == id && target.1 == port.name.as_ref());
             let compatible = pending_type.is_some_and(|kind| port.kind.accepts(kind));
             let incompatible = pending_type.is_some() && !compatible;
             let dot_size = (12.0 * zoom).clamp(8.0, 14.0);
             let hit_size = 32.0;
-            let input_name = port.name.to_owned();
+            let input_name = port.name.to_string();
             card = card.child(
                 div()
                     .id(format!("node-input-{id}-{}", port.name))
@@ -2072,13 +2072,13 @@ impl Editor {
             let y = NODE_HEADER_HEIGHT
                 + NODE_DIVIDER_HEIGHT
                 + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
-            let output = port.name;
+            let output = port.name.clone();
             let dot_size = (12.0 * zoom).clamp(8.0, 14.0);
             let outer_size = dot_size + 4.0;
             let is_pending = self
                 .pending_connection
                 .as_ref()
-                .is_some_and(|(source, pending)| *source == id && pending == output);
+                .is_some_and(|(source, pending)| *source == id && pending == output.as_ref());
             card =
                 card.child(
                     div()
@@ -2105,7 +2105,7 @@ impl Editor {
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 this.pointer = canvas_position(event);
-                                this.pending_connection = Some((id, output.to_owned()));
+                                this.pending_connection = Some((id, output.to_string()));
                                 this.status = format!("连接 {}", port.label);
                                 cx.stop_propagation();
                                 cx.notify();
@@ -2161,7 +2161,7 @@ impl Editor {
                         node.kind
                             .outputs()
                             .into_iter()
-                            .find(|port| port.name == output)
+                            .find(|port| port.name.as_ref() == output)
                     })
                     .map(|port| port.kind)
             });
@@ -2247,10 +2247,10 @@ impl Editor {
                 + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
             let target = connection_target
                 .as_ref()
-                .is_some_and(|target| target.0 == id && target.1 == port.name);
+                .is_some_and(|target| target.0 == id && target.1 == port.name.as_ref());
             let compatible = pending_type.is_some_and(|kind| port.kind.accepts(kind));
             let incompatible = pending_type.is_some() && !compatible;
-            let input_name = port.name.to_owned();
+            let input_name = port.name.to_string();
             card = card.child(
                 div()
                     .absolute()
@@ -2286,11 +2286,11 @@ impl Editor {
             let y = NODE_HEADER_HEIGHT
                 + NODE_DIVIDER_HEIGHT
                 + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
-            let output = port.name;
+            let output = port.name.clone();
             let is_pending = self
                 .pending_connection
                 .as_ref()
-                .is_some_and(|(source, pending)| *source == id && pending == output);
+                .is_some_and(|(source, pending)| *source == id && pending == output.as_ref());
             card = card.child(
                 div()
                     .absolute()
@@ -2308,7 +2308,7 @@ impl Editor {
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             this.pointer = canvas_position(event);
-                            this.pending_connection = Some((id, output.to_owned()));
+                            this.pending_connection = Some((id, output.to_string()));
                             this.status = format!("连接 {}", port.label);
                             cx.stop_propagation();
                             cx.notify();
@@ -2553,28 +2553,33 @@ impl Editor {
                 );
             }
             NodeKind::Loop { outputs } => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child(format!("循环控制节点 · {outputs} 个兼容输出")),
+                );
+            }
+            NodeKind::LoopDispatch { outputs } => {
                 detail = detail
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(rgb(COLOR_MUTED))
-                            .child("多个输出按连接节点的上下位置依次执行"),
+                            .child("按输出 1、2、3…从上到下依次执行"),
                     )
                     .child(
                         button(
-                            format!("loop-add-output-{}", node.id),
-                            format!("添加循环输出 · {outputs}/8"),
+                            format!("loop-dispatch-add-{}", node.id),
+                            format!("添加输出 · {outputs}"),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.add_loop_output(detail_node_id, cx);
+                            this.add_loop_dispatch_output(detail_node_id, cx);
                             cx.stop_propagation();
                         })),
                     );
             }
-            NodeKind::Process {
-                name,
-                handle_outputs,
-            } => {
+            NodeKind::Process { name, .. } => {
                 detail = detail
                     .child(self.text_field_row(node.id, NodeField::ProcessName, "进程名", name, cx))
                     .child(
@@ -2585,20 +2590,29 @@ impl Editor {
                         ),
                     )
                     .child(
-                        button(
-                            format!("process-add-handle-{}", node.id),
-                            format!("添加句柄输出 · {handle_outputs}/8"),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.add_process_handle_output(detail_node_id, cx);
-                            cx.stop_propagation();
-                        })),
-                    )
-                    .child(
                         div()
                             .text_size(px(10.0))
                             .text_color(rgb(COLOR_MUTED))
                             .child("查找进程并输出句柄"),
+                    );
+            }
+            NodeKind::HandleDispatch { outputs } => {
+                detail = detail
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("把输入句柄分发到多个句柄输出"),
+                    )
+                    .child(
+                        button(
+                            format!("handle-dispatch-add-{}", node.id),
+                            format!("添加句柄 · {outputs}"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_handle_dispatch_output(detail_node_id, cx);
+                            cx.stop_propagation();
+                        })),
                     );
             }
             NodeKind::Module { module } => {
@@ -3628,37 +3642,29 @@ impl Editor {
         cx.notify();
     }
 
-    fn add_loop_output(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn add_loop_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(node) = self.graph.node_mut(id) else {
             return;
         };
-        let NodeKind::Loop { outputs } = &mut node.kind else {
+        let NodeKind::LoopDispatch { outputs } = &mut node.kind else {
             return;
         };
-        if *outputs >= 8 {
-            self.status = "循环节点最多支持 8 个输出".to_owned();
-        } else {
-            *outputs += 1;
-            self.status = format!("循环输出已增加到 {}", *outputs);
-            self.sync_runtime_graph();
-        }
+        *outputs = outputs.saturating_add(1);
+        self.status = format!("循环分发输出已增加到 {}", *outputs);
+        self.sync_runtime_graph();
         cx.notify();
     }
 
-    fn add_process_handle_output(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn add_handle_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(node) = self.graph.node_mut(id) else {
             return;
         };
-        let NodeKind::Process { handle_outputs, .. } = &mut node.kind else {
+        let NodeKind::HandleDispatch { outputs } = &mut node.kind else {
             return;
         };
-        if *handle_outputs >= 8 {
-            self.status = "进程节点最多支持 8 个句柄输出".to_owned();
-        } else {
-            *handle_outputs += 1;
-            self.status = format!("句柄输出已增加到 {}", *handle_outputs);
-            self.sync_runtime_graph();
-        }
+        *outputs = outputs.saturating_add(1);
+        self.status = format!("句柄分发输出已增加到 {}", *outputs);
+        self.sync_runtime_graph();
         cx.notify();
     }
 
@@ -4460,7 +4466,13 @@ impl Editor {
     fn node_menu_catalog() -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
         vec![
             ("流程", "start", "开始", NodeKind::Start),
-            ("流程", "loop", "循环", NodeKind::Loop { outputs: 4 }),
+            ("流程", "loop", "循环", NodeKind::Loop { outputs: 1 }),
+            (
+                "流程",
+                "loop_dispatch",
+                "循环分发",
+                NodeKind::LoopDispatch { outputs: 2 },
+            ),
             (
                 "进程与模块",
                 "process",
@@ -4469,6 +4481,12 @@ impl Editor {
                     name: "cstrike_win64.exe".to_owned(),
                     handle_outputs: 1,
                 },
+            ),
+            (
+                "进程与模块",
+                "handle_dispatch",
+                "句柄分发",
+                NodeKind::HandleDispatch { outputs: 2 },
             ),
             (
                 "进程与模块",
@@ -6158,14 +6176,14 @@ fn prepare_edges(
                 .kind
                 .outputs()
                 .iter()
-                .position(|port| port.name == edge.output)?;
-            let output = from.kind.outputs()[output_index];
+                .position(|port| port.name.as_ref() == edge.output)?;
+            let output = from.kind.outputs()[output_index].clone();
             let input_index = to
                 .kind
                 .inputs()
                 .iter()
-                .position(|port| port.name == edge.input)?;
-            let input = to.kind.inputs()[input_index];
+                .position(|port| port.name.as_ref() == edge.input)?;
+            let input = to.kind.inputs()[input_index].clone();
             let y_from = NODE_HEADER_HEIGHT
                 + NODE_DIVIDER_HEIGHT
                 + NODE_PORT_ROW_HEIGHT * (output_index as f32 + 0.5);

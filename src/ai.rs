@@ -703,7 +703,10 @@ pub fn build_system_prompt(settings: &AiSettings, graph: &Graph, selected: Optio
 pub const NODE_SCHEMA_PROMPT: &str = "\
 可用节点类型（kind）与 props：\n\
 - start：开始节点，无 props。\n\
+- loop：持续循环控制节点，无 props。输入 flow；输出 next，不放多个分支。\n\
+- loop_dispatch：循环分发 {\"outputs\":4}。输入 flow；按输出 1、2、3…依次执行各分支。\n\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
+- handle_dispatch：句柄分发 {\"outputs\":4}。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
@@ -718,7 +721,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - image：绘制图片 {\"x\":40,\"y\":20,\"width\":20,\"height\":20,\"path\":\"C:\\\\img\\\\logo.png\",\"alpha\":100}。输入 flow。\n\
 - crosshair：绘制准星 {\"size\":18,\"color\":\"#59C98E\"}。输入 flow。\n\
 - comment：画布注释 {\"text\":\"说明文字\"}，不参与运行。\n\
-端口：flow 输入名为 flow，流程输出名为 next；process 输入/输出都叫 process；基址输入叫 base、输出叫 base；数值输入叫 value、输出叫 value。\n";
+端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。基址输入/输出都叫 base；数值输入/输出都叫 value。\n";
 
 /// AI 指令应用到流程图后的结果。
 #[derive(Debug, Default)]
@@ -805,7 +808,7 @@ pub fn apply_actions_to_graph(graph: &mut Graph, actions: &[AiAction]) -> Applie
                         node.kind
                             .outputs()
                             .into_iter()
-                            .find(|port| port.name == output.as_str())
+                            .find(|port| port.name.as_ref() == output.as_str())
                     })
                     .is_some();
                 let input_ok = graph
@@ -814,7 +817,7 @@ pub fn apply_actions_to_graph(graph: &mut Graph, actions: &[AiAction]) -> Applie
                         node.kind
                             .inputs()
                             .into_iter()
-                            .find(|port| port.name == input.as_str())
+                            .find(|port| port.name.as_ref() == input.as_str())
                     })
                     .is_some();
                 if !output_ok || !input_ok {
@@ -1209,9 +1212,15 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
         "loop" | "循环" => NodeKind::Loop {
             outputs: prop_u32(props, "outputs", 4).clamp(1, 8),
         },
+        "loop_dispatch" | "循环分发" => NodeKind::LoopDispatch {
+            outputs: prop_u32(props, "outputs", 2).max(1),
+        },
         "process" | "查找进程" | "进程" => NodeKind::Process {
             name: prop_string(props, "name", "game.exe"),
             handle_outputs: prop_u32(props, "handle_outputs", 1).clamp(1, 8),
+        },
+        "handle_dispatch" | "句柄分发" => NodeKind::HandleDispatch {
+            outputs: prop_u32(props, "outputs", 2).max(1),
         },
         "module" | "模块" | "获取模块" => NodeKind::Module {
             module: prop_string(props, "module", "server.dll"),
@@ -1307,6 +1316,12 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
         NodeKind::Loop { outputs } => {
             if props.get("outputs").is_some() {
                 *outputs = prop_u32(props, "outputs", *outputs).clamp(1, 8);
+            }
+            Ok(())
+        }
+        NodeKind::LoopDispatch { outputs } | NodeKind::HandleDispatch { outputs } => {
+            if props.get("outputs").is_some() {
+                *outputs = prop_u32(props, "outputs", *outputs).max(1);
             }
             Ok(())
         }

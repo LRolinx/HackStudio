@@ -275,14 +275,14 @@ fn flow_targets(graph: &Graph, node_id: u64) -> Vec<u64> {
             edge.from == node_id
                 && edge.input == "flow"
                 && outputs.iter().any(|port| {
-                    port.name == edge.output && port.kind == crate::model::PortKind::Flow
+                    port.name.as_ref() == edge.output && port.kind == crate::model::PortKind::Flow
                 })
         })
         .filter_map(|edge| {
             outputs
                 .iter()
                 .position(|port| {
-                    port.name == edge.output && port.kind == crate::model::PortKind::Flow
+                    port.name.as_ref() == edge.output && port.kind == crate::model::PortKind::Flow
                 })
                 .map(|output_index| (output_index, edge.to))
         })
@@ -396,10 +396,14 @@ impl RuntimeEvaluator<'_> {
             let Some(node) = self.graph.node(*id) else {
                 continue;
             };
-            let is_control_flow = matches!(node.kind, NodeKind::Start | NodeKind::Loop { .. });
+            let is_control_flow = matches!(
+                node.kind,
+                NodeKind::Start | NodeKind::Loop { .. } | NodeKind::LoopDispatch { .. }
+            );
             let is_action = matches!(
                 node.kind,
                 NodeKind::Process { .. }
+                    | NodeKind::HandleDispatch { .. }
                     | NodeKind::Module { .. }
                     | NodeKind::ReadMemory { .. }
                     | NodeKind::WriteMemory { .. }
@@ -445,7 +449,10 @@ impl RuntimeEvaluator<'_> {
             .cloned()
             .ok_or_else(|| format!("节点 {id} 不存在"))?;
         let result = match node.kind {
-            NodeKind::Start | NodeKind::Loop { .. } | NodeKind::Comment { .. } => None,
+            NodeKind::Start
+            | NodeKind::Loop { .. }
+            | NodeKind::LoopDispatch { .. }
+            | NodeKind::Comment { .. } => None,
             NodeKind::Process { name, .. } => {
                 let (pid, handle) = if let Some(cached) = self.cache.processes.get(&name) {
                     *cached
@@ -458,6 +465,13 @@ impl RuntimeEvaluator<'_> {
                     (pid, handle)
                 };
                 Some(RuntimeValue::Process { pid, handle })
+            }
+            NodeKind::HandleDispatch { .. } => {
+                let handle_id = self.input_source(id, "handle")?;
+                let Some(value @ RuntimeValue::Process { .. }) = self.eval(handle_id)? else {
+                    return Err(format!("节点 {id} 的句柄输入无效"));
+                };
+                Some(value)
             }
             NodeKind::Module { module } => {
                 let process_id = self.input_source(id, "process")?;
@@ -972,6 +986,97 @@ mod tests {
 
         let plan = execution_plan(&graph);
         assert_eq!(plan.suffix, vec![bottom, top]);
+    }
+
+    #[test]
+    fn loop_dispatch_outputs_execute_in_port_order() {
+        let mut graph = Graph::new();
+        let dispatch = graph.add_node(NodeKind::LoopDispatch { outputs: 3 }, 0.0, 100.0);
+        let third = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            100.0,
+        );
+        let first = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            400.0,
+        );
+        let second = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            200.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: dispatch,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: dispatch,
+            output: "next_3".to_owned(),
+            to: third,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: dispatch,
+            output: "next".to_owned(),
+            to: first,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: dispatch,
+            output: "next_2".to_owned(),
+            to: second,
+            input: "flow".to_owned(),
+        });
+
+        let plan = execution_plan(&graph);
+        assert_eq!(plan.prefix, vec![1, dispatch, first, second, third]);
+    }
+
+    #[test]
+    fn handle_dispatch_passes_the_same_process_handle() {
+        let mut graph = Graph::new();
+        let process = graph.add_node(
+            NodeKind::Process {
+                name: "game.exe".to_owned(),
+                handle_outputs: 1,
+            },
+            0.0,
+            0.0,
+        );
+        let dispatch = graph.add_node(NodeKind::HandleDispatch { outputs: 12 }, 0.0, 100.0);
+        graph.edges.push(crate::model::Edge {
+            from: process,
+            output: "process".to_owned(),
+            to: dispatch,
+            input: "handle".to_owned(),
+        });
+        let mut cache = RuntimeCache {
+            processes: HashMap::from([("game.exe".to_owned(), (321, 0x456))]),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+
+        let value = evaluator.eval(dispatch).unwrap();
+        assert!(matches!(
+            value,
+            Some(RuntimeValue::Process {
+                pid: 321,
+                handle: 0x456
+            })
+        ));
     }
 
     fn evaluator_for<'a>(graph: &'a Graph, cache: &'a mut RuntimeCache) -> RuntimeEvaluator<'a> {

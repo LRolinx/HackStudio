@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub const GRAPH_FORMAT_VERSION: u32 = 1;
@@ -46,135 +47,135 @@ impl PortKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
-    pub name: &'static str,
+    pub name: Cow<'static, str>,
     pub label: &'static str,
     pub kind: PortKind,
 }
 
 const FLOW_IN: Port = Port {
-    name: "flow",
+    name: Cow::Borrowed("flow"),
     label: "执行",
     kind: PortKind::Flow,
 };
 const FLOW_OUT: Port = Port {
-    name: "next",
+    name: Cow::Borrowed("next"),
     label: "下一步",
     kind: PortKind::Flow,
 };
 const LOOP_OUTPUTS: [Port; 8] = [
     Port {
-        name: "next",
+        name: Cow::Borrowed("next"),
         label: "输出 1",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_2",
+        name: Cow::Borrowed("next_2"),
         label: "输出 2",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_3",
+        name: Cow::Borrowed("next_3"),
         label: "输出 3",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_4",
+        name: Cow::Borrowed("next_4"),
         label: "输出 4",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_5",
+        name: Cow::Borrowed("next_5"),
         label: "输出 5",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_6",
+        name: Cow::Borrowed("next_6"),
         label: "输出 6",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_7",
+        name: Cow::Borrowed("next_7"),
         label: "输出 7",
         kind: PortKind::Flow,
     },
     Port {
-        name: "next_8",
+        name: Cow::Borrowed("next_8"),
         label: "输出 8",
         kind: PortKind::Flow,
     },
 ];
 const PROCESS_IN: Port = Port {
-    name: "process",
+    name: Cow::Borrowed("process"),
     label: "进程",
     kind: PortKind::Process,
 };
 const HANDLE_IN: Port = Port {
-    name: "handle",
+    name: Cow::Borrowed("handle"),
     label: "句柄",
     kind: PortKind::Process,
 };
 const PROCESS_OUT: Port = Port {
-    name: "process",
+    name: Cow::Borrowed("process"),
     label: "句柄",
     kind: PortKind::Process,
 };
 const PROCESS_OUTPUTS: [Port; 8] = [
     PROCESS_OUT,
     Port {
-        name: "process_2",
+        name: Cow::Borrowed("process_2"),
         label: "句柄 2",
         kind: PortKind::Process,
     },
     Port {
-        name: "process_3",
+        name: Cow::Borrowed("process_3"),
         label: "句柄 3",
         kind: PortKind::Process,
     },
     Port {
-        name: "process_4",
+        name: Cow::Borrowed("process_4"),
         label: "句柄 4",
         kind: PortKind::Process,
     },
     Port {
-        name: "process_5",
+        name: Cow::Borrowed("process_5"),
         label: "句柄 5",
         kind: PortKind::Process,
     },
     Port {
-        name: "process_6",
+        name: Cow::Borrowed("process_6"),
         label: "句柄 6",
         kind: PortKind::Process,
     },
     Port {
-        name: "process_7",
+        name: Cow::Borrowed("process_7"),
         label: "句柄 7",
         kind: PortKind::Process,
     },
     Port {
-        name: "process_8",
+        name: Cow::Borrowed("process_8"),
         label: "句柄 8",
         kind: PortKind::Process,
     },
 ];
 const BASE_IN: Port = Port {
-    name: "base",
+    name: Cow::Borrowed("base"),
     label: "地址",
     kind: PortKind::Base,
 };
 const BASE_OUT: Port = Port {
-    name: "base",
+    name: Cow::Borrowed("base"),
     label: "模块地址",
     kind: PortKind::Base,
 };
 const VALUE_IN: Port = Port {
-    name: "value",
+    name: Cow::Borrowed("value"),
     label: "数值",
     kind: PortKind::Value,
 };
 const VALUE_OUT: Port = Port {
-    name: "value",
+    name: Cow::Borrowed("value"),
     label: "读取结果",
     kind: PortKind::Value,
 };
@@ -187,10 +188,18 @@ pub enum NodeKind {
         #[serde(default = "default_output_count")]
         outputs: u32,
     },
+    LoopDispatch {
+        #[serde(default = "default_dispatch_outputs")]
+        outputs: u32,
+    },
     Process {
         name: String,
         #[serde(default = "default_output_count")]
         handle_outputs: u32,
+    },
+    HandleDispatch {
+        #[serde(default = "default_dispatch_outputs")]
+        outputs: u32,
     },
     Module {
         module: String,
@@ -273,6 +282,38 @@ fn default_read_count() -> u32 {
 
 fn default_output_count() -> u32 {
     1
+}
+
+fn default_dispatch_outputs() -> u32 {
+    2
+}
+
+fn generated_flow_outputs(count: u32) -> Vec<Port> {
+    (1..=count.max(1))
+        .map(|index| Port {
+            name: if index == 1 {
+                Cow::Borrowed("next")
+            } else {
+                Cow::Owned(format!("next_{index}"))
+            },
+            label: "输出",
+            kind: PortKind::Flow,
+        })
+        .collect()
+}
+
+fn generated_handle_outputs(count: u32) -> Vec<Port> {
+    (1..=count.max(1))
+        .map(|index| Port {
+            name: if index == 1 {
+                Cow::Borrowed("process")
+            } else {
+                Cow::Owned(format!("process_{index}"))
+            },
+            label: "句柄",
+            kind: PortKind::Process,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,7 +450,9 @@ impl NodeKind {
         match self {
             Self::Start => "开始",
             Self::Loop { .. } => "循环",
+            Self::LoopDispatch { .. } => "循环分发",
             Self::Process { .. } => "查找进程",
+            Self::HandleDispatch { .. } => "句柄分发",
             Self::Module { .. } => "获取模块",
             Self::ReadMemory { .. } => "读取内存链",
             Self::WriteMemory { .. } => "写入内存链",
@@ -429,7 +472,9 @@ impl NodeKind {
         match self {
             Self::Start => 0x59C98E,
             Self::Loop { .. } => 0x52D6A3,
+            Self::LoopDispatch { .. } => 0x38BDF8,
             Self::Process { .. } | Self::Module { .. } => 0x6DA9F8,
+            Self::HandleDispatch { .. } => 0xF59E0B,
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WriteMemory { .. } => 0xE08EB5,
             Self::BoxOverlay { .. } | Self::FillRect { .. } => 0xE8C46A,
@@ -446,8 +491,9 @@ impl NodeKind {
     pub fn inputs(&self) -> Vec<Port> {
         match self {
             Self::Start | Self::Comment { .. } => Vec::new(),
-            Self::Loop { .. } => vec![FLOW_IN],
+            Self::Loop { .. } | Self::LoopDispatch { .. } => vec![FLOW_IN],
             Self::Process { .. } => vec![FLOW_IN],
+            Self::HandleDispatch { .. } => vec![HANDLE_IN],
             Self::Module { .. } => vec![FLOW_IN, PROCESS_IN],
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => {
                 vec![FLOW_IN, HANDLE_IN, BASE_IN]
@@ -467,12 +513,14 @@ impl NodeKind {
         match self {
             Self::Start => vec![FLOW_OUT],
             Self::Loop { outputs } => LOOP_OUTPUTS[..(*outputs).clamp(1, 8) as usize].to_vec(),
+            Self::LoopDispatch { outputs } => generated_flow_outputs(*outputs),
             Self::Process { handle_outputs, .. } => {
                 let count = (*handle_outputs).clamp(1, 8) as usize;
                 let mut outputs = vec![FLOW_OUT];
                 outputs.extend_from_slice(&PROCESS_OUTPUTS[..count]);
                 outputs
             }
+            Self::HandleDispatch { outputs } => generated_handle_outputs(*outputs),
             Self::Module { .. } => vec![FLOW_OUT, BASE_OUT],
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
@@ -503,7 +551,10 @@ impl NodeKind {
 
     pub fn property_text(&self) -> Option<String> {
         match self {
-            Self::Start | Self::Loop { .. } => None,
+            Self::Start
+            | Self::Loop { .. }
+            | Self::LoopDispatch { .. }
+            | Self::HandleDispatch { .. } => None,
             Self::Process { name, .. } => Some(name.clone()),
             Self::Module { module } => Some(module.clone()),
             Self::ReadMemory {
@@ -606,7 +657,9 @@ impl NodeKind {
         match self {
             Self::Start => "流程入口",
             Self::Loop { .. } => "持续循环执行后续节点",
+            Self::LoopDispatch { .. } => "依次连接多个执行输出",
             Self::Process { .. } => "进程名，例如 cstrike_win64.exe",
+            Self::HandleDispatch { .. } => "把输入句柄分发到多个输出",
             Self::Module { .. } => "模块名，例如 server.dll",
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
@@ -627,7 +680,9 @@ impl NodeKind {
         match self {
             Self::Start => "流程入口".to_owned(),
             Self::Loop { outputs } => format!("持续循环 · {outputs} 个输出"),
+            Self::LoopDispatch { outputs } => format!("循环分发 · {outputs} 个输出"),
             Self::Process { name, .. } => name.clone(),
+            Self::HandleDispatch { outputs } => format!("句柄分发 · {outputs} 个输出"),
             Self::Module { module } => module.clone(),
             Self::ReadMemory {
                 address,
@@ -706,7 +761,10 @@ impl NodeKind {
     #[allow(dead_code)]
     pub fn apply_property(&mut self, text: &str) -> bool {
         match self {
-            Self::Start | Self::Loop { .. } => false,
+            Self::Start
+            | Self::Loop { .. }
+            | Self::LoopDispatch { .. }
+            | Self::HandleDispatch { .. } => false,
             Self::Process {
                 name,
                 handle_outputs,
@@ -1249,13 +1307,13 @@ impl Graph {
                 .kind
                 .outputs()
                 .into_iter()
-                .find(|port| port.name == edge.output)
+                .find(|port| port.name.as_ref() == edge.output)
                 .ok_or_else(|| format!("节点 {} 没有输出端口 {}", edge.from, edge.output))?;
             let input = to
                 .kind
                 .inputs()
                 .into_iter()
-                .find(|port| port.name == edge.input)
+                .find(|port| port.name.as_ref() == edge.input)
                 .ok_or_else(|| format!("节点 {} 没有输入端口 {}", edge.to, edge.input))?;
             if !input.kind.accepts(output.kind) {
                 return Err(format!(
@@ -1277,6 +1335,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
         NodeKind::Start => 132.0,
         NodeKind::Loop { .. } => 160.0,
+        NodeKind::LoopDispatch { .. } | NodeKind::HandleDispatch { .. } => 180.0,
         NodeKind::Comment { .. } => 180.0,
         NodeKind::Process { .. } | NodeKind::Module { .. } => 200.0,
         NodeKind::ReadMemory { count, .. } => {
@@ -1369,7 +1428,11 @@ mod tests {
         assert_eq!(node.inputs(), vec![FLOW_IN]);
         assert_eq!(
             node.outputs(),
-            vec![LOOP_OUTPUTS[0], LOOP_OUTPUTS[1], LOOP_OUTPUTS[2]]
+            vec![
+                LOOP_OUTPUTS[0].clone(),
+                LOOP_OUTPUTS[1].clone(),
+                LOOP_OUTPUTS[2].clone()
+            ]
         );
         assert_eq!(node_base_height(&node), 160.0);
     }
@@ -1386,6 +1449,27 @@ mod tests {
         assert_eq!(outputs[1].name, "process");
         assert_eq!(outputs[2].name, "process_2");
         assert_eq!(outputs[3].name, "process_3");
+    }
+
+    #[test]
+    fn dispatch_nodes_support_unbounded_ordered_outputs() {
+        let loop_dispatch = NodeKind::LoopDispatch { outputs: 12 };
+        let flow_outputs = loop_dispatch.outputs();
+        assert_eq!(flow_outputs.len(), 12);
+        assert_eq!(flow_outputs[0].name, "next");
+        assert_eq!(flow_outputs[11].name, "next_12");
+        assert!(flow_outputs.iter().all(|port| port.kind == PortKind::Flow));
+
+        let handle_dispatch = NodeKind::HandleDispatch { outputs: 10 };
+        let handle_outputs = handle_dispatch.outputs();
+        assert_eq!(handle_outputs.len(), 10);
+        assert_eq!(handle_outputs[0].name, "process");
+        assert_eq!(handle_outputs[9].name, "process_10");
+        assert!(
+            handle_outputs
+                .iter()
+                .all(|port| port.kind == PortKind::Process)
+        );
     }
 
     #[test]
