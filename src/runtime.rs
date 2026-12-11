@@ -8,7 +8,7 @@ use std::sync::{
     mpsc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 
 const READ_BUFFER_BYTES: usize = 64;
@@ -814,6 +814,7 @@ pub fn stop(runtime: &mut Option<RuntimeHandle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn parses_hex_offsets_and_values() {
