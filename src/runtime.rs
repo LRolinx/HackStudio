@@ -22,6 +22,12 @@ struct RuntimeCache {
     modules: HashMap<(u32, String), usize>,
 }
 
+struct ExecutionPlan {
+    prefix: HashSet<u64>,
+    suffix: HashSet<u64>,
+    has_loop: bool,
+}
+
 struct RuntimeEvaluator<'a> {
     graph: &'a Graph,
     cache: &'a mut RuntimeCache,
@@ -55,10 +61,15 @@ impl RuntimeHandle {
         let reads_worker = reads.clone();
         let read_revision_worker = read_revision.clone();
         let thread = thread::spawn(move || {
+            let plan = execution_plan(&graph);
             let mut cache = RuntimeCache {
                 processes: HashMap::new(),
                 modules: HashMap::new(),
             };
+            let mut prefix_shapes = Vec::new();
+            let mut prefix_reads = HashMap::new();
+            let mut first_pass = true;
+            let mut final_status = "已停止".to_owned();
             while running_worker.load(Ordering::Acquire) {
                 let mut evaluator = RuntimeEvaluator {
                     graph: &graph,
@@ -69,19 +80,51 @@ impl RuntimeHandle {
                     shapes: Vec::new(),
                     reads: HashMap::new(),
                 };
-                let frame = evaluator.frame();
-                let frame_reads = std::mem::take(&mut evaluator.reads);
-                if tracks_reads {
-                    if let Ok(mut reads) = reads_worker.lock() {
-                        *reads = frame_reads;
+                let mut next_prefix = None;
+                let frame: Result<(Vec<OverlayShape>, HashMap<u64, Vec<u8>>), String> = (|| {
+                    evaluator.graph.validate()?;
+                    if first_pass {
+                        evaluator.execute_phase(&plan.prefix, true, true)?;
+                        let captured_prefix_shapes = std::mem::take(&mut evaluator.shapes);
+                        let captured_prefix_reads = std::mem::take(&mut evaluator.reads);
+                        evaluator.execute_phase(&plan.suffix, true, true)?;
+                        let mut shapes = captured_prefix_shapes.clone();
+                        shapes.append(&mut evaluator.shapes);
+                        let mut reads = captured_prefix_reads.clone();
+                        reads.extend(std::mem::take(&mut evaluator.reads));
+                        next_prefix = Some((captured_prefix_shapes, captured_prefix_reads));
+                        Ok((shapes, reads))
+                    } else {
+                        evaluator.execute_phase(&plan.suffix, true, true)?;
+                        let mut shapes = prefix_shapes.clone();
+                        shapes.append(&mut evaluator.shapes);
+                        let mut reads = prefix_reads.clone();
+                        reads.extend(std::mem::take(&mut evaluator.reads));
+                        Ok((shapes, reads))
                     }
-                    read_revision_worker.fetch_add(1, Ordering::Release);
-                }
+                })(
+                );
                 match frame {
-                    Ok(shapes) => {
+                    Ok((shapes, frame_reads)) => {
+                        if let Some((next_prefix_shapes, next_prefix_reads)) = next_prefix {
+                            prefix_shapes = next_prefix_shapes;
+                            prefix_reads = next_prefix_reads;
+                        }
                         overlay.set_shapes(shapes);
+                        if tracks_reads {
+                            if let Ok(mut reads) = reads_worker.lock() {
+                                *reads = frame_reads;
+                            }
+                            read_revision_worker.fetch_add(1, Ordering::Release);
+                        }
                         if let Ok(mut status) = status_worker.lock() {
                             *status = "运行中".to_owned();
+                        }
+                        first_pass = false;
+                        if !plan.has_loop {
+                            final_status = "流程执行完成".to_owned();
+                            running_worker.store(false, Ordering::Release);
+                            break;
                         }
                     }
                     Err(error) => {
@@ -93,7 +136,7 @@ impl RuntimeHandle {
                 thread::sleep(Duration::from_millis(16));
             }
             if let Ok(mut status) = status_worker.lock() {
-                *status = "已停止".to_owned();
+                *status = final_status;
             }
         });
         Self {
@@ -141,57 +184,94 @@ impl Drop for RuntimeHandle {
     }
 }
 
+fn flow_targets(graph: &Graph, node_id: u64) -> impl Iterator<Item = u64> + '_ {
+    graph
+        .edges
+        .iter()
+        .filter(move |edge| edge.from == node_id && edge.output == "next" && edge.input == "flow")
+        .map(|edge| edge.to)
+}
+
+fn execution_plan(graph: &Graph) -> ExecutionPlan {
+    let mut prefix = HashSet::new();
+    let mut loops = Vec::new();
+    let mut pending = graph
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, NodeKind::Start))
+        .map(|node| node.id)
+        .collect::<Vec<_>>();
+    while let Some(id) = pending.pop() {
+        if !prefix.insert(id) {
+            continue;
+        }
+        if graph
+            .node(id)
+            .is_some_and(|node| matches!(node.kind, NodeKind::Loop))
+        {
+            loops.push(id);
+            continue;
+        }
+        pending.extend(flow_targets(graph, id));
+    }
+
+    let mut suffix = HashSet::new();
+    let mut pending = loops
+        .iter()
+        .flat_map(|id| flow_targets(graph, *id))
+        .collect::<Vec<_>>();
+    while let Some(id) = pending.pop() {
+        if !suffix.insert(id) {
+            continue;
+        }
+        pending.extend(flow_targets(graph, id));
+    }
+    prefix.retain(|id| !suffix.contains(id));
+
+    ExecutionPlan {
+        prefix,
+        suffix,
+        has_loop: !loops.is_empty(),
+    }
+}
+
 impl RuntimeEvaluator<'_> {
     fn frame(&mut self) -> Result<Vec<OverlayShape>, String> {
         self.graph.validate()?;
-        let reachable = self.reachable_flow_nodes();
-        let read_nodes = self
-            .graph
-            .nodes
-            .iter()
-            .filter(|node| {
-                reachable.contains(&node.id) && matches!(node.kind, NodeKind::ReadMemory { .. })
-            })
-            .map(|node| node.id)
-            .collect::<Vec<_>>();
-        for id in read_nodes {
-            self.eval(id)?;
-        }
-        let overlay_nodes = self
-            .graph
-            .nodes
-            .iter()
-            .filter(|node| reachable.contains(&node.id) && node.kind.is_overlay())
-            .map(|node| node.id)
-            .collect::<Vec<_>>();
-        for id in overlay_nodes {
-            self.eval(id)?;
-        }
+        let plan = execution_plan(self.graph);
+        self.execute_phase(&plan.prefix, true, true)?;
+        self.execute_phase(&plan.suffix, true, true)?;
         Ok(std::mem::take(&mut self.shapes))
     }
 
-    fn reachable_flow_nodes(&self) -> HashSet<u64> {
-        let mut reachable = HashSet::new();
-        let mut pending = self
+    fn execute_phase(
+        &mut self,
+        nodes: &HashSet<u64>,
+        execute_actions: bool,
+        execute_overlays: bool,
+    ) -> Result<(), String> {
+        for node in self
             .graph
             .nodes
             .iter()
-            .filter(|node| matches!(node.kind, NodeKind::Start))
-            .map(|node| node.id)
-            .collect::<Vec<_>>();
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id) {
-                continue;
+            .filter(|node| nodes.contains(&node.id))
+        {
+            if execute_actions
+                && matches!(
+                    node.kind,
+                    NodeKind::Process { .. }
+                        | NodeKind::Module { .. }
+                        | NodeKind::ReadMemory { .. }
+                        | NodeKind::WriteMemory { .. }
+                )
+            {
+                self.eval(node.id)?;
             }
-            pending.extend(
-                self.graph
-                    .edges
-                    .iter()
-                    .filter(|edge| edge.from == id && edge.output == "next" && edge.input == "flow")
-                    .map(|edge| edge.to),
-            );
+            if execute_overlays && node.kind.is_overlay() {
+                self.eval(node.id)?;
+            }
         }
-        reachable
+        Ok(())
     }
 
     fn eval(&mut self, id: u64) -> Result<Option<RuntimeValue>, String> {
@@ -566,6 +646,67 @@ mod tests {
         assert!(runtime.status().starts_with("等待重试："));
         runtime.stop();
         assert!(!runtime.is_running());
+        assert_eq!(runtime.status(), "已停止");
+    }
+
+    #[test]
+    fn flow_without_loop_completes_after_one_pass() {
+        let mut graph = Graph::new();
+        let crosshair = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            0.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: crosshair,
+            input: "flow".to_owned(),
+        });
+        let overlay = SharedOverlay::new(&graph);
+        let mut runtime = RuntimeHandle::start(graph, overlay);
+
+        thread::sleep(Duration::from_millis(50));
+
+        assert!(!runtime.is_running());
+        assert_eq!(runtime.status(), "流程执行完成");
+        runtime.stop();
+    }
+
+    #[test]
+    fn loop_node_keeps_running_until_stopped() {
+        let mut graph = Graph::new();
+        let loop_node = graph.add_node(NodeKind::Loop, 0.0, 0.0);
+        let crosshair = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            0.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: loop_node,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: loop_node,
+            output: "next".to_owned(),
+            to: crosshair,
+            input: "flow".to_owned(),
+        });
+        let overlay = SharedOverlay::new(&graph);
+        let mut runtime = RuntimeHandle::start(graph, overlay);
+
+        thread::sleep(Duration::from_millis(50));
+
+        assert!(runtime.is_running());
+        runtime.stop();
         assert_eq!(runtime.status(), "已停止");
     }
 
