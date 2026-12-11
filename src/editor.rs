@@ -2625,10 +2625,9 @@ impl Editor {
                     values.into_any_element()
                 });
                 detail = detail
-                    .child(self.text_field_row(
+                    .child(self.address_field_row(
                         node.id,
                         NodeField::ReadAddress,
-                        "地址",
                         &format!("0x{address:X}"),
                         cx,
                     ))
@@ -2672,10 +2671,9 @@ impl Editor {
                 value,
             } => {
                 detail = detail
-                    .child(self.text_field_row(
+                    .child(self.address_field_row(
                         node.id,
                         NodeField::WriteAddress,
-                        "地址",
                         &format!("0x{address:X}"),
                         cx,
                     ))
@@ -3119,6 +3117,136 @@ impl Editor {
             }
         }
         detail.into_any_element()
+    }
+
+    fn address_field_row(
+        &self,
+        id: u64,
+        field: NodeField,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let zoom = self.zoom;
+        let editing = self.editing_field == Some((id, field));
+        let value_element = if editing {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .child(
+                    input(&self.property_input, cx)
+                        .w_full()
+                        .h(px(22.0 * zoom))
+                        .px(px(5.0 * zoom))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(COLOR_ACCENT))
+                        .bg(rgb(COLOR_BG))
+                        .text_size(px(10.0))
+                        .text_color(rgb(COLOR_TEXT)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(format!("field-{id}-{}", field as usize))
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .px(px(6.0 * zoom))
+                .py(px(3.0 * zoom))
+                .rounded(px(4.0))
+                .bg(rgb(COLOR_BG))
+                .text_size(px(10.0))
+                .text_color(rgb(0xD8E1EE))
+                .cursor_text()
+                .child(value.to_owned())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.begin_field_edit(id, field, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0 * zoom))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child("地址"),
+            )
+            .child(self.address_step_button(id, -1, "◀", cx))
+            .child(value_element)
+            .child(self.address_step_button(id, 1, "▶", cx))
+            .into_any_element()
+    }
+
+    fn address_step_button(
+        &self,
+        id: u64,
+        direction: i32,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let zoom = self.zoom;
+        div()
+            .id(format!("address-step-{id}-{direction}"))
+            .w(px((20.0 * zoom).max(14.0)))
+            .h(px((20.0 * zoom).max(14.0)))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER))
+            .bg(rgb(COLOR_BG))
+            .text_size(px((10.0 * zoom).clamp(7.0, 10.0)))
+            .text_color(rgb(COLOR_TEXT))
+            .cursor_pointer()
+            .child(label)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.shift_address(id, direction, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn shift_address(&mut self, id: u64, direction: i32, cx: &mut Context<Self>) {
+        let Some(node) = self.graph.node_mut(id) else {
+            return;
+        };
+        let (address, value_type) = match &mut node.kind {
+            NodeKind::ReadMemory {
+                address,
+                value_type,
+                ..
+            }
+            | NodeKind::WriteMemory {
+                address,
+                value_type,
+                ..
+            } => (address, *value_type),
+            _ => return,
+        };
+        let step = value_type.element_size() as u64;
+        *address = shift_address_value(*address, step, direction);
+        let next = *address;
+        self.status = format!("地址已移动到 0x{next:X}");
+        self.sync_runtime_graph();
+        cx.notify();
     }
 
     fn text_field_row(
@@ -5882,6 +6010,14 @@ fn load_graph_file(path: &PathBuf) -> Result<Graph, String> {
         .and_then(|graph| graph.validate().map(|()| graph))
 }
 
+fn shift_address_value(address: u64, step: u64, direction: i32) -> u64 {
+    if direction < 0 {
+        address.saturating_sub(step)
+    } else {
+        address.saturating_add(step)
+    }
+}
+
 fn ensure_flow_extension(mut path: PathBuf) -> PathBuf {
     if path.extension().is_none() {
         path.set_extension("hackflow");
@@ -6398,7 +6534,7 @@ impl HasPosition for ScrollWheelEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_color, set_f32_field};
+    use super::{parse_color, set_f32_field, shift_address_value};
 
     #[test]
     fn color_parser_accepts_hex_and_rejects_out_of_range() {
@@ -6414,5 +6550,12 @@ mod tests {
         assert!(set_f32_field("150", 0.0, 100.0, &mut value));
         assert_eq!(value, 100.0);
         assert!(!set_f32_field("nan", 0.0, 100.0, &mut value));
+    }
+
+    #[test]
+    fn address_step_buttons_move_by_element_width() {
+        assert_eq!(shift_address_value(0x1000, 4, 1), 0x1004);
+        assert_eq!(shift_address_value(0x1000, 8, -1), 0x0FF8);
+        assert_eq!(shift_address_value(0, 4, -1), 0);
     }
 }
