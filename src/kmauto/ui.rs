@@ -1,3 +1,4 @@
+use crate::canvas_core::{self, CanvasViewport};
 use crate::kmauto::execution::{
     self, CONTROL_PAUSED, CONTROL_RUNNING, CONTROL_STOPPED, CvMatchResult, RunProgress,
     SharedProgress,
@@ -1196,10 +1197,12 @@ impl Workspace {
     }
 
     fn canvas_center_world(&self, canvas_width: f32, canvas_height: f32) -> (f32, f32) {
-        (
-            (canvas_width / 2.0 - self.pan_x) / self.zoom,
-            (canvas_height / 2.0 - self.pan_y) / self.zoom,
-        )
+        CanvasViewport {
+            pan_x: self.pan_x,
+            pan_y: self.pan_y,
+            zoom: self.zoom,
+        }
+        .screen_to_world(canvas_width / 2.0, canvas_height / 2.0)
     }
 
     fn canvas_world_bounds(&self, canvas_width: f32, canvas_height: f32) -> CanvasWorldBounds {
@@ -3166,14 +3169,9 @@ impl Workspace {
                     self.pan_x + (to.x + to_position.0) * self.zoom,
                     self.pan_y + (to.y + to_position.1) * self.zoom,
                 );
-                let curve = ((end.0 - start.0).abs() * 0.5).max(42.0);
-                let distance_squared = cubic_wire_distance_squared(
-                    pointer,
-                    start,
-                    (start.0 + curve, start.1),
-                    (end.0 - curve, end.1),
-                    end,
-                );
+                let (control_a, control_b) = canvas_core::wire_controls(start, end);
+                let distance_squared =
+                    cubic_wire_distance_squared(pointer, start, control_a, control_b, end);
                 (distance_squared <= 11.0_f32.powi(2)).then_some((
                     (edge.from, edge.output.clone(), edge.to, edge.input.clone()),
                     distance_squared,
@@ -3479,11 +3477,15 @@ impl Workspace {
 
     fn zoom_to(&mut self, next_zoom: f32, anchor_x: f32, anchor_y: f32) {
         let next_zoom = next_zoom.clamp(0.2, 2.4);
-        let world_x = (anchor_x - self.pan_x) / self.zoom;
-        let world_y = (anchor_y - self.pan_y) / self.zoom;
-        self.zoom = next_zoom;
-        self.pan_x = anchor_x - world_x * next_zoom;
-        self.pan_y = anchor_y - world_y * next_zoom;
+        let (zoom, pan_x, pan_y) = CanvasViewport {
+            pan_x: self.pan_x,
+            pan_y: self.pan_y,
+            zoom: self.zoom,
+        }
+        .zoom_at(next_zoom, anchor_x, anchor_y);
+        self.zoom = zoom;
+        self.pan_x = pan_x;
+        self.pan_y = pan_y;
     }
 
     fn fit_graph_to_view(&mut self, viewport_width: f32, viewport_height: f32) {
@@ -10718,7 +10720,7 @@ fn input_port_positions(node: &Node) -> Vec<(f32, f32)> {
         .enumerate()
         .map(|(index, _)| {
             (
-                12.0,
+                canvas_core::PORT_INSET,
                 NODE_TITLE_HEIGHT
                     + NODE_DIVIDER_HEIGHT
                     + NODE_PORT_ROW_HEIGHT * index as f32
@@ -10735,7 +10737,7 @@ fn output_port_positions(node: &Node) -> Vec<(f32, f32)> {
         .enumerate()
         .map(|(index, _)| {
             (
-                node_width(node) - 18.0,
+                node_width(node) - canvas_core::PORT_OUTPUT_INSET,
                 NODE_TITLE_HEIGHT
                     + NODE_DIVIDER_HEIGHT
                     + NODE_PORT_ROW_HEIGHT * index as f32
@@ -11137,43 +11139,7 @@ impl HasPosition for ScrollWheelEvent {
 }
 
 fn paint_grid(bounds: Bounds<Pixels>, pan_x: f32, pan_y: f32, zoom: f32, window: &mut Window) {
-    // 自适应网格：缩小时按 2 的幂增大间距，避免每帧绘制上万个点。
-    let mut step = 28.0 * zoom;
-    if step < 5.0 {
-        return;
-    }
-    while step < 22.0 {
-        step *= 2.0;
-    }
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let offset_x = pan_x.rem_euclid(step);
-    let offset_y = pan_y.rem_euclid(step);
-    let origin_x = f32::from(bounds.origin.x);
-    let origin_y = f32::from(bounds.origin.y);
-    let minor_color = rgb(0x29323F);
-    let major_color = rgb(0x36414F);
-    let minor_size = px(1.6);
-    let major_size = px(2.4);
-    let columns = ((width - offset_x) / step).ceil().max(0.0) as i32;
-    let rows = ((height - offset_y) / step).ceil().max(0.0) as i32;
-    // 指数对齐，放大后每第 4 个点作为强调点。
-    for column in 0..=columns {
-        let x = offset_x + column as f32 * step;
-        if x > width {
-            break;
-        }
-        for row in 0..=rows {
-            let y = offset_y + row as f32 * step;
-            if y > height {
-                break;
-            }
-            let major = column % 4 == 0 && row % 4 == 0;
-            let dot = if major { major_size } else { minor_size };
-            let rect = gpui::bounds(point(px(origin_x + x), px(origin_y + y)), size(dot, dot));
-            window.paint_quad(fill(rect, if major { major_color } else { minor_color }));
-        }
-    }
+    canvas_core::paint_grid(bounds, pan_x, pan_y, zoom, window);
 }
 
 #[derive(Clone, Copy)]
@@ -11224,9 +11190,7 @@ fn prepare_canvas_edges(
                 pan_x + (to.x + to_position.0) * zoom,
                 pan_y + (to.y + to_position.1) * zoom,
             );
-            let curve = ((end.0 - start.0).abs() * 0.5).max(42.0);
-            let control_a = (start.0 + curve, start.1);
-            let control_b = (end.0 - curve, end.1);
+            let (control_a, control_b) = canvas_core::wire_controls(start, end);
             let min_x = start.0.min(end.0).min(control_a.0).min(control_b.0);
             let max_x = start.0.max(end.0).max(control_a.0).max(control_b.0);
             let min_y = start.1.min(end.1);
@@ -11272,43 +11236,33 @@ fn cubic_wire_distance_squared(
     control_b: (f32, f32),
     end: (f32, f32),
 ) -> f32 {
-    const SEGMENTS: u32 = 24;
-    let mut nearest = f32::INFINITY;
-    let mut previous = start;
-    for segment in 1..=SEGMENTS {
-        let t = segment as f32 / SEGMENTS as f32;
-        let inverse = 1.0 - t;
-        let current = (
-            inverse.powi(3) * start.0
-                + 3.0 * inverse.powi(2) * t * control_a.0
-                + 3.0 * inverse * t.powi(2) * control_b.0
-                + t.powi(3) * end.0,
-            inverse.powi(3) * start.1
-                + 3.0 * inverse.powi(2) * t * control_a.1
-                + 3.0 * inverse * t.powi(2) * control_b.1
-                + t.powi(3) * end.1,
-        );
-        nearest = nearest.min(point_segment_distance_squared(point, previous, current));
-        previous = current;
-    }
-    nearest
+    canvas_core::cubic_wire_distance_squared(point, start, control_a, control_b, end)
 }
 
+#[allow(dead_code)]
 fn point_segment_distance_squared(point: (f32, f32), start: (f32, f32), end: (f32, f32)) -> f32 {
-    let dx = end.0 - start.0;
-    let dy = end.1 - start.1;
-    let length_squared = dx * dx + dy * dy;
-    let t = if length_squared > 0.0 {
-        (((point.0 - start.0) * dx + (point.1 - start.1) * dy) / length_squared).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let nearest_x = start.0 + dx * t;
-    let nearest_y = start.1 + dy * t;
-    (point.0 - nearest_x).powi(2) + (point.1 - nearest_y).powi(2)
+    canvas_core::point_segment_distance_squared(point, start, end)
 }
 
 fn paint_edges(bounds: Bounds<Pixels>, edges: &[PaintEdge], window: &mut Window) {
+    let shared = edges
+        .iter()
+        .map(|edge| canvas_core::PaintEdge {
+            start: edge.start,
+            control_a: edge.control_a,
+            control_b: edge.control_b,
+            end: edge.end,
+            start_color: edge.start_color,
+            end_color: edge.end_color,
+            selected: edge.selected,
+            hovered: edge.hovered,
+        })
+        .collect::<Vec<_>>();
+    canvas_core::paint_edges(bounds, &shared, window);
+}
+
+#[allow(dead_code)]
+fn paint_edges_legacy(bounds: Bounds<Pixels>, edges: &[PaintEdge], window: &mut Window) {
     // 阴影层：让连线在深色画布上有轻微浮起感。
     for edge in edges {
         let stroke = if edge.selected { 6.0 } else { 4.5 };
@@ -11522,6 +11476,17 @@ fn paint_connection_preview(
     colors: (gpui::Rgba, gpui::Rgba),
     window: &mut Window,
 ) {
+    canvas_core::paint_connection_preview(bounds, start, cursor, colors.0, colors.1, window);
+}
+
+#[allow(dead_code)]
+fn paint_connection_preview_legacy(
+    bounds: Bounds<Pixels>,
+    start: Option<(f32, f32)>,
+    cursor: (f32, f32),
+    colors: (gpui::Rgba, gpui::Rgba),
+    window: &mut Window,
+) {
     let Some(start) = start else {
         return;
     };
@@ -11619,6 +11584,16 @@ fn paint_line_gradient(
 }
 
 fn node_screen_rect(node: &Node, pan_x: f32, pan_y: f32, zoom: f32) -> (f32, f32, f32, f32) {
+    CanvasViewport { pan_x, pan_y, zoom }.node_rect(
+        node.x,
+        node.y,
+        node_width(node),
+        node_render_height(node),
+    )
+}
+
+#[allow(dead_code)]
+fn node_screen_rect_legacy(node: &Node, pan_x: f32, pan_y: f32, zoom: f32) -> (f32, f32, f32, f32) {
     (
         pan_x + node.x * zoom,
         pan_y + node.y * zoom,

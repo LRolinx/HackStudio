@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+mod canvas_core;
 mod editor;
 mod hack;
 mod kmauto;

@@ -151,6 +151,7 @@ impl ValueType {
         }
     }
 
+    #[allow(dead_code)]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "u8" | "byte" => Some(Self::U8),
@@ -301,6 +302,7 @@ impl NodeKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn apply_property(&mut self, text: &str) -> bool {
         match self {
             Self::Start => false,
@@ -413,11 +415,13 @@ impl NodeKind {
     }
 }
 
+#[allow(dead_code)]
 fn split_property(text: &str, count: usize) -> Option<Vec<&str>> {
     let parts = text.split(';').map(str::trim).collect::<Vec<_>>();
     (parts.len() == count).then_some(parts)
 }
 
+#[allow(dead_code)]
 fn parse_address(value: &str) -> Option<u64> {
     let value = value.trim();
     if let Some(hex) = value
@@ -430,6 +434,7 @@ fn parse_address(value: &str) -> Option<u64> {
     }
 }
 
+#[allow(dead_code)]
 fn parse_color(value: &str) -> Option<u32> {
     let value = value.trim().trim_start_matches('#');
     u32::from_str_radix(value, 16)
@@ -652,10 +657,12 @@ pub fn node_height(kind: &NodeKind) -> f32 {
 
 fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
-        NodeKind::Start | NodeKind::Comment { .. } => 132.0,
-        NodeKind::Process { .. } | NodeKind::Module { .. } => 164.0,
-        NodeKind::ReadMemory { .. } | NodeKind::WriteMemory { .. } => 176.0,
-        NodeKind::BoxOverlay { .. } | NodeKind::Crosshair { .. } => 164.0,
+        NodeKind::Start => 132.0,
+        NodeKind::Comment { .. } => 180.0,
+        NodeKind::Process { .. } | NodeKind::Module { .. } => 200.0,
+        NodeKind::ReadMemory { .. } | NodeKind::WriteMemory { .. } => 280.0,
+        NodeKind::BoxOverlay { .. } => 300.0,
+        NodeKind::Crosshair { .. } => 230.0,
     }
 }
 
