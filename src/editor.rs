@@ -662,6 +662,51 @@ impl Editor {
         cx.notify();
     }
 
+    fn handle_node_pointer_down(
+        &mut self,
+        id: u64,
+        event: &MouseDownEvent,
+        allow_drag: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pointer = canvas_position(event);
+        self.pointer = pointer;
+        if self.space_held {
+            self.drag = Some(DragMode::Pan {
+                last_x: pointer.0,
+                last_y: pointer.1,
+            });
+            cx.stop_propagation();
+            return;
+        }
+        let additive = event.modifiers.shift || event.modifiers.control || event.modifiers.platform;
+        if additive {
+            if !self.selected_nodes.insert(id) {
+                self.selected_nodes.remove(&id);
+            }
+            self.selected = Some(id);
+        } else if !self.selected_nodes.contains(&id) {
+            self.select_node(id, cx);
+        }
+        if allow_drag {
+            let nodes = self
+                .selected_nodes
+                .iter()
+                .filter_map(|selected_id| {
+                    self.graph
+                        .node(*selected_id)
+                        .map(|node| (node.id, node.x, node.y))
+                })
+                .collect();
+            self.drag = Some(DragMode::MoveSelection {
+                nodes,
+                start_x: pointer.0,
+                start_y: pointer.1,
+            });
+        }
+        cx.stop_propagation();
+    }
+
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(edge_index) = self.selected_edge.take() {
             if edge_index < self.graph.edges.len() {
@@ -1801,42 +1846,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let pointer = canvas_position(event);
-                    this.pointer = pointer;
-                    if this.space_held {
-                        this.drag = Some(DragMode::Pan {
-                            last_x: pointer.0,
-                            last_y: pointer.1,
-                        });
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let additive = event.modifiers.shift
-                        || event.modifiers.control
-                        || event.modifiers.platform;
-                    if additive {
-                        if !this.selected_nodes.insert(id) {
-                            this.selected_nodes.remove(&id);
-                        }
-                        this.selected = Some(id);
-                    } else if !this.selected_nodes.contains(&id) {
-                        this.select_node(id, cx);
-                    }
-                    let nodes = this
-                        .selected_nodes
-                        .iter()
-                        .filter_map(|selected_id| {
-                            this.graph
-                                .node(*selected_id)
-                                .map(|node| (node.id, node.x, node.y))
-                        })
-                        .collect();
-                    this.drag = Some(DragMode::MoveSelection {
-                        nodes,
-                        start_x: pointer.0,
-                        start_y: pointer.1,
-                    });
-                    cx.stop_propagation();
+                    this.handle_node_pointer_down(id, event, false, cx);
                 }),
             )
             .child(
@@ -1847,6 +1857,12 @@ impl Editor {
                     .items_center()
                     .gap(px(9.0 * zoom))
                     .bg(rgb(COLOR_CARD))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.handle_node_pointer_down(id, event, true, cx);
+                        }),
+                    )
                     .when(!matches!(node.kind, NodeKind::Start), |header| {
                         header.child(
                             div()
@@ -2071,42 +2087,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let pointer = canvas_position(event);
-                    this.pointer = pointer;
-                    if this.space_held {
-                        this.drag = Some(DragMode::Pan {
-                            last_x: pointer.0,
-                            last_y: pointer.1,
-                        });
-                        cx.stop_propagation();
-                        return;
-                    }
-                    let additive = event.modifiers.shift
-                        || event.modifiers.control
-                        || event.modifiers.platform;
-                    if additive {
-                        if !this.selected_nodes.insert(id) {
-                            this.selected_nodes.remove(&id);
-                        }
-                        this.selected = Some(id);
-                    } else if !this.selected_nodes.contains(&id) {
-                        this.select_node(id, cx);
-                    }
-                    let nodes = this
-                        .selected_nodes
-                        .iter()
-                        .filter_map(|selected_id| {
-                            this.graph
-                                .node(*selected_id)
-                                .map(|node| (node.id, node.x, node.y))
-                        })
-                        .collect();
-                    this.drag = Some(DragMode::MoveSelection {
-                        nodes,
-                        start_x: pointer.0,
-                        start_y: pointer.1,
-                    });
-                    cx.stop_propagation();
+                    this.handle_node_pointer_down(id, event, false, cx);
                 }),
             )
             .child(
@@ -2117,6 +2098,12 @@ impl Editor {
                     .items_center()
                     .gap(px((5.0 * zoom).max(2.0)))
                     .bg(rgb(node.kind.accent()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.handle_node_pointer_down(id, event, true, cx);
+                        }),
+                    )
                     .when(!matches!(node.kind, NodeKind::Start), |strip| {
                         strip.child(
                             div()
