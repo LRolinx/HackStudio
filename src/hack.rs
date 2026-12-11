@@ -29,6 +29,11 @@ use windows::Win32::{
                 TH32CS_SNAPPROCESS,
             },
         },
+        Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+            PAGE_WRITECOPY, VirtualQueryEx,
+        },
         Threading::{
             OpenProcess, PROCESS_ALL_ACCESS, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
@@ -352,18 +357,24 @@ pub fn find_all_hwnds_by_pid(pid: u32) -> Vec<HWND> {
     ctx.result
 }
 
-/// 获取指定进程中 `demo.exe` 的基地址
-/// 修复64位地址被截断成32位地址，导致64位程序获取不了正确的地址
-pub fn get_module_base_address(pid: u32, module_name: &str) -> Option<usize> {
-    unsafe {
-        let snapshot =
-            CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid).ok()?;
+#[derive(Clone, Debug)]
+pub struct ModuleInfo {
+    pub name: String,
+    pub base: usize,
+    pub size: usize,
+}
 
+fn enumerate_modules(pid: u32) -> Vec<ModuleInfo> {
+    let mut modules = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+        else {
+            return modules;
+        };
         let mut entry = MODULEENTRY32W {
             dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
             ..Default::default()
         };
-
         if Module32FirstW(snapshot, &mut entry).is_ok() {
             loop {
                 let name = OsString::from_wide(
@@ -371,21 +382,30 @@ pub fn get_module_base_address(pid: u32, module_name: &str) -> Option<usize> {
                 )
                 .to_string_lossy()
                 .to_string();
-
-                if name.eq_ignore_ascii_case(module_name) {
-                    let _ = CloseHandle(snapshot);
-                    return Some(entry.modBaseAddr as usize);
-                }
-
+                modules.push(ModuleInfo {
+                    name,
+                    base: entry.modBaseAddr as usize,
+                    size: entry.modBaseSize as usize,
+                });
                 if !Module32NextW(snapshot, &mut entry).is_ok() {
                     break;
                 }
             }
         }
-
         let _ = CloseHandle(snapshot);
-        None
     }
+    modules
+}
+
+pub fn get_module_info(pid: u32, module_name: &str) -> Option<ModuleInfo> {
+    enumerate_modules(pid)
+        .into_iter()
+        .find(|module| module.name.eq_ignore_ascii_case(module_name))
+}
+
+/// 获取指定进程中的模块基地址。
+pub fn get_module_base_address(pid: u32, module_name: &str) -> Option<usize> {
+    get_module_info(pid, module_name).map(|module| module.base)
 }
 
 #[derive(Serialize)]
@@ -527,6 +547,275 @@ pub fn read_memory_chain_bytes(
     }
 
     Ok((final_address, buffer))
+}
+
+#[derive(Clone, Debug)]
+pub struct MatrixCandidate {
+    pub module: String,
+    pub module_offset: usize,
+    pub absolute_base: usize,
+    pub offsets: Vec<usize>,
+    pub matrix_address: usize,
+    pub score: f32,
+}
+
+const MATRIX_BYTES: usize = std::mem::size_of::<f32>() * 16;
+const MATRIX_SCAN_CHUNK: usize = 64 * 1024;
+const MATRIX_SCAN_OVERLAP: usize = MATRIX_BYTES - 4;
+const MATRIX_SCAN_LIMIT: usize = 256 * 1024 * 1024;
+
+fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Result<Vec<u8>, String> {
+    if size == 0 {
+        return Err("读取长度不能为 0".to_string());
+    }
+    let mut buffer = vec![0u8; size];
+    let mut bytes_read = 0usize;
+    unsafe {
+        ReadProcessMemory(
+            handle,
+            address as *const _,
+            buffer.as_mut_ptr() as *mut _,
+            size,
+            Some(&mut bytes_read),
+        )
+        .map_err(|error| format!("ReadProcessMemory 失败: {error}"))?;
+    }
+    if bytes_read != size {
+        return Err(format!("读取不完整: {bytes_read}/{size} 字节"));
+    }
+    Ok(buffer)
+}
+
+fn read_usize_at(handle: HANDLE, address: usize) -> Option<usize> {
+    let bytes = read_process_bytes(handle, address, std::mem::size_of::<usize>()).ok()?;
+    Some(usize::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn matrix_values(bytes: &[u8]) -> Option<[f32; 16]> {
+    if bytes.len() < MATRIX_BYTES {
+        return None;
+    }
+    let mut values = [0.0f32; 16];
+    for (index, value) in values.iter_mut().enumerate() {
+        let start = index * 4;
+        *value = f32::from_le_bytes([
+            bytes[start],
+            bytes[start + 1],
+            bytes[start + 2],
+            bytes[start + 3],
+        ]);
+    }
+    values
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(values)
+}
+
+fn vector_length(value: [f32; 3]) -> f32 {
+    value[0].hypot(value[1]).hypot(value[2])
+}
+
+fn dot3(left: [f32; 3], right: [f32; 3]) -> f32 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+}
+
+fn orthonormal_score(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    (vector_length(a) - 1.0).abs()
+        + (vector_length(b) - 1.0).abs()
+        + (vector_length(c) - 1.0).abs()
+        + dot3(a, b).abs()
+        + dot3(a, c).abs()
+        + dot3(b, c).abs()
+}
+
+fn view_matrix_score(matrix: &[f32; 16]) -> Option<f32> {
+    let row_score = orthonormal_score(
+        [matrix[0], matrix[1], matrix[2]],
+        [matrix[4], matrix[5], matrix[6]],
+        [matrix[8], matrix[9], matrix[10]],
+    ) + vector_length([matrix[12], matrix[13], matrix[14]])
+        + (matrix[15] - 1.0).abs();
+    let column_score = orthonormal_score(
+        [matrix[0], matrix[4], matrix[8]],
+        [matrix[1], matrix[5], matrix[9]],
+        [matrix[2], matrix[6], matrix[10]],
+    ) + vector_length([matrix[3], matrix[7], matrix[11]])
+        + (matrix[15] - 1.0).abs();
+    let mut score = row_score.min(column_score);
+    if score > 0.35 {
+        return None;
+    }
+    let row_translation = vector_length([matrix[3], matrix[7], matrix[11]]);
+    let column_translation = vector_length([matrix[12], matrix[13], matrix[14]]);
+    if row_translation.max(column_translation) < 0.01 {
+        score += 0.05;
+    }
+    Some(score)
+}
+
+fn known_engine_matrix(handle: HANDLE, modules: &[ModuleInfo]) -> Option<MatrixCandidate> {
+    let engine = modules
+        .iter()
+        .find(|module| module.name.eq_ignore_ascii_case("engine.dll"))?;
+    let pointer_address = engine.base.checked_add(0x0069_8F18)?;
+    let pointer = read_usize_at(handle, pointer_address)?;
+    if pointer == 0 {
+        return None;
+    }
+    let matrix_address = pointer.checked_add(0x2D4)?;
+    let bytes = read_process_bytes(handle, matrix_address, MATRIX_BYTES).ok()?;
+    let matrix = matrix_values(&bytes)?;
+    let score = view_matrix_score(&matrix)?;
+    Some(MatrixCandidate {
+        module: engine.name.clone(),
+        module_offset: 0x0069_8F18,
+        absolute_base: pointer_address,
+        offsets: vec![0x2D4],
+        matrix_address,
+        score,
+    })
+}
+
+fn readable_protection(protection: u32) -> bool {
+    let page_noaccess = PAGE_NOACCESS.0;
+    let page_guard = PAGE_GUARD.0;
+    if protection & (page_noaccess | page_guard) != 0 {
+        return false;
+    }
+    let readable = PAGE_READONLY.0
+        | PAGE_READWRITE.0
+        | PAGE_WRITECOPY.0
+        | PAGE_EXECUTE_READ.0
+        | PAGE_EXECUTE_READWRITE.0
+        | PAGE_EXECUTE_WRITECOPY.0;
+    protection & readable != 0
+}
+
+fn scan_matrix_region(
+    handle: HANDLE,
+    start: usize,
+    end: usize,
+    module: &ModuleInfo,
+    best: &mut Option<MatrixCandidate>,
+    scanned: &mut usize,
+) {
+    if end <= start || *scanned >= MATRIX_SCAN_LIMIT {
+        return;
+    }
+    let mut address = start;
+    while address.saturating_add(MATRIX_BYTES) <= end && *scanned < MATRIX_SCAN_LIMIT {
+        let remaining = (end - address).min(MATRIX_SCAN_CHUNK);
+        let read_size = remaining.max(MATRIX_BYTES);
+        let Ok(bytes) = read_process_bytes(handle, address, read_size) else {
+            address = address.saturating_add(MATRIX_SCAN_CHUNK);
+            continue;
+        };
+        let mut offset = 0usize;
+        while offset + MATRIX_BYTES <= bytes.len() {
+            let mut matrix = [0.0f32; 16];
+            for (index, value) in matrix.iter_mut().enumerate() {
+                let byte_index = offset + index * 4;
+                *value = f32::from_le_bytes([
+                    bytes[byte_index],
+                    bytes[byte_index + 1],
+                    bytes[byte_index + 2],
+                    bytes[byte_index + 3],
+                ]);
+            }
+            if matrix.iter().all(|value| value.is_finite())
+                && let Some(score) = view_matrix_score(&matrix)
+                && best
+                    .as_ref()
+                    .is_none_or(|candidate| score < candidate.score)
+            {
+                let matrix_address = address + offset;
+                *best = Some(MatrixCandidate {
+                    module: module.name.clone(),
+                    module_offset: matrix_address.saturating_sub(module.base),
+                    absolute_base: matrix_address,
+                    offsets: Vec::new(),
+                    matrix_address,
+                    score,
+                });
+            }
+            offset += 4;
+        }
+        *scanned = scanned.saturating_add(read_size);
+        let step = read_size.saturating_sub(MATRIX_SCAN_OVERLAP).max(4);
+        let step = step - step % 4;
+        address = address.saturating_add(step);
+    }
+}
+
+fn scan_module_for_matrix(
+    handle: HANDLE,
+    module: &ModuleInfo,
+    best: &mut Option<MatrixCandidate>,
+    scanned: &mut usize,
+) {
+    let module_end = module.base.saturating_add(module.size);
+    let mut cursor = module.base;
+    while cursor < module_end && *scanned < MATRIX_SCAN_LIMIT {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let queried = unsafe {
+            VirtualQueryEx(
+                handle,
+                Some(cursor as *const _),
+                &mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        let region_base = info.BaseAddress as usize;
+        let region_end = region_base.saturating_add(info.RegionSize);
+        if info.State == MEM_COMMIT && readable_protection(info.Protect.0) {
+            let start = region_base.max(module.base);
+            let end = region_end.min(module_end);
+            scan_matrix_region(handle, start, end, module, best, scanned);
+        }
+        if region_end <= cursor {
+            break;
+        }
+        cursor = region_end;
+    }
+}
+
+pub fn find_view_matrix(pid: u32) -> Result<MatrixCandidate, String> {
+    let handle =
+        HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+    let mut modules = enumerate_modules(pid);
+    if modules.is_empty() {
+        let _ = unsafe { CloseHandle(handle) };
+        return Err(format!("进程 {pid} 没有可扫描模块"));
+    }
+    if let Some(candidate) = known_engine_matrix(handle, &modules) {
+        let _ = unsafe { CloseHandle(handle) };
+        return Ok(candidate);
+    }
+    modules.sort_by_key(|module| {
+        let name = module.name.to_ascii_lowercase();
+        if name == "engine.dll" {
+            0
+        } else if name.ends_with(".exe") {
+            1
+        } else if matches!(name.as_str(), "client.dll" | "server.dll") {
+            2
+        } else {
+            3
+        }
+    });
+    let mut best = None;
+    let mut scanned = 0usize;
+    for module in &modules {
+        scan_module_for_matrix(handle, module, &mut best, &mut scanned);
+        if scanned >= MATRIX_SCAN_LIMIT {
+            break;
+        }
+    }
+    let _ = unsafe { CloseHandle(handle) };
+    best.ok_or_else(|| "没有找到符合视角矩阵特征的 4×4 f32 数据".to_owned())
 }
 
 // pub fn read_memory_u32(process_handle: HANDLE, address: usize, size: Option<usize>) -> Option<String> {
@@ -704,8 +993,8 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
-        list_processes, read_memory_chain_bytes, resolve_memory_chain_address, world_to_screen,
-        write_memory_bytes, write_memory_chain,
+        list_processes, read_memory_chain_bytes, resolve_memory_chain_address, view_matrix_score,
+        world_to_screen, write_memory_bytes, write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -736,6 +1025,19 @@ mod tests {
             world_to_screen([0.0, 0.0, 0.0], [0.0; 16], 1920.0, 1080.0),
             None
         );
+    }
+
+    #[test]
+    fn view_matrix_scoring_accepts_camera_matrix() {
+        let matrix = [
+            1.0, 0.0, 0.0, -120.0, 0.0, 1.0, 0.0, 45.0, 0.0, 0.0, 1.0, 18.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        assert!(view_matrix_score(&matrix).is_some());
+
+        let projection = [
+            1.2, 0.0, 0.0, 0.0, 0.0, 1.7, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 0.0,
+        ];
+        assert!(view_matrix_score(&projection).is_none());
     }
 
     #[test]

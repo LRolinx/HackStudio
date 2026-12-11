@@ -25,7 +25,10 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, TryRecvError},
+};
 
 const HEADER_HEIGHT: f32 = 52.0;
 const AI_PANEL_WIDTH: f32 = 344.0;
@@ -187,6 +190,21 @@ struct ProcessPickerEntry {
     icon: Option<Arc<RenderImage>>,
 }
 
+struct MatrixLookupJob {
+    receiver: Receiver<Result<crate::hack::MatrixCandidate, String>>,
+    matrix_node: u64,
+}
+
+impl MatrixLookupJob {
+    fn try_take(&self) -> Option<Result<crate::hack::MatrixCandidate, String>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("矩阵扫描线程异常结束".to_owned())),
+        }
+    }
+}
+
 pub struct Editor {
     graph: Graph,
     saved_graph: Arc<Graph>,
@@ -221,6 +239,7 @@ pub struct Editor {
     runtime: Option<RuntimeHandle>,
     executed_nodes: HashSet<u64>,
     node_errors: HashMap<u64, String>,
+    matrix_job: Option<MatrixLookupJob>,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
@@ -354,6 +373,7 @@ impl Editor {
             runtime: None,
             executed_nodes: HashSet::new(),
             node_errors: HashMap::new(),
+            matrix_job: None,
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
@@ -2815,6 +2835,20 @@ impl Editor {
                         cx,
                     ))
                     .child(
+                        button(
+                            format!("matrix-autofind-{}", node.id),
+                            if self.matrix_job.is_some() {
+                                "正在扫描矩阵…"
+                            } else {
+                                "自动查找矩阵"
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_matrix_lookup(detail_node_id, cx);
+                            cx.stop_propagation();
+                        })),
+                    )
+                    .child(
                         div()
                             .text_size(px(9.0))
                             .text_color(rgb(COLOR_MUTED))
@@ -3859,6 +3893,220 @@ impl Editor {
         self.status = format!("句柄分发输出已减少到 {remaining}");
         self.sync_runtime_graph();
         cx.notify();
+    }
+
+    fn input_node(&self, node_id: u64, input: &str) -> Option<u64> {
+        self.graph
+            .edges
+            .iter()
+            .find(|edge| edge.to == node_id && edge.input == input)
+            .map(|edge| edge.from)
+    }
+
+    fn start_matrix_lookup(&mut self, projection_node: u64, cx: &mut Context<Self>) {
+        if self.matrix_job.is_some() {
+            self.status = "矩阵扫描正在进行".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(window_node) = self.input_node(projection_node, "window") else {
+            self.status = "请先连接获取游戏窗口节点".to_owned();
+            cx.notify();
+            return;
+        };
+        if !self
+            .graph
+            .node(window_node)
+            .is_some_and(|node| matches!(node.kind, NodeKind::GameWindow))
+        {
+            self.status = "窗口输入必须来自获取游戏窗口节点".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(process_node) = self.input_node(window_node, "process") else {
+            self.status = "请先把查找进程节点连接到获取游戏窗口".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(NodeKind::Process { name, .. }) =
+            self.graph.node(process_node).map(|node| node.kind.clone())
+        else {
+            self.status = "获取游戏窗口的进程输入无效".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(pid) = crate::hack::find_pid_by_name(&name) else {
+            self.status = format!("未找到进程 {name}");
+            cx.notify();
+            return;
+        };
+        let matrix_node = if let Some(matrix_node) = self.input_node(projection_node, "matrix") {
+            if !self
+                .graph
+                .node(matrix_node)
+                .is_some_and(|node| matches!(node.kind, NodeKind::ReadMemory { .. }))
+            {
+                self.status = "相机矩阵输入必须来自读取内存链节点".to_owned();
+                cx.notify();
+                return;
+            }
+            matrix_node
+        } else {
+            let position = self
+                .graph
+                .node(projection_node)
+                .map(|node| (node.x - 320.0, node.y + 20.0))
+                .unwrap_or((0.0, 0.0));
+            let matrix_node = self.graph.add_node(
+                NodeKind::ReadMemory {
+                    address: 0,
+                    offsets: String::new(),
+                    size: 64,
+                    value_type: ValueType::F32,
+                    count: 16,
+                },
+                position.0,
+                position.1,
+            );
+            self.graph.edges.push(Edge {
+                from: matrix_node,
+                output: "value".to_owned(),
+                to: projection_node,
+                input: "matrix".to_owned(),
+            });
+            matrix_node
+        };
+        if self.input_node(matrix_node, "handle").is_none()
+            && self.input_node(matrix_node, "base").is_none()
+        {
+            self.graph.edges.push(Edge {
+                from: process_node,
+                output: "process".to_owned(),
+                to: matrix_node,
+                input: "handle".to_owned(),
+            });
+        }
+        self.sync_runtime_graph();
+        self.overlay.update_graph(&self.graph);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::hack::find_view_matrix(pid));
+        });
+        self.matrix_job = Some(MatrixLookupJob {
+            receiver,
+            matrix_node,
+        });
+        self.status = format!("正在扫描 {name} 的视角矩阵");
+        self.poll_matrix_lookup(cx);
+        cx.notify();
+    }
+
+    fn poll_matrix_lookup(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            loop {
+                executor.timer(std::time::Duration::from_millis(150)).await;
+                let keep_polling = this
+                    .update(cx, |this, cx| {
+                        let Some((matrix_node, result)) = this
+                            .matrix_job
+                            .as_ref()
+                            .and_then(|job| job.try_take().map(|result| (job.matrix_node, result)))
+                        else {
+                            return this.matrix_job.is_some();
+                        };
+                        this.matrix_job = None;
+                        match result {
+                            Ok(candidate) => {
+                                match this.apply_matrix_candidate(matrix_node, candidate) {
+                                    Ok(status) => this.status = status,
+                                    Err(error) => {
+                                        this.status = format!("矩阵写入失败：{error}");
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                this.status = format!("矩阵扫描失败：{error}");
+                            }
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_matrix_candidate(
+        &mut self,
+        matrix_node: u64,
+        candidate: crate::hack::MatrixCandidate,
+    ) -> Result<String, String> {
+        let base_source = self.input_node(matrix_node, "base");
+        let handle_source = self.input_node(matrix_node, "handle");
+        let module_source = handle_source
+            .is_none()
+            .then_some(base_source)
+            .flatten()
+            .filter(|source| {
+                self.graph
+                    .node(*source)
+                    .is_some_and(|node| matches!(node.kind, NodeKind::Module { .. }))
+            });
+        if module_source.is_none() && handle_source.is_none() && base_source.is_none() {
+            return Err("读取内存链缺少句柄或模块地址输入".to_owned());
+        }
+        let offsets = candidate
+            .offsets
+            .iter()
+            .map(|offset| format!("0x{offset:X}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (address, chain) = if let Some(module_node) = module_source {
+            let Some(module) = self.graph.node_mut(module_node) else {
+                return Err("模块节点不存在".to_owned());
+            };
+            let NodeKind::Module { module: name } = &mut module.kind else {
+                return Err("模块输入无效".to_owned());
+            };
+            *name = candidate.module.clone();
+            (candidate.module_offset, offsets)
+        } else {
+            (candidate.absolute_base, offsets)
+        };
+        let Some(node) = self.graph.node_mut(matrix_node) else {
+            return Err("矩阵读取节点不存在".to_owned());
+        };
+        let NodeKind::ReadMemory {
+            address: current_address,
+            offsets: current_offsets,
+            size,
+            value_type,
+            count,
+        } = &mut node.kind
+        else {
+            return Err("矩阵输入不是读取内存链节点".to_owned());
+        };
+        *current_address = address as u64;
+        *current_offsets = chain.clone();
+        *size = 64;
+        *value_type = ValueType::F32;
+        *count = 16;
+        self.selected = Some(matrix_node);
+        self.selected_nodes.clear();
+        self.selected_nodes.insert(matrix_node);
+        self.sync_runtime_graph();
+        self.overlay.update_graph(&self.graph);
+        let suffix = if chain.is_empty() {
+            format!(" + 0x{address:X}")
+        } else {
+            format!(" + 0x{address:X} → {chain}")
+        };
+        Ok(format!("已找到矩阵：{}{}", candidate.module, suffix))
     }
 
     fn choose_process(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
