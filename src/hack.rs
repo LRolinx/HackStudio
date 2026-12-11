@@ -629,6 +629,12 @@ fn orthonormal_score(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
 }
 
 fn view_matrix_score(matrix: &[f32; 16]) -> Option<f32> {
+    if matrix
+        .iter()
+        .any(|value| !value.is_finite() || value.abs() > 10_000_000.0)
+    {
+        return None;
+    }
     let row_score = orthonormal_score(
         [matrix[0], matrix[1], matrix[2]],
         [matrix[4], matrix[5], matrix[6]],
@@ -642,7 +648,7 @@ fn view_matrix_score(matrix: &[f32; 16]) -> Option<f32> {
     ) + vector_length([matrix[3], matrix[7], matrix[11]])
         + (matrix[15] - 1.0).abs();
     let mut score = row_score.min(column_score);
-    if score > 0.35 {
+    if !score.is_finite() || score > 0.35 {
         return None;
     }
     let row_translation = vector_length([matrix[3], matrix[7], matrix[11]]);
@@ -657,23 +663,46 @@ fn known_engine_matrix(handle: HANDLE, modules: &[ModuleInfo]) -> Option<MatrixC
     let engine = modules
         .iter()
         .find(|module| module.name.eq_ignore_ascii_case("engine.dll"))?;
-    let pointer_address = engine.base.checked_add(0x0069_8F18)?;
-    let pointer = read_usize_at(handle, pointer_address)?;
-    if pointer == 0 {
-        return None;
+    if let Some(pointer_address) = engine.base.checked_add(0x0069_8F18)
+        && let Some(pointer) = read_usize_at(handle, pointer_address)
+        && pointer != 0
+        && let Some(matrix_address) = pointer.checked_add(0x2D4)
+        && let Ok(bytes) = read_process_bytes(handle, matrix_address, MATRIX_BYTES)
+        && let Some(matrix) = matrix_values(&bytes)
+        && let Some(score) = view_matrix_score(&matrix)
+    {
+        return Some(MatrixCandidate {
+            module: engine.name.clone(),
+            module_offset: 0x0069_8F18,
+            absolute_base: pointer_address,
+            offsets: vec![0x2D4],
+            matrix_address,
+            score,
+        });
     }
-    let matrix_address = pointer.checked_add(0x2D4)?;
-    let bytes = read_process_bytes(handle, matrix_address, MATRIX_BYTES).ok()?;
-    let matrix = matrix_values(&bytes)?;
-    let score = view_matrix_score(&matrix)?;
-    Some(MatrixCandidate {
-        module: engine.name.clone(),
-        module_offset: 0x0069_8F18,
-        absolute_base: pointer_address,
-        offsets: vec![0x2D4],
-        matrix_address,
-        score,
-    })
+    for offset in [0x0069_9E54, 0x006A_116C] {
+        let Some(matrix_address) = engine.base.checked_add(offset) else {
+            continue;
+        };
+        let Ok(bytes) = read_process_bytes(handle, matrix_address, MATRIX_BYTES) else {
+            continue;
+        };
+        let Some(matrix) = matrix_values(&bytes) else {
+            continue;
+        };
+        let Some(score) = view_matrix_score(&matrix) else {
+            continue;
+        };
+        return Some(MatrixCandidate {
+            module: engine.name.clone(),
+            module_offset: offset,
+            absolute_base: matrix_address,
+            offsets: Vec::new(),
+            matrix_address,
+            score,
+        });
+    }
+    None
 }
 
 fn readable_protection(protection: u32) -> bool {
@@ -1038,6 +1067,9 @@ mod tests {
             1.2, 0.0, 0.0, 0.0, 0.0, 1.7, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 0.0,
         ];
         assert!(view_matrix_score(&projection).is_none());
+        let mut overflowed = matrix;
+        overflowed[3] = f32::MAX / 4.0;
+        assert!(view_matrix_score(&overflowed).is_none());
     }
 
     #[test]
