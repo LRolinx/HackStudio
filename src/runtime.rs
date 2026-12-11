@@ -8,7 +8,7 @@ use std::sync::{
     mpsc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 
 const READ_BUFFER_BYTES: usize = 64;
@@ -943,6 +943,61 @@ mod tests {
         assert!(runtime.is_running());
         runtime.stop();
         assert_eq!(runtime.status(), "已停止");
+    }
+
+    #[test]
+    fn updated_drawing_parameters_apply_while_looping() {
+        let mut graph = Graph::new();
+        let loop_node = graph.add_node(NodeKind::Loop { outputs: 1 }, 0.0, 0.0);
+        let crosshair = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            100.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: loop_node,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: loop_node,
+            output: "next".to_owned(),
+            to: crosshair,
+            input: "flow".to_owned(),
+        });
+        let overlay = SharedOverlay::new(&graph);
+        let mut runtime = RuntimeHandle::start(graph.clone(), overlay.clone());
+
+        if let Some(node) = graph.node_mut(crosshair) {
+            node.kind = NodeKind::Crosshair {
+                size: 42.0,
+                color: 0x59C98E,
+            };
+        }
+        assert!(runtime.update_graph(graph));
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let updated = overlay.shapes().iter().any(|shape| {
+                matches!(
+                    shape,
+                    OverlayShape::Crosshair { size, .. } if (*size - 42.0).abs() < f32::EPSILON
+                )
+            });
+            if updated {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "运行中修改绘制尺寸后未更新叠加层"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        runtime.stop();
     }
 
     #[test]

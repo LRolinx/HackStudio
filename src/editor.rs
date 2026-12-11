@@ -709,9 +709,7 @@ impl Editor {
             }
             _ => {}
         }
-        if matches!(field, NodeField::ReadCount) {
-            self.sync_runtime_graph();
-        }
+        self.sync_runtime_graph();
     }
 
     fn select_node(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -3884,6 +3882,7 @@ impl Editor {
             }
         }
         self.overlay.update_graph(&self.graph);
+        self.sync_runtime_graph();
         cx.notify();
     }
 
@@ -3904,6 +3903,7 @@ impl Editor {
             }
         }
         self.overlay.update_graph(&self.graph);
+        self.sync_runtime_graph();
         self.status = "图片路径已更新".to_owned();
         cx.notify();
     }
@@ -3996,6 +3996,7 @@ impl Editor {
         };
         if updated {
             self.overlay.update_graph(&self.graph);
+            self.sync_runtime_graph();
             cx.notify();
         }
     }
