@@ -951,6 +951,7 @@ impl UnknownFloatScan {
         player_position: [f32; 3],
     ) -> Result<Vec<MatrixCandidate>, String> {
         const MATRIX_FLOAT_ADDRESS_LIMIT: usize = 10_000;
+        const MATRIX_MATRIX_CANDIDATE_LIMIT: usize = MATRIX_FLOAT_ADDRESS_LIMIT * 16;
         if self.candidate_count == 0 {
             return Err("没有候选浮点地址".to_owned());
         }
@@ -998,7 +999,7 @@ impl UnknownFloatScan {
                 continue;
             };
             let camera_error = matrix_camera_error(&matrix, player_position);
-            if camera_error > 5.0 {
+            if !camera_error.is_finite() || camera_error > 5.0 {
                 continue;
             }
             let module = modules.iter().find(|module| {
@@ -1029,12 +1030,12 @@ impl UnknownFloatScan {
         if candidates.is_empty() {
             return Err("浮点地址筛选后没有找到符合玩家坐标的 4×4 矩阵".to_owned());
         }
-        if candidates.len() > MATRIX_FLOAT_ADDRESS_LIMIT {
+        if candidates.len() > MATRIX_MATRIX_CANDIDATE_LIMIT {
             return Err(format!(
                 "浮点地址只剩 {} 个，但组合出 {} 个矩阵地址，超过验证上限 {}",
                 self.candidate_count,
                 candidates.len(),
-                MATRIX_FLOAT_ADDRESS_LIMIT
+                MATRIX_MATRIX_CANDIDATE_LIMIT
             ));
         }
         Ok(candidates)
@@ -1500,6 +1501,71 @@ pub fn filter_matrix_candidates(
             Err("该视角位置没有筛出矩阵地址".to_owned())
         } else {
             Ok(remaining)
+        }
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+pub fn filter_matrix_candidates_in_game_window(
+    pid: u32,
+    candidates: &[MatrixCandidate],
+    original_position: [f32; 3],
+    current_position: [f32; 3],
+) -> Result<Vec<MatrixCandidate>, String> {
+    if candidates.is_empty() {
+        return Err("没有候选矩阵地址".to_owned());
+    }
+    let handle =
+        HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
+    let result = (|| {
+        let hwnd =
+            find_winhwnd_by_pid(pid).ok_or_else(|| format!("进程 {pid} 没有可见游戏窗口"))?;
+        let info = get_window_info(Some(hwnd)).ok_or_else(|| "读取游戏窗口信息失败".to_owned())?;
+        let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
+        let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
+        let mut visible = Vec::new();
+        for candidate in candidates {
+            let Ok(bytes) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
+            else {
+                continue;
+            };
+            let Some(matrix) = matrix_values(&bytes) else {
+                continue;
+            };
+            let Some(score) = view_matrix_score(&matrix) else {
+                continue;
+            };
+            let camera_error = matrix_camera_error(&matrix, current_position);
+            if !camera_error.is_finite() || camera_error > 5.0 {
+                continue;
+            }
+            let Some([screen_x, screen_y]) =
+                world_to_screen(original_position, matrix, width, height)
+            else {
+                continue;
+            };
+            if screen_x.is_finite()
+                && screen_y.is_finite()
+                && (0.0..=width).contains(&screen_x)
+                && (0.0..=height).contains(&screen_y)
+            {
+                let mut candidate = candidate.clone();
+                candidate.score = score;
+                candidate.camera_error = Some(camera_error);
+                visible.push(candidate);
+            }
+        }
+        visible.sort_by(|left, right| {
+            left.camera_error
+                .unwrap_or(f32::INFINITY)
+                .total_cmp(&right.camera_error.unwrap_or(f32::INFINITY))
+                .then_with(|| left.score.total_cmp(&right.score))
+        });
+        if visible.is_empty() {
+            Err("原站立坐标没有投影到当前游戏窗口内".to_owned())
+        } else {
+            Ok(visible)
         }
     })();
     let _ = unsafe { CloseHandle(handle) };
