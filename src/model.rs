@@ -3,9 +3,9 @@ use std::collections::HashSet;
 
 pub const GRAPH_FORMAT_VERSION: u32 = 1;
 pub const NODE_WIDTH: f32 = 260.0;
-pub const NODE_HEADER_HEIGHT: f32 = 38.0;
-pub const NODE_PORT_ROW_HEIGHT: f32 = 22.0;
-pub const NODE_BODY_HEIGHT: f32 = 54.0;
+pub const NODE_HEADER_HEIGHT: f32 = 40.0;
+pub const NODE_DIVIDER_HEIGHT: f32 = 1.0;
+pub const NODE_PORT_ROW_HEIGHT: f32 = 24.0;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
@@ -265,6 +265,7 @@ impl NodeKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn summary(&self) -> String {
         match self {
             Self::Start => "流程入口".to_owned(),
@@ -645,8 +646,17 @@ impl Graph {
 }
 
 pub fn node_height(kind: &NodeKind) -> f32 {
-    let rows = kind.inputs().len().max(kind.outputs().len()) as f32;
-    NODE_HEADER_HEIGHT + NODE_BODY_HEIGHT + rows.max(1.0) * NODE_PORT_ROW_HEIGHT
+    let rows = kind.inputs().len().max(kind.outputs().len());
+    node_base_height(kind) + NODE_DIVIDER_HEIGHT + NODE_PORT_ROW_HEIGHT * rows as f32
+}
+
+fn node_base_height(kind: &NodeKind) -> f32 {
+    match kind {
+        NodeKind::Start | NodeKind::Comment { .. } => 132.0,
+        NodeKind::Process { .. } | NodeKind::Module { .. } => 164.0,
+        NodeKind::ReadMemory { .. } | NodeKind::WriteMemory { .. } => 176.0,
+        NodeKind::BoxOverlay { .. } | NodeKind::Crosshair { .. } => 164.0,
+    }
 }
 
 pub fn port_color(kind: PortKind) -> u32 {
