@@ -66,17 +66,13 @@ impl RuntimeHandle {
                     }
                     Err(error) => {
                         if let Ok(mut status) = status_worker.lock() {
-                            *status = error;
+                            *status = format!("等待重试：{error}");
                         }
-                        running_worker.store(false, Ordering::Release);
-                        break;
                     }
                 }
                 thread::sleep(Duration::from_millis(16));
             }
-            if let Ok(mut status) = status_worker.lock()
-                && status.as_str() == "运行中"
-            {
+            if let Ok(mut status) = status_worker.lock() {
                 *status = "已停止".to_owned();
             }
         });
@@ -391,5 +387,21 @@ mod tests {
             encode_value(ValueType::U32, "100").unwrap(),
             100u32.to_le_bytes()
         );
+    }
+
+    #[test]
+    fn frame_errors_do_not_end_the_run() {
+        let mut graph = Graph::new();
+        graph.nodes.push(graph.nodes[0].clone());
+        let overlay = SharedOverlay::new(&graph);
+        let mut runtime = RuntimeHandle::start(graph, overlay);
+
+        thread::sleep(Duration::from_millis(50));
+
+        assert!(runtime.is_running());
+        assert!(runtime.status().starts_with("等待重试："));
+        runtime.stop();
+        assert!(!runtime.is_running());
+        assert_eq!(runtime.status(), "已停止");
     }
 }
