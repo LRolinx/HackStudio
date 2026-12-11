@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions, create_dir_all, remove_file};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{CloseHandle, LPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -592,6 +592,7 @@ pub enum ScreenQuadrant {
 }
 
 const MATRIX_BYTES: usize = std::mem::size_of::<f32>() * 16;
+pub const MATRIX_LOOKUP_CANCELLED: &str = "矩阵查找已停止";
 const MATRIX_SCAN_CHUNK: usize = 64 * 1024;
 const MATRIX_SCAN_OVERLAP: usize = MATRIX_BYTES - 4;
 const MATRIX_SCAN_LIMIT: usize = 256 * 1024 * 1024;
@@ -612,6 +613,7 @@ pub struct UnknownFloatScan {
     candidate_count: usize,
     snapshot: Option<File>,
     snapshot_path: PathBuf,
+    cancel: std::sync::Arc<AtomicBool>,
 }
 
 impl Drop for UnknownFloatScan {
@@ -711,7 +713,14 @@ fn float_mask_count(mask: &[u64]) -> usize {
 }
 
 impl UnknownFloatScan {
-    pub fn scan(pid: u32, mut report_count: impl FnMut(usize)) -> Result<Self, String> {
+    pub fn scan(
+        pid: u32,
+        cancel: std::sync::Arc<AtomicBool>,
+        mut report_count: impl FnMut(usize),
+    ) -> Result<Self, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
         let handle =
             HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
         let (mut snapshot, snapshot_path) = match create_unknown_float_snapshot(pid) {
@@ -733,6 +742,9 @@ impl UnknownFloatScan {
             let mut cursor = 0x10000usize;
 
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+                }
                 let mut info = MEMORY_BASIC_INFORMATION::default();
                 let queried = unsafe {
                     VirtualQueryEx(
@@ -755,6 +767,9 @@ impl UnknownFloatScan {
                         address = address.saturating_add(4 - misalignment);
                     }
                     while address.saturating_add(4) <= region_end {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+                        }
                         let available = region_end.saturating_sub(address);
                         let length = available.min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
                         if length < 4 {
@@ -810,6 +825,7 @@ impl UnknownFloatScan {
                 candidate_count,
                 snapshot: Some(snapshot),
                 snapshot_path,
+                cancel,
             }),
             Err(error) => {
                 drop(snapshot);
@@ -824,6 +840,10 @@ impl UnknownFloatScan {
 
     pub fn candidate_count(&self) -> usize {
         self.candidate_count
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
     }
 
     pub fn snapshot_current_values(&mut self) -> Result<usize, String> {
@@ -875,10 +895,16 @@ impl UnknownFloatScan {
     }
 
     fn filter_values(&mut self, sample_ms: u64, retain_changed: bool) -> Result<usize, String> {
+        if self.is_cancelled() {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
         if self.candidate_count == 0 {
             return Err("没有候选浮点地址".to_owned());
         }
         std::thread::sleep(std::time::Duration::from_millis(sample_ms));
+        if self.is_cancelled() {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
 
         let handle = self.handle;
         let snapshot = self
@@ -888,6 +914,9 @@ impl UnknownFloatScan {
         let mut active_count = 0usize;
 
         for region in &mut self.regions {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
             let float_count = region.length / 4;
             let active = region
                 .active
@@ -895,6 +924,9 @@ impl UnknownFloatScan {
                 .unwrap_or_else(|| full_float_mask(float_count));
             let mut next_active = vec![0u64; active.len()];
             for chunk_start in (0..region.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+                }
                 let length = (region.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
                 let first_float = chunk_start / 4;
                 let chunk_float_count = length / 4;
@@ -977,13 +1009,22 @@ impl UnknownFloatScan {
         &mut self,
         player_position: [f32; 3],
     ) -> Result<Vec<MatrixCandidate>, String> {
+        if self.is_cancelled() {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
         if self.candidate_count == 0 {
             return Err("没有候选浮点地址".to_owned());
         }
         let mut base_ranges = Vec::<(usize, usize)>::new();
         for region in &self.regions {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
             let float_count = region.length / 4;
             for index in 0..float_count {
+                if index % 262_144 == 0 && self.cancel.load(Ordering::Acquire) {
+                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+                }
                 let active = region
                     .active
                     .as_ref()
@@ -1005,8 +1046,15 @@ impl UnknownFloatScan {
         let modules = enumerate_modules(self.pid);
         let mut candidates = Vec::new();
         for (start, end) in base_ranges {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
             let mut address = start;
+            let mut candidate_index = 0usize;
             while address <= end {
+                if candidate_index % 256 == 0 && self.cancel.load(Ordering::Acquire) {
+                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+                }
                 if let Some(bytes) = self.read_matrix_snapshot(address)
                     && let Some(matrix) = matrix_values(&bytes)
                     && let Some((layout, score)) = preferred_matrix_layout(&matrix)
@@ -1036,6 +1084,7 @@ impl UnknownFloatScan {
                     Some(next) => address = next,
                     None => break,
                 }
+                candidate_index = candidate_index.saturating_add(1);
             }
         }
         candidates.sort_by(|left, right| {
@@ -1522,6 +1571,7 @@ pub fn filter_matrix_candidates(
     candidates: &[MatrixCandidate],
     original_position: [f32; 3],
     expected_quadrant: ScreenQuadrant,
+    cancel: &AtomicBool,
 ) -> Result<Vec<MatrixCandidate>, String> {
     if candidates.is_empty() {
         return Err("没有候选矩阵地址".to_owned());
@@ -1535,7 +1585,10 @@ pub fn filter_matrix_candidates(
         let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
         let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
         let mut remaining = Vec::new();
-        for candidate in candidates {
+        for (index, candidate) in candidates.iter().enumerate() {
+            if index % 256 == 0 && cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
             let Ok(bytes) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
             else {
                 continue;

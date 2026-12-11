@@ -704,14 +704,15 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 可用节点类型（kind）与 props：\n\
 - start：开始节点，无 props。\n\
 - loop：持续循环控制节点，无 props。输入 flow；输出 next，不放多个分支。\n\
-- loop_dispatch：循环分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 flow；按输出 1、2、3…依次执行各分支。\n\
+- flow_dispatch：流程分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 flow；按输出 1、2、3…依次执行各分支。\n\
+- result_dispatch：结果分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 result；输出 result、result_2、result_3…，都透传同一个结果。\n\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
 - game_window：获取游戏窗口，无 props。输入 flow、process；输出 next、window。window 包含客户端位置、宽高和桌面尺寸。\n\
 - handle_dispatch：句柄分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
-- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera；输出 matrix。同时按小键盘 -/+ 启动初始单浮点扫描，之后由用户手动按 + 筛选变化值、按 - 筛选未变化值；候选生成不设一万数量限制，用户觉得足够时随时同时按 -/+ 生成矩阵候选。移动后等坐标稳定，同时按小键盘 +/- 开始四角验证。十字分割线仅覆盖游戏客户区，每个象限不播放倒计时，用户准备好后直接按 + 确认；验证会同时保留横竖两种矩阵投影方向，评分和摄像机误差不提前删除候选。预览显示客户区中心十字线、到投影点的连线和圆圈，并随玩家移动、视角及地址切换实时更新。\n\
+- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera；输出 matrix。同时按小键盘 -/+ 启动初始单浮点扫描，之后由用户手动按 + 筛选变化值、按 - 筛选未变化值；候选生成不设一万数量限制，用户觉得足够时随时同时按 -/+ 生成矩阵候选。界面提供“停止查找”，可取消扫描、手动筛选、移动等待和四角验证。移动后等坐标稳定，同时按小键盘 +/- 开始四角验证。十字分割线仅覆盖游戏客户区，每个象限不播放倒计时，用户准备好后直接按 + 确认；验证会同时保留横竖两种矩阵投影方向，评分和摄像机误差不提前删除候选。预览显示客户区中心十字线、到投影点的连线和圆圈，并随玩家移动、视角及地址切换实时更新。\n\
 - world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
 value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\
@@ -1217,7 +1218,12 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
         "loop" | "循环" => NodeKind::Loop {
             outputs: prop_u32(props, "outputs", 4).clamp(1, 8),
         },
-        "loop_dispatch" | "循环分发" => NodeKind::LoopDispatch {
+        "flow_dispatch" | "流程分发" | "loop_dispatch" | "循环分发" => {
+            NodeKind::FlowDispatch {
+                outputs: prop_u32(props, "outputs", 2).max(1),
+            }
+        }
+        "result_dispatch" | "结果分发" => NodeKind::ResultDispatch {
             outputs: prop_u32(props, "outputs", 2).max(1),
         },
         "process" | "查找进程" | "进程" => NodeKind::Process {
@@ -1339,7 +1345,9 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             }
             Ok(())
         }
-        NodeKind::LoopDispatch { outputs } | NodeKind::HandleDispatch { outputs } => {
+        NodeKind::FlowDispatch { outputs }
+        | NodeKind::ResultDispatch { outputs }
+        | NodeKind::HandleDispatch { outputs } => {
             if props.get("outputs").is_some() {
                 *outputs = prop_u32(props, "outputs", *outputs).max(1);
             }
@@ -1716,6 +1724,14 @@ mod tests {
                 .unwrap(),
             NodeKind::MatrixFinder { address, offsets }
                 if address == 0x1234 && offsets == "0x2D4"
+        ));
+        assert!(matches!(
+            node_kind_from_ai("flow_dispatch", &json!({"outputs":4})).unwrap(),
+            NodeKind::FlowDispatch { outputs: 4 }
+        ));
+        assert!(matches!(
+            node_kind_from_ai("result_dispatch", &json!({"outputs":3})).unwrap(),
+            NodeKind::ResultDispatch { outputs: 3 }
         ));
         assert!(matches!(
             node_kind_from_ai(

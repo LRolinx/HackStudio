@@ -409,11 +409,12 @@ impl RuntimeEvaluator<'_> {
             };
             let is_control_flow = matches!(
                 node.kind,
-                NodeKind::Start | NodeKind::Loop { .. } | NodeKind::LoopDispatch { .. }
+                NodeKind::Start | NodeKind::Loop { .. } | NodeKind::FlowDispatch { .. }
             );
             let is_action = matches!(
                 node.kind,
                 NodeKind::Process { .. }
+                    | NodeKind::ResultDispatch { .. }
                     | NodeKind::HandleDispatch { .. }
                     | NodeKind::Module { .. }
                     | NodeKind::GameWindow
@@ -465,7 +466,7 @@ impl RuntimeEvaluator<'_> {
         let result = match node.kind {
             NodeKind::Start
             | NodeKind::Loop { .. }
-            | NodeKind::LoopDispatch { .. }
+            | NodeKind::FlowDispatch { .. }
             | NodeKind::Group { .. }
             | NodeKind::Comment { .. } => None,
             NodeKind::Process { name, .. } => {
@@ -487,6 +488,10 @@ impl RuntimeEvaluator<'_> {
                     return Err(format!("节点 {id} 的句柄输入无效"));
                 };
                 Some(value)
+            }
+            NodeKind::ResultDispatch { .. } => {
+                let result_id = self.input_source(id, "result")?;
+                self.eval(result_id)?
             }
             NodeKind::Module { module } => {
                 let process_id = self.input_source(id, "process")?;
@@ -1162,9 +1167,9 @@ mod tests {
     }
 
     #[test]
-    fn loop_dispatch_outputs_execute_in_port_order() {
+    fn flow_dispatch_outputs_execute_in_port_order() {
         let mut graph = Graph::new();
-        let dispatch = graph.add_node(NodeKind::LoopDispatch { outputs: 3 }, 0.0, 100.0);
+        let dispatch = graph.add_node(NodeKind::FlowDispatch { outputs: 3 }, 0.0, 100.0);
         let third = graph.add_node(
             NodeKind::Crosshair {
                 size: 18.0,
@@ -1250,6 +1255,40 @@ mod tests {
                 handle: 0x456
             })
         ));
+    }
+
+    #[test]
+    fn result_dispatch_passes_the_same_value() {
+        let mut graph = Graph::new();
+        let source = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0,
+                offsets: "0".to_owned(),
+                size: 4,
+                value_type: ValueType::F32,
+                count: 1,
+            },
+            0.0,
+            0.0,
+        );
+        let dispatch = graph.add_node(NodeKind::ResultDispatch { outputs: 3 }, 0.0, 100.0);
+        graph.edges.push(crate::model::Edge {
+            from: source,
+            output: "value".to_owned(),
+            to: dispatch,
+            input: "result".to_owned(),
+        });
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        evaluator
+            .values
+            .insert(source, RuntimeValue::Bytes(vec![1, 2, 3, 4]));
+
+        let value = evaluator.eval(dispatch).unwrap();
+        assert!(matches!(value, Some(RuntimeValue::Bytes(bytes)) if bytes == vec![1, 2, 3, 4]));
     }
 
     #[test]

@@ -28,6 +28,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ADD, VK_SUBTRACT};
@@ -199,6 +200,7 @@ struct ProcessPickerEntry {
 struct MatrixLookupJob {
     receiver: Receiver<Result<MatrixJobResult, String>>,
     stage: MatrixJobStage,
+    cancel: Arc<AtomicBool>,
 }
 
 impl MatrixLookupJob {
@@ -379,14 +381,17 @@ fn announce_matrix_lookup_failure(
     voice::play_blocking(VoicePrompt::MatrixRetry);
 }
 
-fn wait_for_fresh_key_press(virtual_key: i32) {
+fn wait_for_fresh_key_press(virtual_key: i32, cancel: &AtomicBool) -> bool {
     let mut released = false;
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let down = unsafe { GetAsyncKeyState(virtual_key) } as u16 & 0x8000 != 0;
         if !down {
             released = true;
         } else if released {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
@@ -402,6 +407,7 @@ struct MatrixCalibrationState {
     preview_index: usize,
     preview_ready: bool,
     quad_validation_started: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 pub struct Editor {
@@ -3018,7 +3024,7 @@ impl Editor {
                         .child(format!("循环控制节点 · {outputs} 个兼容输出")),
                 );
             }
-            NodeKind::LoopDispatch { outputs } => {
+            NodeKind::FlowDispatch { outputs } => {
                 detail = detail
                     .child(
                         div()
@@ -3032,20 +3038,53 @@ impl Editor {
                             .gap(px(6.0))
                             .child(
                                 button(
-                                    format!("loop-dispatch-add-{}", node.id),
+                                    format!("flow-dispatch-add-{}", node.id),
                                     format!("添加输出 · {outputs}"),
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.add_loop_dispatch_output(detail_node_id, cx);
+                                        this.add_flow_dispatch_output(detail_node_id, cx);
                                         cx.stop_propagation();
                                     },
                                 )),
                             )
                             .child(
-                                button(format!("loop-dispatch-remove-{}", node.id), "减少输出")
+                                button(format!("flow-dispatch-remove-{}", node.id), "减少输出")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_loop_dispatch_output(detail_node_id, cx);
+                                        this.remove_flow_dispatch_output(detail_node_id, cx);
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                    );
+            }
+            NodeKind::ResultDispatch { outputs } => {
+                detail = detail
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("把同一个结果分发到多个数值输出"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                button(
+                                    format!("result-dispatch-add-{}", node.id),
+                                    format!("添加结果 · {outputs}"),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.add_result_dispatch_output(detail_node_id, cx);
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(format!("result-dispatch-remove-{}", node.id), "减少结果")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_result_dispatch_output(detail_node_id, cx);
                                         cx.stop_propagation();
                                     })),
                             ),
@@ -4184,15 +4223,15 @@ impl Editor {
         cx.notify();
     }
 
-    fn add_loop_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn add_flow_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(node) = self.graph.node_mut(id) else {
             return;
         };
-        let NodeKind::LoopDispatch { outputs } = &mut node.kind else {
+        let NodeKind::FlowDispatch { outputs } = &mut node.kind else {
             return;
         };
         *outputs = outputs.saturating_add(1);
-        self.status = format!("循环分发输出已增加到 {}", *outputs);
+        self.status = format!("流程分发输出已增加到 {}", *outputs);
         self.sync_runtime_graph();
         cx.notify();
     }
@@ -4210,15 +4249,28 @@ impl Editor {
         cx.notify();
     }
 
-    fn remove_loop_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn add_result_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(node) = self.graph.node_mut(id) else {
+            return;
+        };
+        let NodeKind::ResultDispatch { outputs } = &mut node.kind else {
+            return;
+        };
+        *outputs = outputs.saturating_add(1);
+        self.status = format!("结果分发输出已增加到 {}", *outputs);
+        self.sync_runtime_graph();
+        cx.notify();
+    }
+
+    fn remove_flow_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(outputs) = self.graph.node(id).and_then(|node| match node.kind {
-            NodeKind::LoopDispatch { outputs } => Some(outputs),
+            NodeKind::FlowDispatch { outputs } => Some(outputs),
             _ => None,
         }) else {
             return;
         };
         if outputs <= 1 {
-            self.status = "循环分发至少保留 1 个输出".to_owned();
+            self.status = "流程分发至少保留 1 个输出".to_owned();
             cx.notify();
             return;
         }
@@ -4237,7 +4289,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        let Some(NodeKind::LoopDispatch { outputs: count }) =
+        let Some(NodeKind::FlowDispatch { outputs: count }) =
             self.graph.node_mut(id).map(|node| &mut node.kind)
         else {
             return;
@@ -4251,7 +4303,7 @@ impl Editor {
         {
             self.pending_connection = None;
         }
-        self.status = format!("循环分发输出已减少到 {remaining}");
+        self.status = format!("流程分发输出已减少到 {remaining}");
         self.sync_runtime_graph();
         cx.notify();
     }
@@ -4298,6 +4350,48 @@ impl Editor {
             self.pending_connection = None;
         }
         self.status = format!("句柄分发输出已减少到 {remaining}");
+        self.sync_runtime_graph();
+        cx.notify();
+    }
+
+    fn remove_result_dispatch_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(outputs) = self.graph.node(id).and_then(|node| match node.kind {
+            NodeKind::ResultDispatch { outputs } => Some(outputs),
+            _ => None,
+        }) else {
+            return;
+        };
+        if outputs <= 1 {
+            self.status = "结果分发至少保留 1 个输出".to_owned();
+            cx.notify();
+            return;
+        }
+        let last_output = format!("result_{outputs}");
+        if self
+            .graph
+            .edges
+            .iter()
+            .any(|edge| edge.from == id && edge.output == last_output)
+        {
+            self.status = "最后一个结果输出仍有连线，请先删除该连线".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some(NodeKind::ResultDispatch { outputs: count }) =
+            self.graph.node_mut(id).map(|node| &mut node.kind)
+        else {
+            return;
+        };
+        *count -= 1;
+        let remaining = *count;
+        if self
+            .pending_connection
+            .as_ref()
+            .is_some_and(|(from, output)| *from == id && output == &last_output)
+        {
+            self.pending_connection = None;
+        }
+        self.status = format!("结果分发输出已减少到 {remaining}");
         self.sync_runtime_graph();
         cx.notify();
     }
@@ -4404,6 +4498,21 @@ impl Editor {
                 cx.stop_propagation();
             })),
         );
+        if self.matrix_job.is_some()
+            || self
+                .matrix_calibration
+                .as_ref()
+                .is_some_and(|state| !state.preview_ready)
+        {
+            controls = controls.child(
+                button(format!("matrix-stop-{}", node.id), "停止查找").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.stop_matrix_lookup(cx);
+                        cx.stop_propagation();
+                    },
+                )),
+            );
+        }
         if self
             .matrix_calibration
             .as_ref()
@@ -4456,6 +4565,21 @@ impl Editor {
                 },
             ))
             .into_any_element()
+    }
+
+    fn stop_matrix_lookup(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.matrix_job.as_ref() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        if let Some(state) = self.matrix_calibration.as_ref() {
+            state.cancel.store(true, Ordering::Release);
+        }
+        self.matrix_job = None;
+        self.matrix_calibration = None;
+        self.overlay.set_shapes(Vec::new());
+        self.overlay.set_enabled(false);
+        self.status = "矩阵查找已停止".to_owned();
+        cx.notify();
     }
 
     fn upstream_process_node(&self, node_id: u64) -> Option<u64> {
@@ -4558,12 +4682,22 @@ impl Editor {
             Some(camera_position),
         ));
         overlay.set_enabled(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            voice::announce_blocking(
-                "请先站在选定位置并保持角色不动。同时按下小键盘减号和加号，开始单浮点扫描",
-            );
+            let speech_cancel = Arc::clone(&worker_cancel);
+            let speech = std::thread::spawn(move || {
+                if !speech_cancel.load(Ordering::Acquire) {
+                    voice::announce_blocking(
+                        "请先站在选定位置并保持角色不动。同时按下小键盘减号和加号，开始单浮点扫描",
+                    );
+                }
+            });
             loop {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
                 let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
                 if plus && minus {
@@ -4571,27 +4705,41 @@ impl Editor {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
+            let _ = speech.join();
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
             overlay.set_shapes(matrix_status_shapes(
                 "正在扫描目标进程的单浮点地址",
                 None,
                 Some(camera_position),
             ));
-            let mut scan = match crate::hack::UnknownFloatScan::scan(pid, |count| {
-                overlay.set_shapes(matrix_progress_shapes(
-                    "未知初始单浮点地址",
-                    count,
-                    None,
-                    Some(camera_position),
-                ));
-            }) {
+            let mut scan = match crate::hack::UnknownFloatScan::scan(
+                pid,
+                Arc::clone(&worker_cancel),
+                |count| {
+                    overlay.set_shapes(matrix_progress_shapes(
+                        "未知初始单浮点地址",
+                        count,
+                        None,
+                        Some(camera_position),
+                    ));
+                },
+            ) {
                 Ok(scan) => scan,
                 Err(error) => {
+                    if worker_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
                     announce_matrix_lookup_failure(&overlay, &error, camera_position);
                     let _ = sender.send(Err(error));
                     return;
                 }
             };
             let mut float_count = scan.candidate_count();
+            if scan.is_cancelled() {
+                return;
+            }
             overlay.set_shapes(matrix_progress_shapes(
                 "未知初始单浮点地址",
                 float_count,
@@ -4601,12 +4749,18 @@ impl Editor {
             voice::announce_blocking(
                 "初始扫描完成。转动视角后按加号筛选变化地址；停止并保持静止后按减号筛选未变化地址。需要生成矩阵候选时，同时按下小键盘减号和加号，四角验证会继续过滤无关地址",
             );
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
             let _ = sender.send(Ok(MatrixJobResult::ManualReady(float_count)));
             let mut plus_was_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
             let mut minus_was_down =
                 unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(40));
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
                 let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
                 let plus_started = plus && !plus_was_down;
@@ -4639,6 +4793,9 @@ impl Editor {
                 float_count = match filtered {
                     Ok(count) => count,
                     Err(error) => {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return;
+                        }
                         announce_matrix_lookup_failure(&overlay, &error, camera_position);
                         let _ = sender.send(Err(error));
                         return;
@@ -4665,6 +4822,9 @@ impl Editor {
             let candidates = match scan.matrix_candidates(camera_position) {
                 Ok(candidates) => candidates,
                 Err(error) => {
+                    if worker_cancel.load(Ordering::Acquire) {
+                        return;
+                    }
                     announce_matrix_lookup_failure(&overlay, &error, camera_position);
                     let _ = sender.send(Err(error));
                     return;
@@ -4679,11 +4839,15 @@ impl Editor {
             voice::announce_blocking(
                 "矩阵候选已生成。请移动到新位置，等坐标稳定后看向原站立位置，同时按小键盘减号和加号开始验证",
             );
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
             let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
             stage: MatrixJobStage::Prepare,
+            cancel: Arc::clone(&cancel),
         });
         self.matrix_calibration = Some(MatrixCalibrationState {
             target_node: finder_node,
@@ -4695,6 +4859,7 @@ impl Editor {
             preview_index: 0,
             preview_ready: false,
             quad_validation_started: false,
+            cancel,
         });
         self.status = format!("等待同时按小键盘 - 和 + 开始扫描 {name}");
         self.poll_matrix_lookup(cx);
@@ -4702,7 +4867,7 @@ impl Editor {
     }
 
     fn start_quad_validation(&mut self, cx: &mut Context<Self>) {
-        let Some((camera_node, pid, original_position, candidates)) =
+        let Some((camera_node, pid, original_position, candidates, cancel)) =
             self.matrix_calibration.as_ref().and_then(|state| {
                 (!state.preview_ready && !state.quad_validation_started).then(|| {
                     (
@@ -4710,6 +4875,7 @@ impl Editor {
                         state.pid,
                         state.original_position,
                         state.candidates.clone(),
+                        Arc::clone(&state.cancel),
                     )
                 })
             })
@@ -4737,6 +4903,7 @@ impl Editor {
             current_matrix_guide_rect(pid),
         ));
         overlay.set_enabled(true);
+        let job_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let mut remaining = candidates;
@@ -4761,6 +4928,9 @@ impl Editor {
                     crate::hack::ScreenQuadrant::LeftBottom,
                 ),
             ] {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 overlay.set_shapes(matrix_quad_guide_shapes(
                     "准备好后按小键盘 + 确认",
                     remaining.len(),
@@ -4771,14 +4941,20 @@ impl Editor {
                 let speech = std::thread::spawn(move || {
                     voice::announce_blocking(instruction);
                 });
-                wait_for_fresh_key_press(VK_ADD as i32);
+                if !wait_for_fresh_key_press(VK_ADD as i32, &cancel) {
+                    return;
+                }
                 let filtered = crate::hack::filter_matrix_candidates(
                     pid,
                     &remaining,
                     original_position,
                     quadrant,
+                    &cancel,
                 );
                 let _ = speech.join();
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 match filtered {
                     Ok(next) if !next.is_empty() => remaining = next,
                     Ok(_) => {
@@ -4811,11 +4987,15 @@ impl Editor {
             voice::announce_blocking(
                 "左下角验证完成。四角验证结束。开始绘制原站立点，请观察圆圈位置，小键盘加减切换地址",
             );
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let _ = sender.send(Ok(MatrixJobResult::Filtered(remaining)));
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
             stage: MatrixJobStage::Validate,
+            cancel: job_cancel,
         });
         self.status = "逐象限验证：对准后按小键盘 + 确认".to_owned();
         self.poll_matrix_lookup(cx);
@@ -4823,6 +5003,13 @@ impl Editor {
     }
 
     fn wait_for_player_move_and_start_manual_validation(&mut self, cx: &mut Context<Self>) {
+        let Some(cancel) = self
+            .matrix_calibration
+            .as_ref()
+            .map(|state| Arc::clone(&state.cancel))
+        else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let mut last_position: Option<[f32; 3]> = None;
@@ -4832,6 +5019,9 @@ impl Editor {
             let mut both_keys_were_down = false;
             let mut readiness_voice: Option<Receiver<()>> = None;
             loop {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
                 executor.timer(std::time::Duration::from_millis(250)).await;
                 let sample = this
                     .update(cx, |this, cx| {
@@ -6148,9 +6338,15 @@ impl Editor {
             ("流程", "loop", "循环", NodeKind::Loop { outputs: 1 }),
             (
                 "流程",
-                "loop_dispatch",
-                "循环分发",
-                NodeKind::LoopDispatch { outputs: 2 },
+                "flow_dispatch",
+                "流程分发",
+                NodeKind::FlowDispatch { outputs: 2 },
+            ),
+            (
+                "流程",
+                "result_dispatch",
+                "结果分发",
+                NodeKind::ResultDispatch { outputs: 2 },
             ),
             (
                 "流程",
