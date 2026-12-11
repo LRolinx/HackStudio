@@ -5,10 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
+
+const READ_BUFFER_BYTES: usize = 64;
 
 #[derive(Clone)]
 enum RuntimeValue {
@@ -48,6 +51,7 @@ pub struct RuntimeHandle {
     executed: Arc<Mutex<HashSet<u64>>>,
     node_errors: Arc<Mutex<HashMap<u64, String>>>,
     execution_revision: Arc<AtomicU64>,
+    graph_tx: mpsc::Sender<Graph>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -71,8 +75,10 @@ impl RuntimeHandle {
         let executed_worker = executed.clone();
         let node_errors_worker = node_errors.clone();
         let execution_revision_worker = execution_revision.clone();
+        let (graph_tx, graph_rx) = mpsc::channel();
         let thread = thread::spawn(move || {
-            let plan = execution_plan(&graph);
+            let mut graph = graph;
+            let mut plan = execution_plan(&graph);
             let mut cache = RuntimeCache {
                 processes: HashMap::new(),
                 modules: HashMap::new(),
@@ -84,6 +90,19 @@ impl RuntimeHandle {
             let mut first_pass = true;
             let mut final_status = "已停止".to_owned();
             while running_worker.load(Ordering::Acquire) {
+                while let Ok(next_graph) = graph_rx.try_recv() {
+                    graph = next_graph;
+                    plan = execution_plan(&graph);
+                    cache = RuntimeCache {
+                        processes: HashMap::new(),
+                        modules: HashMap::new(),
+                    };
+                    prefix_shapes.clear();
+                    prefix_reads.clear();
+                    executed_nodes.clear();
+                    node_errors.clear();
+                    first_pass = true;
+                }
                 let mut evaluator = RuntimeEvaluator {
                     graph: &graph,
                     cache: &mut cache,
@@ -181,6 +200,7 @@ impl RuntimeHandle {
             executed,
             node_errors,
             execution_revision,
+            graph_tx,
             thread: Some(thread),
         }
     }
@@ -223,6 +243,10 @@ impl RuntimeHandle {
             .lock()
             .map(|errors| errors.clone())
             .unwrap_or_default()
+    }
+
+    pub fn update_graph(&self, graph: Graph) -> bool {
+        self.graph_tx.send(graph).is_ok()
     }
 
     pub fn stop(&mut self) {
@@ -403,7 +427,7 @@ impl RuntimeEvaluator<'_> {
                     HANDLE(handle as *mut _),
                     base,
                     &combine_offsets(address, &offsets),
-                    Some(size as usize),
+                    Some((size as usize).max(READ_BUFFER_BYTES)),
                 )?;
                 self.reads.insert(id, bytes.clone());
                 Some(RuntimeValue::Bytes(bytes))

@@ -100,7 +100,6 @@ enum NodeField {
     ModuleName,
     ReadAddress,
     ReadOffsets,
-    ReadSize,
     WriteAddress,
     WriteOffsets,
     WriteValue,
@@ -235,6 +234,12 @@ impl Editor {
 
     pub(crate) fn save_for_close(&mut self, cx: &mut Context<Self>) -> bool {
         !self.has_unsaved_changes() || self.save_graph_with_dialog(cx)
+    }
+
+    fn sync_runtime_graph(&self) {
+        if let Some(runtime) = self.runtime.as_ref() {
+            let _ = runtime.update_graph(self.graph.clone());
+        }
     }
 
     pub fn new(overlay: Arc<SharedOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -387,14 +392,6 @@ impl Editor {
                 *offsets = text.trim().to_owned();
                 true
             }
-            (NodeKind::ReadMemory { size, .. }, NodeField::ReadSize) => {
-                if let Ok(value) = text.trim().parse::<u32>() {
-                    *size = value.clamp(1, 4096);
-                    true
-                } else {
-                    false
-                }
-            }
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 if let Some(value) = parse_u64(&text) {
                     *address = value;
@@ -505,6 +502,7 @@ impl Editor {
         };
         if valid {
             self.overlay.update_graph(&self.graph);
+            self.sync_runtime_graph();
             self.status = "参数已更新".to_owned();
         } else {
             self.status = "参数无效".to_owned();
@@ -546,7 +544,6 @@ impl Editor {
                 format!("0x{address:X}")
             }
             (NodeKind::ReadMemory { offsets, .. }, NodeField::ReadOffsets) => offsets.clone(),
-            (NodeKind::ReadMemory { size, .. }, NodeField::ReadSize) => size.to_string(),
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 format!("0x{address:X}")
             }
@@ -599,9 +596,6 @@ impl Editor {
             return;
         };
         match (&mut node.kind, field) {
-            (NodeKind::ReadMemory { size, .. }, NodeField::ReadSize) => {
-                *size = value.round().clamp(1.0, 4096.0) as u32;
-            }
             (NodeKind::BoxOverlay { x, .. }, NodeField::BoxX) => {
                 *x = value.clamp(0.0, 100.0);
             }
@@ -2401,17 +2395,13 @@ impl Editor {
             NodeKind::ReadMemory {
                 address,
                 offsets,
-                size,
+                size: _,
                 value_type,
             } => {
                 detail = detail
                     .child(parameter_row("地址", &format!("0x{address:X}"), zoom))
                     .child(parameter_row("偏移", offsets, zoom))
-                    .child(parameter_row(
-                        "读取",
-                        &format!("{size} B · {}", value_type.label()),
-                        zoom,
-                    ));
+                    .child(parameter_row("类型", value_type.label(), zoom));
             }
             NodeKind::WriteMemory {
                 address,
@@ -2589,7 +2579,7 @@ impl Editor {
             NodeKind::ReadMemory {
                 address,
                 offsets,
-                size,
+                size: _,
                 value_type,
             } => {
                 let live_bytes = self
@@ -2609,16 +2599,6 @@ impl Editor {
                         NodeField::ReadOffsets,
                         "偏移",
                         offsets,
-                        cx,
-                    ))
-                    .child(self.slider_field_row(
-                        node,
-                        NodeField::ReadSize,
-                        "长度",
-                        *size as f32,
-                        1.0,
-                        128.0,
-                        &format!("{size} B"),
                         cx,
                     ))
                     .child(self.read_value_type_grid(
