@@ -134,6 +134,28 @@ enum ColorTarget {
     Text,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueTypeTarget {
+    Read,
+    Write,
+}
+
+impl ValueTypeTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "读取",
+            Self::Write => "写入",
+        }
+    }
+
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
 /// 颜色选择器里可以拖动的区域。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerArea {
@@ -2714,10 +2736,11 @@ impl Editor {
                         &format!("{count} 个"),
                         cx,
                     ))
-                    .child(self.read_value_type_grid(
+                    .child(self.value_type_grid(
                         node.id,
                         *value_type,
                         live_bytes.as_deref(),
+                        ValueTypeTarget::Read,
                         cx,
                     ));
                 if let Some(sequence) = sequence {
@@ -2750,7 +2773,13 @@ impl Editor {
                         offsets,
                         cx,
                     ))
-                    .child(self.value_type_row(node.id, *value_type, cx))
+                    .child(self.value_type_grid(
+                        node.id,
+                        *value_type,
+                        None,
+                        ValueTypeTarget::Write,
+                        cx,
+                    ))
                     .child(self.text_field_row(node.id, NodeField::WriteValue, "写入值", value, cx))
                     .child(
                         div()
@@ -3521,11 +3550,12 @@ impl Editor {
             .into_any_element()
     }
 
-    fn read_value_type_grid(
+    fn value_type_grid(
         &self,
         id: u64,
         selected_type: ValueType,
         bytes: Option<&[u8]>,
+        target: ValueTypeTarget,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let zoom = self.zoom;
@@ -3535,103 +3565,78 @@ impl Editor {
 
         for value_type in ValueType::ALL {
             let selected = value_type == selected_type;
-            let preview = bytes
-                .map(|bytes| value_type.preview(bytes))
-                .unwrap_or_else(|| "—".to_owned());
-            grid = grid.child(
-                div()
-                    .w(px(cell_width.max(8.0)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0 * zoom))
-                    .child(
-                        div()
-                            .id(format!("read-type-{id}-{}", value_type.label()))
-                            .announce(A11y::new(Role::Button).name(value_type.label()).focusable())
-                            .h(px(24.0 * zoom))
-                            .flex()
-                            .items_center()
-                            .px(px(5.0 * zoom))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(rgb(if selected { COLOR_ACCENT } else { COLOR_BORDER }))
-                            .bg(if selected {
-                                rgb(COLOR_ACCENT).opacity(0.14)
-                            } else {
-                                rgb(COLOR_BG)
-                            })
-                            .text_size(px((10.0 * zoom).clamp(7.0, 10.0)))
-                            .text_color(rgb(if selected { COLOR_ACCENT } else { COLOR_TEXT }))
-                            .cursor_pointer()
-                            .child(value_type.label())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.select_read_value_type(id, value_type, cx);
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(16.0 * zoom))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
-                            .text_color(rgb(if selected { COLOR_ACCENT } else { COLOR_MUTED }))
-                            .child(preview),
-                    ),
-            );
+            let mut cell = div()
+                .w(px(cell_width.max(8.0)))
+                .flex()
+                .flex_col()
+                .gap(px(2.0 * zoom))
+                .child(
+                    div()
+                        .id(format!(
+                            "{}-type-{id}-{}",
+                            target.id_prefix(),
+                            value_type.label()
+                        ))
+                        .announce(A11y::new(Role::Button).name(value_type.label()).focusable())
+                        .h(px(24.0 * zoom))
+                        .flex()
+                        .items_center()
+                        .px(px(5.0 * zoom))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(rgb(if selected { COLOR_ACCENT } else { COLOR_BORDER }))
+                        .bg(if selected {
+                            rgb(COLOR_ACCENT).opacity(0.14)
+                        } else {
+                            rgb(COLOR_BG)
+                        })
+                        .text_size(px((10.0 * zoom).clamp(7.0, 10.0)))
+                        .text_color(rgb(if selected { COLOR_ACCENT } else { COLOR_TEXT }))
+                        .cursor_pointer()
+                        .child(value_type.label())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_value_type(id, value_type, target, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            if let Some(bytes) = bytes {
+                cell = cell.child(
+                    div()
+                        .h(px(16.0 * zoom))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
+                        .text_color(rgb(if selected { COLOR_ACCENT } else { COLOR_MUTED }))
+                        .child(value_type.preview(bytes)),
+                );
+            }
+            grid = grid.child(cell);
         }
 
         grid.into_any_element()
     }
 
-    fn value_type_row(&self, id: u64, value_type: ValueType, cx: &mut Context<Self>) -> AnyElement {
-        let zoom = self.zoom;
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0 * zoom))
-            .child(
-                div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(COLOR_MUTED))
-                    .child("类型"),
-            )
-            .child(
-                div()
-                    .id(format!("value-type-{id}"))
-                    .announce(A11y::new(Role::Button).name("数据类型").focusable())
-                    .px(px(7.0 * zoom))
-                    .py(px(3.0 * zoom))
-                    .rounded(px(4.0))
-                    .bg(rgb(COLOR_BG))
-                    .text_size(px(10.0))
-                    .text_color(rgb(COLOR_ACCENT))
-                    .cursor_pointer()
-                    .child(format!("{}  ›", value_type.label()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.cycle_value_type(id, cx);
-                            cx.stop_propagation();
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn select_read_value_type(&mut self, id: u64, next: ValueType, cx: &mut Context<Self>) {
-        if let Some(node) = self.graph.node_mut(id)
-            && let NodeKind::ReadMemory { value_type, .. } = &mut node.kind
-        {
-            if *value_type == next {
-                return;
+    fn select_value_type(
+        &mut self,
+        id: u64,
+        next: ValueType,
+        target: ValueTypeTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(node) = self.graph.node_mut(id) {
+            let value_type = match (&mut node.kind, target) {
+                (NodeKind::ReadMemory { value_type, .. }, ValueTypeTarget::Read) => value_type,
+                (NodeKind::WriteMemory { value_type, .. }, ValueTypeTarget::Write) => value_type,
+                _ => return,
+            };
+            if *value_type != next {
+                *value_type = next;
+                self.status = format!("{}类型已切换为 {}", target.label(), next.label());
+                self.sync_runtime_graph();
             }
-            *value_type = next;
-            self.status = format!("读取类型已切换为 {}", next.label());
             cx.notify();
         }
     }
@@ -3870,29 +3875,6 @@ impl Editor {
                     ),
             )
             .into_any_element()
-    }
-
-    fn cycle_value_type(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(node) = self.graph.node_mut(id) else {
-            return;
-        };
-        let next = match &mut node.kind {
-            NodeKind::ReadMemory { value_type, .. } | NodeKind::WriteMemory { value_type, .. } => {
-                *value_type = match *value_type {
-                    ValueType::U8 => ValueType::U16,
-                    ValueType::U16 => ValueType::U32,
-                    ValueType::U32 => ValueType::U64,
-                    ValueType::U64 => ValueType::F32,
-                    ValueType::F32 => ValueType::F64,
-                    ValueType::F64 => ValueType::Bytes,
-                    ValueType::Bytes => ValueType::U8,
-                };
-                value_type.label()
-            }
-            _ => return,
-        };
-        self.status = format!("类型已切换为 {next}");
-        cx.notify();
     }
 
     fn toggle_circle_filled(&mut self, id: u64, cx: &mut Context<Self>) {
