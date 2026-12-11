@@ -1064,6 +1064,11 @@ impl Editor {
                             return false;
                         };
                         if runtime.is_running() {
+                            let runtime_status = runtime.status();
+                            if this.status != runtime_status {
+                                this.status = runtime_status;
+                                cx.notify();
+                            }
                             let read_revision = runtime.read_revision();
                             if seen_read_revision != read_revision {
                                 seen_read_revision = read_revision;

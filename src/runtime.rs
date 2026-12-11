@@ -118,7 +118,11 @@ impl RuntimeHandle {
                             read_revision_worker.fetch_add(1, Ordering::Release);
                         }
                         if let Ok(mut status) = status_worker.lock() {
-                            *status = "运行中".to_owned();
+                            *status = if plan.has_loop {
+                                "循环运行中".to_owned()
+                            } else {
+                                "运行中".to_owned()
+                            };
                         }
                         first_pass = false;
                         if !plan.has_loop {
@@ -128,8 +132,14 @@ impl RuntimeHandle {
                         }
                     }
                     Err(error) => {
-                        if let Ok(mut status) = status_worker.lock() {
-                            *status = format!("等待重试：{error}");
+                        if plan.has_loop {
+                            if let Ok(mut status) = status_worker.lock() {
+                                *status = format!("等待重试：{error}");
+                            }
+                        } else {
+                            final_status = format!("流程执行失败：{error}");
+                            running_worker.store(false, Ordering::Release);
+                            break;
                         }
                     }
                 }
@@ -236,6 +246,7 @@ fn execution_plan(graph: &Graph) -> ExecutionPlan {
 }
 
 impl RuntimeEvaluator<'_> {
+    #[cfg(test)]
     fn frame(&mut self) -> Result<Vec<OverlayShape>, String> {
         self.graph.validate()?;
         let plan = execution_plan(self.graph);
@@ -636,6 +647,13 @@ mod tests {
     #[test]
     fn frame_errors_do_not_end_the_run() {
         let mut graph = Graph::new();
+        let loop_node = graph.add_node(NodeKind::Loop, 0.0, 0.0);
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: loop_node,
+            input: "flow".to_owned(),
+        });
         graph.nodes.push(graph.nodes[0].clone());
         let overlay = SharedOverlay::new(&graph);
         let mut runtime = RuntimeHandle::start(graph, overlay);
@@ -647,6 +665,20 @@ mod tests {
         runtime.stop();
         assert!(!runtime.is_running());
         assert_eq!(runtime.status(), "已停止");
+    }
+
+    #[test]
+    fn frame_errors_end_a_flow_without_loop() {
+        let mut graph = Graph::new();
+        graph.nodes.push(graph.nodes[0].clone());
+        let overlay = SharedOverlay::new(&graph);
+        let mut runtime = RuntimeHandle::start(graph, overlay);
+
+        thread::sleep(Duration::from_millis(50));
+
+        assert!(!runtime.is_running());
+        assert!(runtime.status().starts_with("流程执行失败："));
+        runtime.stop();
     }
 
     #[test]
