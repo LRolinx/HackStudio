@@ -5278,8 +5278,9 @@ impl Editor {
             .as_ref()
             .and_then(|state| state.candidates.get(state.preview_index))
             .map(|candidate| candidate.matrix_address);
+        let guide = current_matrix_guide_rect(pid);
         let mut shapes =
-            matrix_progress_shapes("剩余地址", count, current_address, player_position);
+            matrix_quad_guide_shapes("剩余地址", count, current_address, player_position, guide);
         match candidate {
             Some(candidate) => {
                 match crate::hack::project_matrix_candidate(pid, &candidate, original_position) {
@@ -5287,10 +5288,18 @@ impl Editor {
                         let x = screen_x / screen_width * 100.0;
                         let y = screen_y / screen_height * 100.0;
                         if (0.0..=100.0).contains(&x) && (0.0..=100.0).contains(&y) {
+                            shapes.push(OverlayShape::Line {
+                                x1: guide.left,
+                                y1: guide.top,
+                                x2: x,
+                                y2: y,
+                                thickness: 1.0,
+                                color: 0x99FFD34D,
+                            });
                             shapes.push(OverlayShape::Circle {
                                 x,
                                 y,
-                                radius: 1.5,
+                                radius: 10.0 / screen_height * 100.0,
                                 filled: false,
                                 color: 0xFFFFD34D,
                             });

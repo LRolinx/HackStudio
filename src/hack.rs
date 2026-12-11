@@ -561,6 +561,7 @@ pub struct MatrixCandidate {
     pub offsets: Vec<usize>,
     pub matrix_address: usize,
     pub layout: MatrixLayout,
+    pub layout_mask: u8,
     pub score: f32,
     pub camera_error: Option<f32>,
 }
@@ -569,6 +570,17 @@ pub struct MatrixCandidate {
 pub enum MatrixLayout {
     Horizontal,
     Vertical,
+}
+
+impl MatrixLayout {
+    pub const ALL: u8 = 0b11;
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Horizontal => 0b01,
+            Self::Vertical => 0b10,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1029,6 +1041,7 @@ impl UnknownFloatScan {
                 offsets: Vec::new(),
                 matrix_address: address,
                 layout,
+                layout_mask: MatrixLayout::ALL,
                 score,
                 camera_error: camera_error.is_finite().then_some(camera_error),
             });
@@ -1239,6 +1252,7 @@ fn scan_matrix_region(
                     offsets: Vec::new(),
                     matrix_address,
                     layout,
+                    layout_mask: MatrixLayout::ALL,
                     score,
                     camera_error,
                 };
@@ -1430,6 +1444,7 @@ fn filter_matrix_candidates_by_value_change(
             let camera_error = matrix_camera_error(&matrix, player_position);
             let mut candidate = candidate;
             candidate.layout = layout;
+            candidate.layout_mask = MatrixLayout::ALL;
             candidate.score = score;
             candidate.camera_error = camera_error.is_finite().then_some(camera_error);
             filtered.push(candidate);
@@ -1497,6 +1512,27 @@ fn screen_in_quadrant(
     }
 }
 
+fn matching_layouts_in_quadrant(
+    matrix: &[f32; 16],
+    world_position: [f32; 3],
+    width: f32,
+    height: f32,
+    layout_mask: u8,
+    quadrant: ScreenQuadrant,
+) -> Vec<MatrixLayout> {
+    [MatrixLayout::Horizontal, MatrixLayout::Vertical]
+        .into_iter()
+        .filter(|layout| layout_mask & layout.bit() != 0)
+        .filter(|layout| {
+            world_to_screen_for_layout(world_position, *matrix, width, height, *layout).is_some_and(
+                |[screen_x, screen_y]| {
+                    screen_in_quadrant(screen_x, screen_y, width, height, quadrant)
+                },
+            )
+        })
+        .collect()
+}
+
 pub fn filter_matrix_candidates(
     pid: u32,
     candidates: &[MatrixCandidate],
@@ -1523,17 +1559,18 @@ pub fn filter_matrix_candidates(
             let Some(matrix) = matrix_values(&bytes) else {
                 continue;
             };
-            let Some([screen_x, screen_y]) = world_to_screen_for_layout(
+            for layout in matching_layouts_in_quadrant(
+                &matrix,
                 original_position,
-                matrix,
                 width,
                 height,
-                candidate.layout,
-            ) else {
-                continue;
-            };
-            if screen_in_quadrant(screen_x, screen_y, width, height, expected_quadrant) {
-                remaining.push(candidate.clone());
+                candidate.layout_mask,
+                expected_quadrant,
+            ) {
+                let mut candidate = candidate.clone();
+                candidate.layout = layout;
+                candidate.layout_mask = layout.bit();
+                remaining.push(candidate);
             }
         }
         if remaining.is_empty() {
@@ -1899,9 +1936,10 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
-        MatrixLayout, ScreenQuadrant, list_processes, matrix_camera_error, read_memory_chain_bytes,
-        resolve_memory_chain_address, screen_in_quadrant, view_matrix_score, world_to_screen,
-        world_to_screen_for_layout, write_memory_bytes, write_memory_chain,
+        MatrixLayout, ScreenQuadrant, list_processes, matching_layouts_in_quadrant,
+        matrix_camera_error, read_memory_chain_bytes, resolve_memory_chain_address,
+        screen_in_quadrant, view_matrix_score, world_to_screen, world_to_screen_for_layout,
+        write_memory_bytes, write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -1949,6 +1987,24 @@ mod tests {
         .unwrap();
         assert!((screen[0] - 1280.0).abs() < 0.01);
         assert!((screen[1] - 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn validation_checks_both_matrix_layouts() {
+        let matrix = [
+            1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0,
+        ];
+        assert_eq!(
+            matching_layouts_in_quadrant(
+                &matrix,
+                [1.0, 1.0, 0.0],
+                1920.0,
+                1080.0,
+                MatrixLayout::ALL,
+                ScreenQuadrant::RightTop,
+            ),
+            vec![MatrixLayout::Horizontal]
+        );
     }
 
     #[test]
