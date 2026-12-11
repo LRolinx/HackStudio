@@ -373,7 +373,7 @@ impl Editor {
             return;
         };
         let valid = match (&mut node.kind, field) {
-            (NodeKind::Process { name }, NodeField::ProcessName) => {
+            (NodeKind::Process { name, .. }, NodeField::ProcessName) => {
                 *name = text.trim().to_owned();
                 true
             }
@@ -547,7 +547,7 @@ impl Editor {
             return String::new();
         };
         match (&node.kind, field) {
-            (NodeKind::Process { name }, NodeField::ProcessName) => name.clone(),
+            (NodeKind::Process { name, .. }, NodeField::ProcessName) => name.clone(),
             (NodeKind::Module { module }, NodeField::ModuleName) => module.clone(),
             (NodeKind::ReadMemory { address, .. }, NodeField::ReadAddress) => {
                 format!("0x{address:X}")
@@ -2384,7 +2384,7 @@ impl Editor {
                         .child("流程入口"),
                 );
             }
-            NodeKind::Loop => {
+            NodeKind::Loop { .. } => {
                 detail = detail.child(
                     div()
                         .text_size(px(11.0))
@@ -2392,7 +2392,7 @@ impl Editor {
                         .child("连接执行线后，后续节点会在运行期间持续循环刷新"),
                 );
             }
-            NodeKind::Process { name } => {
+            NodeKind::Process { name, .. } => {
                 detail = detail.child(parameter_row("进程名", name, zoom)).child(
                     div()
                         .text_size(px(10.0))
@@ -2552,15 +2552,29 @@ impl Editor {
                         .child("流程入口"),
                 );
             }
-            NodeKind::Loop => {
-                detail = detail.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(COLOR_MUTED))
-                        .child("连接执行线后，后续节点会在运行期间持续循环刷新"),
-                );
+            NodeKind::Loop { outputs } => {
+                detail = detail
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("多个输出按连接节点的上下位置依次执行"),
+                    )
+                    .child(
+                        button(
+                            format!("loop-add-output-{}", node.id),
+                            format!("添加循环输出 · {outputs}/8"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_loop_output(detail_node_id, cx);
+                            cx.stop_propagation();
+                        })),
+                    );
             }
-            NodeKind::Process { name } => {
+            NodeKind::Process {
+                name,
+                handle_outputs,
+            } => {
                 detail = detail
                     .child(self.text_field_row(node.id, NodeField::ProcessName, "进程名", name, cx))
                     .child(
@@ -2569,6 +2583,16 @@ impl Editor {
                                 this.open_process_picker(detail_node_id, window, cx);
                             }),
                         ),
+                    )
+                    .child(
+                        button(
+                            format!("process-add-handle-{}", node.id),
+                            format!("添加句柄输出 · {handle_outputs}/8"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.add_process_handle_output(detail_node_id, cx);
+                            cx.stop_propagation();
+                        })),
                     )
                     .child(
                         div()
@@ -3604,6 +3628,40 @@ impl Editor {
         cx.notify();
     }
 
+    fn add_loop_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(node) = self.graph.node_mut(id) else {
+            return;
+        };
+        let NodeKind::Loop { outputs } = &mut node.kind else {
+            return;
+        };
+        if *outputs >= 8 {
+            self.status = "循环节点最多支持 8 个输出".to_owned();
+        } else {
+            *outputs += 1;
+            self.status = format!("循环输出已增加到 {}", *outputs);
+            self.sync_runtime_graph();
+        }
+        cx.notify();
+    }
+
+    fn add_process_handle_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(node) = self.graph.node_mut(id) else {
+            return;
+        };
+        let NodeKind::Process { handle_outputs, .. } = &mut node.kind else {
+            return;
+        };
+        if *handle_outputs >= 8 {
+            self.status = "进程节点最多支持 8 个句柄输出".to_owned();
+        } else {
+            *handle_outputs += 1;
+            self.status = format!("句柄输出已增加到 {}", *handle_outputs);
+            self.sync_runtime_graph();
+        }
+        cx.notify();
+    }
+
     fn choose_process(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node_id) = self.process_picker_node else {
             return;
@@ -3612,7 +3670,7 @@ impl Editor {
             self.close_process_picker(window, cx);
             return;
         };
-        let NodeKind::Process { name: current } = &mut node.kind else {
+        let NodeKind::Process { name: current, .. } = &mut node.kind else {
             self.close_process_picker(window, cx);
             return;
         };
@@ -4402,13 +4460,14 @@ impl Editor {
     fn node_menu_catalog() -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
         vec![
             ("流程", "start", "开始", NodeKind::Start),
-            ("流程", "loop", "循环", NodeKind::Loop),
+            ("流程", "loop", "循环", NodeKind::Loop { outputs: 4 }),
             (
                 "进程与模块",
                 "process",
                 "查找进程",
                 NodeKind::Process {
                     name: "cstrike_win64.exe".to_owned(),
+                    handle_outputs: 1,
                 },
             ),
             (
@@ -5517,7 +5576,7 @@ impl Editor {
             .process_picker_node
             .and_then(|node_id| self.graph.node(node_id))
             .and_then(|node| match &node.kind {
-                NodeKind::Process { name } => Some(name.clone()),
+                NodeKind::Process { name, .. } => Some(name.clone()),
                 _ => None,
             })
             .unwrap_or_default();

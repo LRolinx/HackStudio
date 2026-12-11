@@ -26,8 +26,8 @@ struct RuntimeCache {
 }
 
 struct ExecutionPlan {
-    prefix: HashSet<u64>,
-    suffix: HashSet<u64>,
+    prefix: Vec<u64>,
+    suffix: Vec<u64>,
     has_loop: bool,
 }
 
@@ -263,49 +263,111 @@ impl Drop for RuntimeHandle {
     }
 }
 
-fn flow_targets(graph: &Graph, node_id: u64) -> impl Iterator<Item = u64> + '_ {
-    graph
+fn flow_targets(graph: &Graph, node_id: u64) -> Vec<u64> {
+    let Some(source) = graph.node(node_id) else {
+        return Vec::new();
+    };
+    let outputs = source.kind.outputs();
+    let mut targets = graph
         .edges
         .iter()
-        .filter(move |edge| edge.from == node_id && edge.output == "next" && edge.input == "flow")
-        .map(|edge| edge.to)
+        .filter(|edge| {
+            edge.from == node_id
+                && edge.input == "flow"
+                && outputs.iter().any(|port| {
+                    port.name == edge.output && port.kind == crate::model::PortKind::Flow
+                })
+        })
+        .filter_map(|edge| {
+            outputs
+                .iter()
+                .position(|port| {
+                    port.name == edge.output && port.kind == crate::model::PortKind::Flow
+                })
+                .map(|output_index| (output_index, edge.to))
+        })
+        .collect::<Vec<_>>();
+    targets.sort_by(|left, right| {
+        let left_node = graph.node(left.1);
+        let right_node = graph.node(right.1);
+        left.0
+            .cmp(&right.0)
+            .then_with(|| {
+                left_node
+                    .map(|node| node.y)
+                    .unwrap_or(f32::MAX)
+                    .total_cmp(&right_node.map(|node| node.y).unwrap_or(f32::MAX))
+            })
+            .then_with(|| {
+                left_node
+                    .map(|node| node.x)
+                    .unwrap_or(f32::MAX)
+                    .total_cmp(&right_node.map(|node| node.x).unwrap_or(f32::MAX))
+            })
+            .then_with(|| {
+                left_node
+                    .map(|node| node.id)
+                    .unwrap_or(left.1)
+                    .cmp(&right_node.map(|node| node.id).unwrap_or(right.1))
+            })
+    });
+    targets.dedup();
+    targets.into_iter().map(|(_, target)| target).collect()
 }
 
-fn execution_plan(graph: &Graph) -> ExecutionPlan {
-    let mut prefix = HashSet::new();
+fn collect_flow_order(graph: &Graph, roots: Vec<u64>, stop_at_loop: bool) -> (Vec<u64>, Vec<u64>) {
+    let mut ordered = Vec::new();
+    let mut visited = HashSet::new();
     let mut loops = Vec::new();
-    let mut pending = graph
-        .nodes
-        .iter()
-        .filter(|node| matches!(node.kind, NodeKind::Start))
-        .map(|node| node.id)
-        .collect::<Vec<_>>();
+    let mut pending = roots;
+    pending.reverse();
     while let Some(id) = pending.pop() {
-        if !prefix.insert(id) {
+        if !visited.insert(id) {
             continue;
         }
-        if graph
-            .node(id)
-            .is_some_and(|node| matches!(node.kind, NodeKind::Loop))
+        ordered.push(id);
+        if stop_at_loop
+            && graph
+                .node(id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Loop { .. }))
         {
             loops.push(id);
             continue;
         }
-        pending.extend(flow_targets(graph, id));
+        let mut targets = flow_targets(graph, id);
+        targets.reverse();
+        pending.extend(targets);
     }
+    (ordered, loops)
+}
 
-    let mut suffix = HashSet::new();
-    let mut pending = loops
+fn execution_plan(graph: &Graph) -> ExecutionPlan {
+    let mut starts = graph
+        .nodes
         .iter()
-        .flat_map(|id| flow_targets(graph, *id))
+        .filter(|node| matches!(node.kind, NodeKind::Start))
         .collect::<Vec<_>>();
-    while let Some(id) = pending.pop() {
-        if !suffix.insert(id) {
-            continue;
-        }
-        pending.extend(flow_targets(graph, id));
+    starts.sort_by(|left, right| {
+        left.y
+            .total_cmp(&right.y)
+            .then_with(|| left.x.total_cmp(&right.x))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let (prefix, loops) = collect_flow_order(
+        graph,
+        starts.into_iter().map(|node| node.id).collect(),
+        true,
+    );
+    let mut suffix_roots = Vec::new();
+    for loop_node in &loops {
+        suffix_roots.extend(flow_targets(graph, *loop_node));
     }
-    prefix.retain(|id| !suffix.contains(id));
+    let (suffix, _) = collect_flow_order(graph, suffix_roots, false);
+    let suffix_set = suffix.iter().copied().collect::<HashSet<_>>();
+    let prefix = prefix
+        .into_iter()
+        .filter(|id| !suffix_set.contains(id))
+        .collect();
 
     ExecutionPlan {
         prefix,
@@ -326,32 +388,31 @@ impl RuntimeEvaluator<'_> {
 
     fn execute_phase(
         &mut self,
-        nodes: &HashSet<u64>,
+        nodes: &[u64],
         execute_actions: bool,
         execute_overlays: bool,
     ) -> Result<(), String> {
-        for node in self
-            .graph
-            .nodes
-            .iter()
-            .filter(|node| nodes.contains(&node.id))
-        {
-            if matches!(node.kind, NodeKind::Start | NodeKind::Loop) {
-                self.executed.insert(node.id);
+        for id in nodes {
+            let Some(node) = self.graph.node(*id) else {
+                continue;
+            };
+            let is_control_flow = matches!(node.kind, NodeKind::Start | NodeKind::Loop { .. });
+            let is_action = matches!(
+                node.kind,
+                NodeKind::Process { .. }
+                    | NodeKind::Module { .. }
+                    | NodeKind::ReadMemory { .. }
+                    | NodeKind::WriteMemory { .. }
+            );
+            let is_overlay = node.kind.is_overlay();
+            if is_control_flow {
+                self.executed.insert(*id);
             }
-            if execute_actions
-                && matches!(
-                    node.kind,
-                    NodeKind::Process { .. }
-                        | NodeKind::Module { .. }
-                        | NodeKind::ReadMemory { .. }
-                        | NodeKind::WriteMemory { .. }
-                )
-            {
-                self.execute_node(node.id)?;
+            if execute_actions && is_action {
+                self.execute_node(*id)?;
             }
-            if execute_overlays && node.kind.is_overlay() {
-                self.execute_node(node.id)?;
+            if execute_overlays && is_overlay {
+                self.execute_node(*id)?;
             }
         }
         Ok(())
@@ -384,8 +445,8 @@ impl RuntimeEvaluator<'_> {
             .cloned()
             .ok_or_else(|| format!("节点 {id} 不存在"))?;
         let result = match node.kind {
-            NodeKind::Start | NodeKind::Loop | NodeKind::Comment { .. } => None,
-            NodeKind::Process { name } => {
+            NodeKind::Start | NodeKind::Loop { .. } | NodeKind::Comment { .. } => None,
+            NodeKind::Process { name, .. } => {
                 let (pid, handle) = if let Some(cached) = self.cache.processes.get(&name) {
                     *cached
                 } else {
@@ -753,7 +814,7 @@ mod tests {
     #[test]
     fn frame_errors_do_not_end_the_run() {
         let mut graph = Graph::new();
-        let loop_node = graph.add_node(NodeKind::Loop, 0.0, 0.0);
+        let loop_node = graph.add_node(NodeKind::Loop { outputs: 1 }, 0.0, 0.0);
         graph.edges.push(crate::model::Edge {
             from: 1,
             output: "next".to_owned(),
@@ -779,6 +840,7 @@ mod tests {
         let process = graph.add_node(
             NodeKind::Process {
                 name: "__hackstudio_missing_process__".to_owned(),
+                handle_outputs: 1,
             },
             0.0,
             0.0,
@@ -838,7 +900,7 @@ mod tests {
     #[test]
     fn loop_node_keeps_running_until_stopped() {
         let mut graph = Graph::new();
-        let loop_node = graph.add_node(NodeKind::Loop, 0.0, 0.0);
+        let loop_node = graph.add_node(NodeKind::Loop { outputs: 1 }, 0.0, 0.0);
         let crosshair = graph.add_node(
             NodeKind::Crosshair {
                 size: 18.0,
@@ -867,6 +929,49 @@ mod tests {
         assert!(runtime.is_running());
         runtime.stop();
         assert_eq!(runtime.status(), "已停止");
+    }
+
+    #[test]
+    fn loop_outputs_execute_in_port_order() {
+        let mut graph = Graph::new();
+        let loop_node = graph.add_node(NodeKind::Loop { outputs: 2 }, 0.0, 100.0);
+        let bottom = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            400.0,
+        );
+        let top = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            200.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: 1,
+            output: "next".to_owned(),
+            to: loop_node,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: loop_node,
+            output: "next".to_owned(),
+            to: bottom,
+            input: "flow".to_owned(),
+        });
+        graph.edges.push(crate::model::Edge {
+            from: loop_node,
+            output: "next_2".to_owned(),
+            to: top,
+            input: "flow".to_owned(),
+        });
+
+        let plan = execution_plan(&graph);
+        assert_eq!(plan.suffix, vec![bottom, top]);
     }
 
     fn evaluator_for<'a>(graph: &'a Graph, cache: &'a mut RuntimeCache) -> RuntimeEvaluator<'a> {

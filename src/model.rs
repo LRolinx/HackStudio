@@ -63,6 +63,48 @@ const FLOW_OUT: Port = Port {
     label: "下一步",
     kind: PortKind::Flow,
 };
+const LOOP_OUTPUTS: [Port; 8] = [
+    Port {
+        name: "next",
+        label: "输出 1",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_2",
+        label: "输出 2",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_3",
+        label: "输出 3",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_4",
+        label: "输出 4",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_5",
+        label: "输出 5",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_6",
+        label: "输出 6",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_7",
+        label: "输出 7",
+        kind: PortKind::Flow,
+    },
+    Port {
+        name: "next_8",
+        label: "输出 8",
+        kind: PortKind::Flow,
+    },
+];
 const PROCESS_IN: Port = Port {
     name: "process",
     label: "进程",
@@ -78,6 +120,44 @@ const PROCESS_OUT: Port = Port {
     label: "句柄",
     kind: PortKind::Process,
 };
+const PROCESS_OUTPUTS: [Port; 8] = [
+    PROCESS_OUT,
+    Port {
+        name: "process_2",
+        label: "句柄 2",
+        kind: PortKind::Process,
+    },
+    Port {
+        name: "process_3",
+        label: "句柄 3",
+        kind: PortKind::Process,
+    },
+    Port {
+        name: "process_4",
+        label: "句柄 4",
+        kind: PortKind::Process,
+    },
+    Port {
+        name: "process_5",
+        label: "句柄 5",
+        kind: PortKind::Process,
+    },
+    Port {
+        name: "process_6",
+        label: "句柄 6",
+        kind: PortKind::Process,
+    },
+    Port {
+        name: "process_7",
+        label: "句柄 7",
+        kind: PortKind::Process,
+    },
+    Port {
+        name: "process_8",
+        label: "句柄 8",
+        kind: PortKind::Process,
+    },
+];
 const BASE_IN: Port = Port {
     name: "base",
     label: "地址",
@@ -103,9 +183,14 @@ const VALUE_OUT: Port = Port {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeKind {
     Start,
-    Loop,
+    Loop {
+        #[serde(default = "default_output_count")]
+        outputs: u32,
+    },
     Process {
         name: String,
+        #[serde(default = "default_output_count")]
+        handle_outputs: u32,
     },
     Module {
         module: String,
@@ -183,6 +268,10 @@ pub enum NodeKind {
 }
 
 fn default_read_count() -> u32 {
+    1
+}
+
+fn default_output_count() -> u32 {
     1
 }
 
@@ -319,7 +408,7 @@ impl NodeKind {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Start => "开始",
-            Self::Loop => "循环",
+            Self::Loop { .. } => "循环",
             Self::Process { .. } => "查找进程",
             Self::Module { .. } => "获取模块",
             Self::ReadMemory { .. } => "读取内存链",
@@ -339,7 +428,7 @@ impl NodeKind {
     pub fn accent(&self) -> u32 {
         match self {
             Self::Start => 0x59C98E,
-            Self::Loop => 0x52D6A3,
+            Self::Loop { .. } => 0x52D6A3,
             Self::Process { .. } | Self::Module { .. } => 0x6DA9F8,
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WriteMemory { .. } => 0xE08EB5,
@@ -357,7 +446,7 @@ impl NodeKind {
     pub fn inputs(&self) -> Vec<Port> {
         match self {
             Self::Start | Self::Comment { .. } => Vec::new(),
-            Self::Loop => vec![FLOW_IN],
+            Self::Loop { .. } => vec![FLOW_IN],
             Self::Process { .. } => vec![FLOW_IN],
             Self::Module { .. } => vec![FLOW_IN, PROCESS_IN],
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => {
@@ -376,8 +465,14 @@ impl NodeKind {
 
     pub fn outputs(&self) -> Vec<Port> {
         match self {
-            Self::Start | Self::Loop => vec![FLOW_OUT],
-            Self::Process { .. } => vec![FLOW_OUT, PROCESS_OUT],
+            Self::Start => vec![FLOW_OUT],
+            Self::Loop { outputs } => LOOP_OUTPUTS[..(*outputs).clamp(1, 8) as usize].to_vec(),
+            Self::Process { handle_outputs, .. } => {
+                let count = (*handle_outputs).clamp(1, 8) as usize;
+                let mut outputs = vec![FLOW_OUT];
+                outputs.extend_from_slice(&PROCESS_OUTPUTS[..count]);
+                outputs
+            }
             Self::Module { .. } => vec![FLOW_OUT, BASE_OUT],
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
@@ -408,8 +503,8 @@ impl NodeKind {
 
     pub fn property_text(&self) -> Option<String> {
         match self {
-            Self::Start | Self::Loop => None,
-            Self::Process { name } => Some(name.clone()),
+            Self::Start | Self::Loop { .. } => None,
+            Self::Process { name, .. } => Some(name.clone()),
             Self::Module { module } => Some(module.clone()),
             Self::ReadMemory {
                 address,
@@ -510,7 +605,7 @@ impl NodeKind {
     pub fn property_hint(&self) -> &'static str {
         match self {
             Self::Start => "流程入口",
-            Self::Loop => "持续循环执行后续节点",
+            Self::Loop { .. } => "持续循环执行后续节点",
             Self::Process { .. } => "进程名，例如 cstrike_win64.exe",
             Self::Module { .. } => "模块名，例如 server.dll",
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
@@ -531,8 +626,8 @@ impl NodeKind {
     pub fn summary(&self) -> String {
         match self {
             Self::Start => "流程入口".to_owned(),
-            Self::Loop => "持续循环".to_owned(),
-            Self::Process { name } => name.clone(),
+            Self::Loop { outputs } => format!("持续循环 · {outputs} 个输出"),
+            Self::Process { name, .. } => name.clone(),
             Self::Module { module } => module.clone(),
             Self::ReadMemory {
                 address,
@@ -611,9 +706,13 @@ impl NodeKind {
     #[allow(dead_code)]
     pub fn apply_property(&mut self, text: &str) -> bool {
         match self {
-            Self::Start | Self::Loop => false,
-            Self::Process { name } => {
+            Self::Start | Self::Loop { .. } => false,
+            Self::Process {
+                name,
+                handle_outputs,
+            } => {
                 *name = text.trim().to_owned();
+                *handle_outputs = (*handle_outputs).clamp(1, 8);
                 true
             }
             Self::Module { module } => {
@@ -990,6 +1089,7 @@ impl Graph {
                     id: 2,
                     kind: NodeKind::Process {
                         name: "cstrike_win64.exe".to_owned(),
+                        handle_outputs: 1,
                     },
                     x: 340.0,
                     y: 180.0,
@@ -1176,7 +1276,7 @@ pub fn node_height(kind: &NodeKind) -> f32 {
 fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
         NodeKind::Start => 132.0,
-        NodeKind::Loop => 160.0,
+        NodeKind::Loop { .. } => 160.0,
         NodeKind::Comment { .. } => 180.0,
         NodeKind::Process { .. } | NodeKind::Module { .. } => 200.0,
         NodeKind::ReadMemory { count, .. } => {
@@ -1238,6 +1338,7 @@ mod tests {
         let process = graph.add_node(
             NodeKind::Process {
                 name: "game.exe".to_owned(),
+                handle_outputs: 1,
             },
             0.0,
             0.0,
@@ -1264,10 +1365,27 @@ mod tests {
 
     #[test]
     fn loop_node_uses_flow_ports() {
-        let node = NodeKind::Loop;
+        let node = NodeKind::Loop { outputs: 3 };
         assert_eq!(node.inputs(), vec![FLOW_IN]);
-        assert_eq!(node.outputs(), vec![FLOW_OUT]);
+        assert_eq!(
+            node.outputs(),
+            vec![LOOP_OUTPUTS[0], LOOP_OUTPUTS[1], LOOP_OUTPUTS[2]]
+        );
         assert_eq!(node_base_height(&node), 160.0);
+    }
+
+    #[test]
+    fn process_node_can_expose_multiple_handles() {
+        let node = NodeKind::Process {
+            name: "game.exe".to_owned(),
+            handle_outputs: 3,
+        };
+        let outputs = node.outputs();
+        assert_eq!(outputs.len(), 4);
+        assert_eq!(outputs[0].kind, PortKind::Flow);
+        assert_eq!(outputs[1].name, "process");
+        assert_eq!(outputs[2].name, "process_2");
+        assert_eq!(outputs[3].name, "process_3");
     }
 
     #[test]
@@ -1312,6 +1430,32 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(node.kind, NodeKind::ReadMemory { count: 1, .. }));
+    }
+
+    #[test]
+    fn legacy_multi_output_nodes_default_to_one_port() {
+        let process: Node = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "kind": { "type": "process", "name": "game.exe" },
+            "x": 0.0,
+            "y": 0.0
+        }))
+        .unwrap();
+        let loop_node: Node = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "kind": { "type": "loop" },
+            "x": 0.0,
+            "y": 0.0
+        }))
+        .unwrap();
+        assert!(matches!(
+            process.kind,
+            NodeKind::Process {
+                handle_outputs: 1,
+                ..
+            }
+        ));
+        assert!(matches!(loop_node.kind, NodeKind::Loop { outputs: 1 }));
     }
 
     #[test]

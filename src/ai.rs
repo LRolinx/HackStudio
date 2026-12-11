@@ -1206,9 +1206,12 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
     let normalized = normalized.as_str();
     Ok(match normalized {
         "start" | "开始" => NodeKind::Start,
-        "loop" | "循环" => NodeKind::Loop,
+        "loop" | "循环" => NodeKind::Loop {
+            outputs: prop_u32(props, "outputs", 4).clamp(1, 8),
+        },
         "process" | "查找进程" | "进程" => NodeKind::Process {
             name: prop_string(props, "name", "game.exe"),
+            handle_outputs: prop_u32(props, "handle_outputs", 1).clamp(1, 8),
         },
         "module" | "模块" | "获取模块" => NodeKind::Module {
             module: prop_string(props, "module", "server.dll"),
@@ -1300,10 +1303,22 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
         return Err("props 必须是对象".to_owned());
     }
     match kind {
-        NodeKind::Start | NodeKind::Loop => Ok(()),
-        NodeKind::Process { name } => {
+        NodeKind::Start => Ok(()),
+        NodeKind::Loop { outputs } => {
+            if props.get("outputs").is_some() {
+                *outputs = prop_u32(props, "outputs", *outputs).clamp(1, 8);
+            }
+            Ok(())
+        }
+        NodeKind::Process {
+            name,
+            handle_outputs,
+        } => {
             if props.get("name").is_some() {
                 *name = prop_string(props, "name", name);
+            }
+            if props.get("handle_outputs").is_some() {
+                *handle_outputs = prop_u32(props, "handle_outputs", *handle_outputs).clamp(1, 8);
             }
             Ok(())
         }
@@ -1578,7 +1593,7 @@ mod tests {
         match &reply.actions[1] {
             AiAction::AddNode { key, kind, .. } => {
                 assert_eq!(key, "p");
-                assert!(matches!(kind, NodeKind::Process { name } if name == "game.exe"));
+                assert!(matches!(kind, NodeKind::Process { name, .. } if name == "game.exe"));
             }
             other => panic!("意外指令：{other:?}"),
         }
@@ -1612,7 +1627,7 @@ mod tests {
         assert!(node_kind_from_ai("image", &json!({})).is_ok());
         assert!(matches!(
             node_kind_from_ai("loop", &json!({})).unwrap(),
-            NodeKind::Loop
+            NodeKind::Loop { .. }
         ));
         assert!(node_kind_from_ai("not_a_node", &json!({})).is_err());
     }
@@ -1652,6 +1667,7 @@ mod tests {
         let process = graph.add_node(
             NodeKind::Process {
                 name: "game.exe".to_owned(),
+                handle_outputs: 1,
             },
             900.0,
             900.0,
