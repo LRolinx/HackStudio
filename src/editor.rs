@@ -4,6 +4,7 @@ use crate::model::{
 };
 use crate::overlay::SharedOverlay;
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
+use crate::shell::SIDEBAR_WIDTH;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
@@ -81,6 +82,10 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+    }
+
     pub fn new(overlay: Arc<SharedOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let graph = Graph::demo();
         overlay.update_graph(&graph);
@@ -1565,7 +1570,7 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
+        let width = (f32::from(viewport.width) - SIDEBAR_WIDTH).max(1.0);
         let height = (f32::from(viewport.height) - HEADER_HEIGHT).max(1.0);
         let overlay_label = if self.overlay.enabled() {
             "叠加层 开"
@@ -1937,7 +1942,10 @@ fn point_segment_distance_squared(point: (f32, f32), start: (f32, f32), end: (f3
 
 fn canvas_position<P: HasPosition>(event: &P) -> (f32, f32) {
     let position = event.position();
-    (f32::from(position.x), f32::from(position.y) - HEADER_HEIGHT)
+    (
+        f32::from(position.x) - SIDEBAR_WIDTH,
+        f32::from(position.y) - HEADER_HEIGHT,
+    )
 }
 
 trait HasPosition {

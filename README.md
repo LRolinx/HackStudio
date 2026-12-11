@@ -1,9 +1,10 @@
 # Hack Canvas
 
-Hack Canvas 是一个纯 Rust 的 Windows 内存工具与可视化流程编辑器。界面使用 GPUI 和 GPUikit，流程由无限画布上的节点与连线组成，不再使用 Tauri、WebView、Vue 或 Pixi。
+Hack Canvas 是一个纯 Rust 的 Windows 内存工具与自动化工作台。界面使用 GPUI 和 GPUikit，左侧菜单可在“透视画布”和“KMAuto”之间切换，不再使用 Tauri、WebView、Vue 或 Pixi。
 
 ## 功能
 
+- 双工作区：左侧菜单切换透视内存画布与完整 KMAuto 自动化编辑器。
 - 无限画布：自适应网格、鼠标中心缩放、中键或空格拖动平移、节点拖拽、视口裁剪和缩略图。
 - 节点流程：开始、进程、模块、内存链读取、内存链写入、叠加方框、准星和注释。
 - 类型端口：流程、进程、基址和数值端口分色显示，并校验连接类型。
@@ -11,6 +12,7 @@ Hack Canvas 是一个纯 Rust 的 Windows 内存工具与可视化流程编辑�
 - 原生叠加层：透明、置顶、输入穿透的 GPUI 窗口，绘制由 GPU 提交，不在 CPU 生成整屏位图。
 - 流程文件：`.hackflow` 为 JSON，可保存和打开。
 - 内存后端：保留 64 位地址、多层指针链读写和 Win32 错误信息。
+- KMAuto：保留其模型、执行引擎、图像处理、CV 识图、键鼠自动化和原有工作流文件格式。
 
 ## 运行
 
@@ -59,10 +61,12 @@ cargo build --release --locked
 
 ```text
 src/main.rs      原生窗口与启动
-src/editor.rs    无限画布、节点、连线和检查器
+src/shell.rs     左侧工作区菜单
+src/editor.rs    无限画布、节点、连线和节点内参数编辑
 src/overlay.rs   GPU 透明叠加层与输入穿透
 src/model.rs     流程模型、端口类型和序列化
 src/hack.rs      Windows 进程与内存读写
+src/kmauto/      KMAuto 模型、执行、视觉与完整无限画布
 ```
 
 ## 说明

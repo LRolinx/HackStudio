@@ -5,17 +5,19 @@
 
 mod editor;
 mod hack;
+mod kmauto;
 mod model;
 mod overlay;
 mod runtime;
+mod shell;
 
-use editor::Editor;
 use gpui::{
     AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowKind, WindowOptions, px, size,
 };
 use model::Graph;
 use overlay::{OverlayView, SharedOverlay, configure_overlay_window};
+use shell::Shell;
 
 fn main() {
     Application::with_platform(gpui_platform::current_platform(false))
@@ -39,7 +41,7 @@ fn main() {
                 ..Default::default()
             };
             cx.open_window(editor_options, |window, cx| {
-                cx.new(|cx| Editor::new(overlay.clone(), window, cx))
+                cx.new(|cx| Shell::new(overlay.clone(), window, cx))
             })
             .expect("无法打开编辑器窗口");
 
