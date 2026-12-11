@@ -862,6 +862,7 @@ impl Editor {
         let path = if let Some(path) = self.current_path.clone() {
             Some(path)
         } else {
+            let _dialog = crate::ui_dialog::DialogGuard::new();
             rfd::FileDialog::new()
                 .add_filter("HackStudio", &["hackflow", "json"])
                 .set_file_name("hackflow.hackflow")
@@ -870,6 +871,7 @@ impl Editor {
         let Some(path) = path else {
             return;
         };
+        let path = ensure_flow_extension(path);
         match serde_json::to_vec_pretty(&self.graph)
             .map_err(|error| error.to_string())
             .and_then(|bytes| fs::write(&path, bytes).map_err(|error| error.to_string()))
@@ -884,12 +886,13 @@ impl Editor {
     }
 
     fn open_graph(&mut self, cx: &mut Context<Self>) {
-        stop_runtime(&mut self.runtime);
-        self.overlay.set_enabled(false);
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("HackStudio", &["hackflow", "json"])
-            .pick_file()
-        else {
+        let path = {
+            let _dialog = crate::ui_dialog::DialogGuard::new();
+            rfd::FileDialog::new()
+                .add_filter("HackStudio", &["hackflow", "json"])
+                .pick_file()
+        };
+        let Some(path) = path else {
             return;
         };
         let graph = fs::read(&path)
@@ -900,6 +903,8 @@ impl Editor {
             .and_then(|graph| graph.validate().map(|_| graph));
         match graph {
             Ok(graph) => {
+                stop_runtime(&mut self.runtime);
+                self.overlay.set_enabled(false);
                 self.graph = graph;
                 self.current_path = Some(path);
                 self.selected = self.graph.nodes.first().map(|node| node.id);
@@ -946,6 +951,9 @@ impl Editor {
             let mut seen_read_revision = 0;
             loop {
                 executor.timer(std::time::Duration::from_millis(50)).await;
+                if crate::ui_dialog::is_open() {
+                    continue;
+                }
                 let keep_watching = this
                     .update(cx, |this, cx| {
                         let Some(runtime) = this.runtime.as_ref() else {
@@ -1029,6 +1037,9 @@ impl Editor {
             let executor = cx.background_executor().clone();
             loop {
                 executor.timer(std::time::Duration::from_millis(120)).await;
+                if crate::ui_dialog::is_open() {
+                    continue;
+                }
                 let keep_polling = this
                     .update(cx, |this, cx| {
                         let Some(job) = this.ai_job.as_ref() else {
@@ -3357,10 +3368,13 @@ impl Editor {
     }
 
     fn choose_image_path(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
-            .pick_file()
-        else {
+        let path = {
+            let _dialog = crate::ui_dialog::DialogGuard::new();
+            rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
+                .pick_file()
+        };
+        let Some(path) = path else {
             return;
         };
         let text = path.to_string_lossy().into_owned();
@@ -5390,6 +5404,13 @@ impl Render for Editor {
                 }
             }))
     }
+}
+
+fn ensure_flow_extension(mut path: PathBuf) -> PathBuf {
+    if path.extension().is_none() {
+        path.set_extension("hackflow");
+    }
+    path
 }
 
 fn parameter_row(label: &str, value: &str, zoom: f32) -> AnyElement {

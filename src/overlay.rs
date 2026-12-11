@@ -374,6 +374,9 @@ impl OverlayView {
             let executor = cx.background_executor().clone();
             loop {
                 executor.timer(Duration::from_millis(16)).await;
+                if crate::ui_dialog::is_open() {
+                    continue;
+                }
                 let revision = revision_source.revision();
                 let Ok(keep_running) = this.update(cx, |this, cx| {
                     if this.seen_revision != revision {

@@ -13,6 +13,7 @@ mod model;
 mod overlay;
 mod runtime;
 mod shell;
+mod ui_dialog;
 
 use gpui::{
     AnyWindowHandle, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
