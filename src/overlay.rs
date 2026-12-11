@@ -118,8 +118,7 @@ pub fn sample_catmull_rom(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
     if points.len() == 2 {
         return points.to_vec();
     }
-    let mut sampled =
-        Vec::with_capacity((points.len() - 1) * CURVE_SAMPLES_PER_SEGMENT + 1);
+    let mut sampled = Vec::with_capacity((points.len() - 1) * CURVE_SAMPLES_PER_SEGMENT + 1);
     for index in 0..points.len() - 1 {
         let p0 = if index == 0 {
             points[index]

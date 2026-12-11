@@ -4,7 +4,7 @@ use crate::overlay::{OverlayShape, SharedOverlay, parse_curve_points, sample_cat
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -29,20 +29,31 @@ struct RuntimeEvaluator<'a> {
     evaluating: HashSet<u64>,
     written: HashSet<u64>,
     shapes: Vec<OverlayShape>,
+    reads: HashMap<u64, Vec<u8>>,
 }
 
 pub struct RuntimeHandle {
     running: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
+    reads: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
+    read_revision: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl RuntimeHandle {
     pub fn start(graph: Graph, overlay: Arc<SharedOverlay>) -> Self {
+        let tracks_reads = graph
+            .nodes
+            .iter()
+            .any(|node| matches!(node.kind, NodeKind::ReadMemory { .. }));
         let running = Arc::new(AtomicBool::new(true));
         let status = Arc::new(Mutex::new("运行中".to_owned()));
+        let reads = Arc::new(Mutex::new(HashMap::new()));
+        let read_revision = Arc::new(AtomicU64::new(0));
         let running_worker = running.clone();
         let status_worker = status.clone();
+        let reads_worker = reads.clone();
+        let read_revision_worker = read_revision.clone();
         let thread = thread::spawn(move || {
             let mut cache = RuntimeCache {
                 processes: HashMap::new(),
@@ -56,8 +67,17 @@ impl RuntimeHandle {
                     evaluating: HashSet::new(),
                     written: HashSet::new(),
                     shapes: Vec::new(),
+                    reads: HashMap::new(),
                 };
-                match evaluator.frame() {
+                let frame = evaluator.frame();
+                let frame_reads = std::mem::take(&mut evaluator.reads);
+                if tracks_reads {
+                    if let Ok(mut reads) = reads_worker.lock() {
+                        *reads = frame_reads;
+                    }
+                    read_revision_worker.fetch_add(1, Ordering::Release);
+                }
+                match frame {
                     Ok(shapes) => {
                         overlay.set_shapes(shapes);
                         if let Ok(mut status) = status_worker.lock() {
@@ -79,6 +99,8 @@ impl RuntimeHandle {
         Self {
             running,
             status,
+            reads,
+            read_revision,
             thread: Some(thread),
         }
     }
@@ -92,6 +114,17 @@ impl RuntimeHandle {
             .lock()
             .map(|status| status.clone())
             .unwrap_or_else(|_| "运行状态不可用".to_owned())
+    }
+
+    pub fn read_bytes(&self, node_id: u64) -> Option<Vec<u8>> {
+        self.reads
+            .lock()
+            .ok()
+            .and_then(|reads| reads.get(&node_id).cloned())
+    }
+
+    pub fn read_revision(&self) -> u64 {
+        self.read_revision.load(Ordering::Acquire)
     }
 
     pub fn stop(&mut self) {
@@ -111,6 +144,16 @@ impl Drop for RuntimeHandle {
 impl RuntimeEvaluator<'_> {
     fn frame(&mut self) -> Result<Vec<OverlayShape>, String> {
         self.graph.validate()?;
+        let read_nodes = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::ReadMemory { .. }))
+            .map(|node| node.id)
+            .collect::<Vec<_>>();
+        for id in read_nodes {
+            self.eval(id)?;
+        }
         let overlay_nodes = self
             .graph
             .nodes
@@ -188,6 +231,7 @@ impl RuntimeEvaluator<'_> {
                     &combine_offsets(address, &offsets),
                     Some(size as usize),
                 )?;
+                self.reads.insert(id, bytes.clone());
                 Some(RuntimeValue::Bytes(bytes))
             }
             NodeKind::WriteMemory {
@@ -506,6 +550,7 @@ mod tests {
             evaluating: HashSet::new(),
             written: HashSet::new(),
             shapes: Vec::new(),
+            reads: HashMap::new(),
         }
     }
 
@@ -570,10 +615,7 @@ mod tests {
         let mut evaluator = evaluator_for(&graph, &mut cache);
         let shapes = evaluator.frame().unwrap();
         assert_eq!(shapes.len(), 6);
-        assert!(matches!(
-            shapes.get(0),
-            Some(OverlayShape::FillRect { .. })
-        ));
+        assert!(matches!(shapes.get(0), Some(OverlayShape::FillRect { .. })));
         assert!(matches!(shapes.get(1), Some(OverlayShape::Line { .. })));
         match &shapes[2] {
             OverlayShape::Curve { points, .. } => {
@@ -584,10 +626,7 @@ mod tests {
             }
             other => panic!("第三个形状应为曲线，实际为 {other:?}"),
         }
-        assert!(matches!(
-            shapes.get(3),
-            Some(OverlayShape::Circle { .. })
-        ));
+        assert!(matches!(shapes.get(3), Some(OverlayShape::Circle { .. })));
         assert!(matches!(shapes.get(4), Some(OverlayShape::Text { .. })));
         assert!(matches!(shapes.get(5), Some(OverlayShape::Image { .. })));
     }

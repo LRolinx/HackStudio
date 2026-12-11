@@ -181,6 +181,16 @@ pub enum ValueType {
 }
 
 impl ValueType {
+    pub const ALL: [Self; 7] = [
+        Self::F32,
+        Self::F64,
+        Self::U8,
+        Self::U16,
+        Self::U32,
+        Self::U64,
+        Self::Bytes,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::U8 => "u8",
@@ -190,6 +200,63 @@ impl ValueType {
             Self::F32 => "f32",
             Self::F64 => "f64",
             Self::Bytes => "bytes",
+        }
+    }
+
+    pub fn preview(self, bytes: &[u8]) -> String {
+        match self {
+            Self::U8 => bytes
+                .first()
+                .map(u8::to_string)
+                .unwrap_or_else(|| "—".to_owned()),
+            Self::U16 => bytes
+                .get(..2)
+                .map(|raw| u16::from_le_bytes([raw[0], raw[1]]).to_string())
+                .unwrap_or_else(|| "—".to_owned()),
+            Self::U32 => bytes
+                .get(..4)
+                .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string())
+                .unwrap_or_else(|| "—".to_owned()),
+            Self::U64 => bytes
+                .get(..8)
+                .map(|raw| {
+                    u64::from_le_bytes([
+                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                    ])
+                    .to_string()
+                })
+                .unwrap_or_else(|| "—".to_owned()),
+            Self::F32 => bytes
+                .get(..4)
+                .map(|raw| f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64)
+                .filter(|value| value.is_finite())
+                .map(format_preview_number)
+                .unwrap_or_else(|| "—".to_owned()),
+            Self::F64 => bytes
+                .get(..8)
+                .map(|raw| {
+                    f64::from_le_bytes([
+                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                    ])
+                })
+                .filter(|value| value.is_finite())
+                .map(format_preview_number)
+                .unwrap_or_else(|| "—".to_owned()),
+            Self::Bytes => {
+                if bytes.is_empty() {
+                    return "—".to_owned();
+                }
+                let mut text = bytes
+                    .iter()
+                    .take(4)
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if bytes.len() > 4 {
+                    text.push('…');
+                }
+                text
+            }
         }
     }
 
@@ -206,6 +273,24 @@ impl ValueType {
             _ => None,
         }
     }
+}
+
+fn format_preview_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let absolute = value.abs();
+    if !(0.000001..1_000_000_000.0).contains(&absolute) {
+        return format!("{value:.4e}");
+    }
+    let mut text = format!("{value:.6}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    text
 }
 
 impl NodeKind {
@@ -452,9 +537,9 @@ impl NodeKind {
                 height,
                 ..
             } => format!("{x:.0}%  {y:.0}%  {width:.0}% × {height:.0}%"),
-            Self::LineOverlay {
-                x1, y1, x2, y2, ..
-            } => format!("({x1:.0}%,{y1:.0}%) → ({x2:.0}%,{y2:.0}%)"),
+            Self::LineOverlay { x1, y1, x2, y2, .. } => {
+                format!("({x1:.0}%,{y1:.0}%) → ({x2:.0}%,{y2:.0}%)")
+            }
             Self::CurveOverlay { points, .. } => format!(
                 "{} 个点",
                 points
@@ -1103,6 +1188,22 @@ mod tests {
     }
 
     #[test]
+    fn value_type_previews_decode_the_same_bytes() {
+        assert_eq!(ValueType::F32.preview(&1.0f32.to_le_bytes()), "1");
+        assert_eq!(ValueType::F64.preview(&0.0001f64.to_le_bytes()), "0.0001");
+
+        let mut integers = Vec::new();
+        integers.extend_from_slice(&1u32.to_le_bytes());
+        integers.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(ValueType::U8.preview(&integers), "1");
+        assert_eq!(ValueType::U16.preview(&integers), "1");
+        assert_eq!(ValueType::U32.preview(&integers), "1");
+        assert_eq!(ValueType::U64.preview(&integers), "8589934593");
+        assert_eq!(ValueType::Bytes.preview(&integers), "01 00 00 00…");
+        assert_eq!(ValueType::F64.preview(&[0, 0]), "—");
+    }
+
+    #[test]
     fn box_property_round_trips() {
         let mut kind = NodeKind::BoxOverlay {
             x: 42.0,
@@ -1257,7 +1358,11 @@ mod tests {
             let title = kind.title();
             let mut parsed = blank_like(&kind);
             assert!(parsed.apply_property(&text), "{title} 属性解析失败：{text}");
-            assert_eq!(parsed.property_text().unwrap(), text, "{title} 属性未往返一致");
+            assert_eq!(
+                parsed.property_text().unwrap(),
+                text,
+                "{title} 属性未往返一致"
+            );
         }
     }
 

@@ -29,8 +29,7 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let default_port = if https { 443 } else { 80 };
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port))
-            if !port.is_empty()
-                && port.chars().all(|character| character.is_ascii_digit()) =>
+            if !port.is_empty() && port.chars().all(|character| character.is_ascii_digit()) =>
         {
             (host, port.parse::<u16>().unwrap_or(default_port))
         }
@@ -57,11 +56,11 @@ mod imp {
     use super::HttpResponse;
     use std::ffi::c_void;
     use windows::Win32::Networking::WinHttp::{
-        INTERNET_DEFAULT_HTTPS_PORT, INTERNET_DEFAULT_HTTP_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
-        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetTimeouts,
+        INTERNET_DEFAULT_HTTP_PORT, INTERNET_DEFAULT_HTTPS_PORT,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows::core::PCWSTR;
 
@@ -238,13 +237,15 @@ mod tests {
 
     #[test]
     fn parses_https_and_http_urls() {
-        let (https, host, port, path) = parse_url("https://api.deepseek.com/v1/chat/completions").unwrap();
+        let (https, host, port, path) =
+            parse_url("https://api.deepseek.com/v1/chat/completions").unwrap();
         assert!(https);
         assert_eq!(host, "api.deepseek.com");
         assert_eq!(port, 443);
         assert_eq!(path, "/v1/chat/completions");
 
-        let (https, host, port, path) = parse_url("http://127.0.0.1:11434/v1/chat/completions").unwrap();
+        let (https, host, port, path) =
+            parse_url("http://127.0.0.1:11434/v1/chat/completions").unwrap();
         assert!(!https);
         assert_eq!(host, "127.0.0.1");
         assert_eq!(port, 11434);

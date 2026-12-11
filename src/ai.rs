@@ -249,7 +249,8 @@ impl AiSettings {
     pub fn save(&self) -> Result<(), String> {
         let path = Self::settings_path();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败：{error}"))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("创建配置目录失败：{error}"))?;
         }
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|error| format!("序列化设置失败：{error}"))?;
@@ -521,7 +522,10 @@ fn build_request(
                 ("Content-Type".to_owned(), "application/json".to_owned()),
                 ("Accept".to_owned(), "application/json".to_owned()),
                 ("Accept-Encoding".to_owned(), "identity".to_owned()),
-                ("x-goog-api-key".to_owned(), settings.api_key.trim().to_owned()),
+                (
+                    "x-goog-api-key".to_owned(),
+                    settings.api_key.trim().to_owned(),
+                ),
             ];
             Ok((headers, body.to_string()))
         }
@@ -594,7 +598,10 @@ fn openai_text(value: &Value) -> String {
     if let Some(text) = value.pointer("/choices/0/text").and_then(Value::as_str) {
         return text.to_owned();
     }
-    if let Some(text) = value.pointer("/choices/0/message/reasoning_content").and_then(Value::as_str) {
+    if let Some(text) = value
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+    {
         return text.to_owned();
     }
     String::new()
@@ -1079,16 +1086,34 @@ fn command_key(command: &Value) -> Option<String> {
 fn parse_position(command: &Value) -> (Option<f32>, Option<f32>) {
     if let Some(position) = command.get("pos") {
         if let Some(array) = position.as_array() {
-            let x = array.first().and_then(Value::as_f64).map(|value| value as f32);
-            let y = array.get(1).and_then(Value::as_f64).map(|value| value as f32);
+            let x = array
+                .first()
+                .and_then(Value::as_f64)
+                .map(|value| value as f32);
+            let y = array
+                .get(1)
+                .and_then(Value::as_f64)
+                .map(|value| value as f32);
             return (x, y);
         }
-        let x = position.get("x").and_then(Value::as_f64).map(|value| value as f32);
-        let y = position.get("y").and_then(Value::as_f64).map(|value| value as f32);
+        let x = position
+            .get("x")
+            .and_then(Value::as_f64)
+            .map(|value| value as f32);
+        let y = position
+            .get("y")
+            .and_then(Value::as_f64)
+            .map(|value| value as f32);
         return (x, y);
     }
-    let x = command.get("x").and_then(Value::as_f64).map(|value| value as f32);
-    let y = command.get("y").and_then(Value::as_f64).map(|value| value as f32);
+    let x = command
+        .get("x")
+        .and_then(Value::as_f64)
+        .map(|value| value as f32);
+    let y = command
+        .get("y")
+        .and_then(Value::as_f64)
+        .map(|value| value as f32);
     (x, y)
 }
 
@@ -1571,7 +1596,9 @@ mod tests {
     fn parses_new_drawing_kinds() {
         let props = json!({"x":10,"y":20,"width":30,"height":40,"color":"#FF0000"});
         let kind = node_kind_from_ai("fill_rect", &props).unwrap();
-        assert!(matches!(kind, NodeKind::FillRect { width, .. } if (width - 30.0).abs() < f32::EPSILON));
+        assert!(
+            matches!(kind, NodeKind::FillRect { width, .. } if (width - 30.0).abs() < f32::EPSILON)
+        );
         assert!(node_kind_from_ai("line", &json!({})).is_ok());
         assert!(node_kind_from_ai("curve", &json!({})).is_ok());
         assert!(node_kind_from_ai("circle", &json!({})).is_ok());

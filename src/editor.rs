@@ -232,16 +232,13 @@ impl Editor {
             },
         );
         let ai_settings = AiSettings::load();
-        let ai_prompt_input =
-            cx.new(|cx| InputState::new_multiline(cx).submit_on(SubmitOn::Enter));
-        let ai_prompt_subscription = cx.subscribe(
-            &ai_prompt_input,
-            |this, _, event: &InputStateEvent, cx| {
+        let ai_prompt_input = cx.new(|cx| InputState::new_multiline(cx).submit_on(SubmitOn::Enter));
+        let ai_prompt_subscription =
+            cx.subscribe(&ai_prompt_input, |this, _, event: &InputStateEvent, cx| {
                 if matches!(event, InputStateEvent::Submit) {
                     this.ai_send(cx);
                 }
-            },
-        );
+            });
         let ai_provider_index = ai::provider_presets()
             .iter()
             .position(|preset| preset.id == ai_settings.provider_id)
@@ -404,13 +401,21 @@ impl Editor {
             (NodeKind::CurveOverlay { thickness, .. }, NodeField::LineThickness) => {
                 set_f32_field(&text, 0.5, 24.0, thickness)
             }
-            (NodeKind::CircleOverlay { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
-            (NodeKind::CircleOverlay { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::CircleOverlay { x, .. }, NodeField::BoxX) => {
+                set_f32_field(&text, 0.0, 100.0, x)
+            }
+            (NodeKind::CircleOverlay { y, .. }, NodeField::BoxY) => {
+                set_f32_field(&text, 0.0, 100.0, y)
+            }
             (NodeKind::CircleOverlay { radius, .. }, NodeField::CircleRadius) => {
                 set_f32_field(&text, 0.5, 100.0, radius)
             }
-            (NodeKind::TextOverlay { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
-            (NodeKind::TextOverlay { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::TextOverlay { x, .. }, NodeField::BoxX) => {
+                set_f32_field(&text, 0.0, 100.0, x)
+            }
+            (NodeKind::TextOverlay { y, .. }, NodeField::BoxY) => {
+                set_f32_field(&text, 0.0, 100.0, y)
+            }
             (NodeKind::TextOverlay { size, .. }, NodeField::TextSize) => {
                 set_f32_field(&text, 6.0, 200.0, size)
             }
@@ -418,8 +423,12 @@ impl Editor {
                 *content = text;
                 true
             }
-            (NodeKind::ImageOverlay { x, .. }, NodeField::BoxX) => set_f32_field(&text, 0.0, 100.0, x),
-            (NodeKind::ImageOverlay { y, .. }, NodeField::BoxY) => set_f32_field(&text, 0.0, 100.0, y),
+            (NodeKind::ImageOverlay { x, .. }, NodeField::BoxX) => {
+                set_f32_field(&text, 0.0, 100.0, x)
+            }
+            (NodeKind::ImageOverlay { y, .. }, NodeField::BoxY) => {
+                set_f32_field(&text, 0.0, 100.0, y)
+            }
             (NodeKind::ImageOverlay { width, .. }, NodeField::BoxWidth) => {
                 set_f32_field(&text, 0.1, 100.0, width)
             }
@@ -934,14 +943,20 @@ impl Editor {
     fn watch_runtime(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
+            let mut seen_read_revision = 0;
             loop {
-                executor.timer(std::time::Duration::from_millis(100)).await;
+                executor.timer(std::time::Duration::from_millis(50)).await;
                 let keep_watching = this
                     .update(cx, |this, cx| {
                         let Some(runtime) = this.runtime.as_ref() else {
                             return false;
                         };
                         if runtime.is_running() {
+                            let read_revision = runtime.read_revision();
+                            if seen_read_revision != read_revision {
+                                seen_read_revision = read_revision;
+                                cx.notify();
+                            }
                             return true;
                         }
                         let status = runtime.status();
@@ -1115,12 +1130,8 @@ impl Editor {
         let clears = actions
             .iter()
             .any(|action| matches!(action, AiAction::Clear));
-        let should_fit = actions
-            .iter()
-            .any(|action| matches!(action, AiAction::Fit));
-        let should_run = actions
-            .iter()
-            .any(|action| matches!(action, AiAction::Run));
+        let should_fit = actions.iter().any(|action| matches!(action, AiAction::Fit));
+        let should_run = actions.iter().any(|action| matches!(action, AiAction::Run));
         let should_stop = actions
             .iter()
             .any(|action| matches!(action, AiAction::Stop));
@@ -1160,7 +1171,10 @@ impl Editor {
             .position(|preset| preset.id == self.ai_settings.provider_id)
             .unwrap_or(0);
         let updates = [
-            (self.ai_base_input.clone(), self.ai_settings.base_url.clone()),
+            (
+                self.ai_base_input.clone(),
+                self.ai_settings.base_url.clone(),
+            ),
             (self.ai_key_input.clone(), self.ai_settings.api_key.clone()),
             (self.ai_model_input.clone(), self.ai_settings.model.clone()),
             (
@@ -1252,11 +1266,7 @@ impl Editor {
         }
         self.ai_testing = true;
         self.ai_thinking = true;
-        self.ai_status = format!(
-            "正在测试 {} · {}…",
-            settings.display_name(),
-            settings.model
-        );
+        self.ai_status = format!("正在测试 {} · {}…", settings.display_name(), settings.model);
         self.ai_job = Some(ai::start_test(settings));
         self.ai_poll(cx);
         cx.notify();
@@ -2433,6 +2443,10 @@ impl Editor {
                 size,
                 value_type,
             } => {
+                let live_bytes = self
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.read_bytes(node.id));
                 detail = detail
                     .child(self.text_field_row(
                         node.id,
@@ -2458,7 +2472,12 @@ impl Editor {
                         &format!("{size} B"),
                         cx,
                     ))
-                    .child(self.value_type_row(node.id, *value_type, cx));
+                    .child(self.read_value_type_grid(
+                        node.id,
+                        *value_type,
+                        live_bytes.as_deref(),
+                        cx,
+                    ));
             }
             NodeKind::WriteMemory {
                 address,
@@ -2671,13 +2690,7 @@ impl Editor {
                 color,
             } => {
                 detail = detail
-                    .child(self.text_field_row(
-                        node.id,
-                        NodeField::CurvePoints,
-                        "点列",
-                        points,
-                        cx,
-                    ))
+                    .child(self.text_field_row(node.id, NodeField::CurvePoints, "点列", points, cx))
                     .child(
                         div()
                             .text_size(px(9.0))
@@ -2810,13 +2823,7 @@ impl Editor {
                         &format!("{size:.0} px"),
                         cx,
                     ))
-                    .child(self.text_field_row(
-                        node.id,
-                        NodeField::TextContent,
-                        "文字",
-                        text,
-                        cx,
-                    ))
+                    .child(self.text_field_row(node.id, NodeField::TextContent, "文字", text, cx))
                     .child(self.color_field_row(node, *color, ColorTarget::Text, cx));
             }
             NodeKind::ImageOverlay {
@@ -2868,13 +2875,7 @@ impl Editor {
                         &format!("{height:.0}%"),
                         cx,
                     ))
-                    .child(self.text_field_row(
-                        node.id,
-                        NodeField::ImagePath,
-                        "路径",
-                        path,
-                        cx,
-                    ))
+                    .child(self.text_field_row(node.id, NodeField::ImagePath, "路径", path, cx))
                     .child(
                         div()
                             .flex()
@@ -3140,6 +3141,72 @@ impl Editor {
             .into_any_element()
     }
 
+    fn read_value_type_grid(
+        &self,
+        id: u64,
+        selected_type: ValueType,
+        bytes: Option<&[u8]>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let zoom = self.zoom;
+        let gap = 4.0 * zoom;
+        let cell_width = ((NODE_WIDTH - 24.0) * zoom - gap * 3.0) / 4.0;
+        let mut grid = div().w_full().flex().flex_wrap().gap(px(gap));
+
+        for value_type in ValueType::ALL {
+            let selected = value_type == selected_type;
+            let preview = bytes
+                .map(|bytes| value_type.preview(bytes))
+                .unwrap_or_else(|| "—".to_owned());
+            grid = grid.child(
+                div()
+                    .w(px(cell_width.max(8.0)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0 * zoom))
+                    .child(
+                        div()
+                            .id(format!("read-type-{id}-{}", value_type.label()))
+                            .announce(A11y::new(Role::Button).name(value_type.label()).focusable())
+                            .h(px(24.0 * zoom))
+                            .flex()
+                            .items_center()
+                            .px(px(5.0 * zoom))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(rgb(if selected { COLOR_ACCENT } else { COLOR_BORDER }))
+                            .bg(if selected {
+                                rgb(COLOR_ACCENT).opacity(0.14)
+                            } else {
+                                rgb(COLOR_BG)
+                            })
+                            .text_size(px((10.0 * zoom).clamp(7.0, 10.0)))
+                            .text_color(rgb(if selected { COLOR_ACCENT } else { COLOR_TEXT }))
+                            .cursor_pointer()
+                            .child(value_type.label())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_read_value_type(id, value_type, cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(16.0 * zoom))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
+                            .text_color(rgb(if selected { COLOR_ACCENT } else { COLOR_MUTED }))
+                            .child(preview),
+                    ),
+            );
+        }
+
+        grid.into_any_element()
+    }
+
     fn value_type_row(&self, id: u64, value_type: ValueType, cx: &mut Context<Self>) -> AnyElement {
         let zoom = self.zoom;
         div()
@@ -3174,6 +3241,19 @@ impl Editor {
                     ),
             )
             .into_any_element()
+    }
+
+    fn select_read_value_type(&mut self, id: u64, next: ValueType, cx: &mut Context<Self>) {
+        if let Some(node) = self.graph.node_mut(id)
+            && let NodeKind::ReadMemory { value_type, .. } = &mut node.kind
+        {
+            if *value_type == next {
+                return;
+            }
+            *value_type = next;
+            self.status = format!("读取类型已切换为 {}", next.label());
+            cx.notify();
+        }
     }
 
     fn color_field_row(
@@ -3399,7 +3479,12 @@ impl Editor {
         });
     }
 
-    fn picker_drag_update(&mut self, area: PickerArea, pointer: (f32, f32), cx: &mut Context<Self>) {
+    fn picker_drag_update(
+        &mut self,
+        area: PickerArea,
+        pointer: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut picker) = self.color_picker else {
             return;
         };
@@ -3418,8 +3503,7 @@ impl Editor {
             PickerArea::Square => {
                 let left = picker.left + PICKER_SQUARE_LEFT;
                 let top = picker.top + PICKER_SQUARE_TOP;
-                picker.saturation =
-                    ((pointer.0 - left) / PICKER_SQUARE_SIZE).clamp(0.0, 1.0);
+                picker.saturation = ((pointer.0 - left) / PICKER_SQUARE_SIZE).clamp(0.0, 1.0);
                 picker.value = 1.0 - ((pointer.1 - top) / PICKER_SQUARE_SIZE).clamp(0.0, 1.0);
             }
             PickerArea::Hue => picker.hue = picker_bar_ratio(picker.left, pointer.0),
@@ -3476,11 +3560,7 @@ impl Editor {
                             .rounded(px(3.0))
                             .border_2()
                             .border_color(rgb(0xFFFFFF))
-                            .bg(rgb(hsv_to_rgb(
-                                picker.hue,
-                                picker.saturation,
-                                picker.value,
-                            ))),
+                            .bg(rgb(hsv_to_rgb(picker.hue, picker.saturation, picker.value))),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3603,17 +3683,21 @@ impl Editor {
 
         // 渐变条
         let hue_ratio = picker.hue;
-        let mut hue_bar = div().absolute().left(px(0.0)).top(px(0.0)).w_full().h_full().flex();
+        let mut hue_bar = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .flex();
         for index in 0..6 {
             let start = index as f32 / 6.0;
             let end = (index + 1) as f32 / 6.0;
-            hue_bar = hue_bar.child(
-                div().flex_1().h_full().bg(linear_gradient(
-                    90.0,
-                    linear_color_stop(hsla(start, 0.9, 0.55, 1.0), 0.0),
-                    linear_color_stop(hsla(end, 0.9, 0.55, 1.0), 1.0),
-                )),
-            );
+            hue_bar = hue_bar.child(div().flex_1().h_full().bg(linear_gradient(
+                90.0,
+                linear_color_stop(hsla(start, 0.9, 0.55, 1.0), 0.0),
+                linear_color_stop(hsla(end, 0.9, 0.55, 1.0), 1.0),
+            )));
         }
         let saturation_bar = div()
             .absolute()
@@ -3775,13 +3859,7 @@ impl Editor {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(rgb(0xE37676)),
-                            )
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(0xE37676)))
                             .child(
                                 div()
                                     .text_size(px(12.0))
@@ -3924,36 +4002,31 @@ impl Editor {
                             .text_size(px(11.0))
                             .text_color(rgb(0xE8E8E8)),
                     )
-                    .child(
-                        button("picker-apply", "应用").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let text = this.color_input.read(cx).content().to_owned();
-                                if let Some(color) = parse_color(&text) {
-                                    if let Some(mut picker) = this.color_picker {
-                                        let (hue, saturation, value) = rgb_to_hsv(color);
-                                        picker.hue = hue;
-                                        picker.saturation = saturation;
-                                        picker.value = value;
-                                        picker.alpha =
-                                            color_alpha_byte(color) as f32 / 255.0;
-                                        this.color_picker = Some(picker);
-                                        this.picker_apply(cx);
-                                    }
-                                } else {
-                                    this.status = "颜色格式无效".to_owned();
-                                    cx.notify();
+                    .child(button("picker-apply", "应用").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let text = this.color_input.read(cx).content().to_owned();
+                            if let Some(color) = parse_color(&text) {
+                                if let Some(mut picker) = this.color_picker {
+                                    let (hue, saturation, value) = rgb_to_hsv(color);
+                                    picker.hue = hue;
+                                    picker.saturation = saturation;
+                                    picker.value = value;
+                                    picker.alpha = color_alpha_byte(color) as f32 / 255.0;
+                                    this.color_picker = Some(picker);
+                                    this.picker_apply(cx);
                                 }
-                            },
-                        )),
-                    )
-                    .child(
-                        button("picker-close", "完成").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.color_picker = None;
+                            } else {
+                                this.status = "颜色格式无效".to_owned();
                                 cx.notify();
-                            }),
-                        ),
-                    ),
+                            }
+                        },
+                    )))
+                    .child(button("picker-close", "完成").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.color_picker = None;
+                            cx.notify();
+                        },
+                    ))),
             )
             .into_any_element()
     }
@@ -4104,7 +4177,14 @@ impl Editor {
     }
 
     fn menu_categories() -> [&'static str; 6] {
-        ["最近", "流程", "进程与模块", "内存", "绘制图形", "文字与图片"]
+        [
+            "最近",
+            "流程",
+            "进程与模块",
+            "内存",
+            "绘制图形",
+            "文字与图片",
+        ]
     }
 
     fn menu_category_color(category: &str) -> u32 {
@@ -4148,9 +4228,7 @@ impl Editor {
             return self
                 .recent_menu
                 .iter()
-                .filter_map(|recent| {
-                    catalog.iter().find(|entry| entry.1 == *recent).cloned()
-                })
+                .filter_map(|recent| catalog.iter().find(|entry| entry.1 == *recent).cloned())
                 .collect();
         }
         catalog
@@ -4254,10 +4332,7 @@ impl Editor {
             let count = if category == "最近" {
                 self.recent_menu.len().min(catalog.len())
             } else {
-                catalog
-                    .iter()
-                    .filter(|entry| entry.0 == category)
-                    .count()
+                catalog.iter().filter(|entry| entry.0 == category).count()
             };
             let active = index == active_index;
             let color = Self::menu_category_color(category);
@@ -4419,17 +4494,15 @@ impl Editor {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.record_recent_menu(id);
-                            let anchor = this.palette_anchor;
-                            this.add_node_at(kind.clone(), anchor, cx);
-                            this.palette_open = false;
-                            window.focus(&this.focus_handle, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        },
-                    )),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.record_recent_menu(id);
+                        let anchor = this.palette_anchor;
+                        this.add_node_at(kind.clone(), anchor, cx);
+                        this.palette_open = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
             );
         }
 
@@ -4586,9 +4659,10 @@ impl Editor {
                             .text_color(rgb(COLOR_TEXT))
                             .child(format!("{} 项改动待应用", pending.len())),
                     )
-                    .child(button("ai-apply-pending", "应用").on_click(
-                        cx.listener(|this, _, _, cx| this.ai_apply_pending(cx)),
-                    )),
+                    .child(
+                        button("ai-apply-pending", "应用")
+                            .on_click(cx.listener(|this, _, _, cx| this.ai_apply_pending(cx))),
+                    ),
             );
         }
 
@@ -4735,7 +4809,11 @@ impl Editor {
                             .child(
                                 button(
                                     "ai-send",
-                                    if self.ai_thinking { "思考中" } else { "发送" },
+                                    if self.ai_thinking {
+                                        "思考中"
+                                    } else {
+                                        "发送"
+                                    },
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.ai_send(cx))),
                             ),
@@ -4749,7 +4827,11 @@ impl Editor {
                     .border_t_1()
                     .border_color(rgb(COLOR_BORDER))
                     .text_size(px(9.0))
-                    .text_color(rgb(if self.ai_thinking { COLOR_ACCENT } else { COLOR_MUTED }))
+                    .text_color(rgb(if self.ai_thinking {
+                        COLOR_ACCENT
+                    } else {
+                        COLOR_MUTED
+                    }))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(self.ai_status.clone()),
@@ -5142,19 +5224,14 @@ impl Render for Editor {
         };
         let canvas_width = (width - ai_width).max(1.0);
         let canvas = self.render_canvas(canvas_width, height, cx);
-        let mut body = div()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .flex()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .overflow_hidden()
-                    .child(canvas),
-            );
+        let mut body = div().flex_1().min_h(px(0.0)).w_full().flex().child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(canvas),
+        );
         if self.ai_panel_open {
             body = body.child(self.render_ai_panel(cx));
         }
@@ -5244,19 +5321,23 @@ impl Render for Editor {
                             .child(
                                 button(
                                     "ai-toggle",
-                                    if self.ai_panel_open { "收起 AI" } else { "AI 助手" },
+                                    if self.ai_panel_open {
+                                        "收起 AI"
+                                    } else {
+                                        "AI 助手"
+                                    },
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_ai_panel(cx);
-                                })),
-                            )
-                            .child(
-                                button("ai-settings", "AI 设置").on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_ai_settings(window, cx);
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.toggle_ai_panel(cx);
                                     },
                                 )),
-                            ),
+                            )
+                            .child(button("ai-settings", "AI 设置").on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_ai_settings(window, cx);
+                                },
+                            ))),
                     ),
             )
             .child(body)
@@ -5546,7 +5627,11 @@ fn rgb_to_hsv(color: u32) -> (f32, f32, f32) {
     } else {
         (((red - green) / delta) + 4.0) / 6.0
     };
-    let saturation = if max <= f32::EPSILON { 0.0 } else { delta / max };
+    let saturation = if max <= f32::EPSILON {
+        0.0
+    } else {
+        delta / max
+    };
     (hue.rem_euclid(1.0), saturation, max)
 }
 
@@ -5704,11 +5789,7 @@ fn ai_bubble(index: usize, role: &ai::Role, text: &str) -> AnyElement {
         .py(px(7.0))
         .rounded(px(9.0))
         .border_1()
-        .border_color(rgb(if user {
-            COLOR_ACCENT
-        } else {
-            COLOR_BORDER
-        }))
+        .border_color(rgb(if user { COLOR_ACCENT } else { COLOR_BORDER }))
         .bg(rgb(if user { 0x1B2B3E } else { COLOR_CARD }))
         .child(
             div()
