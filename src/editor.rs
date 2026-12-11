@@ -109,6 +109,7 @@ enum NodeField {
     ReadCount,
     MatrixAddress,
     MatrixOffsets,
+    ConstantValue,
     WriteAddress,
     WriteOffsets,
     WriteValue,
@@ -152,6 +153,7 @@ enum ColorTarget {
 enum ValueTypeTarget {
     Read,
     Write,
+    Constant,
 }
 
 impl ValueTypeTarget {
@@ -159,6 +161,7 @@ impl ValueTypeTarget {
         match self {
             Self::Read => "读取",
             Self::Write => "写入",
+            Self::Constant => "常量",
         }
     }
 
@@ -166,6 +169,7 @@ impl ValueTypeTarget {
         match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::Constant => "constant",
         }
     }
 }
@@ -666,6 +670,10 @@ impl Editor {
                 *offsets = text.trim().to_owned();
                 true
             }
+            (NodeKind::Constant { value, .. }, NodeField::ConstantValue) => {
+                *value = text.trim().to_owned();
+                true
+            }
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 if let Some(value) = parse_u64(&text) {
                     *address = value;
@@ -839,6 +847,7 @@ impl Editor {
                 format!("0x{address:X}")
             }
             (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => offsets.clone(),
+            (NodeKind::Constant { value, .. }, NodeField::ConstantValue) => value.clone(),
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 format!("0x{address:X}")
             }
@@ -3110,6 +3119,29 @@ impl Editor {
                             ),
                     );
             }
+            NodeKind::Constant { value_type, value } => {
+                detail = detail
+                    .child(self.value_type_grid(
+                        node.id,
+                        *value_type,
+                        None,
+                        ValueTypeTarget::Constant,
+                        cx,
+                    ))
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::ConstantValue,
+                        "固定值",
+                        value,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(9.0 * zoom))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("按所选类型编码后从 value 输出；bytes 用逗号分隔"),
+                    );
+            }
             NodeKind::Process { name, .. } => {
                 detail = detail
                     .child(self.text_field_row(node.id, NodeField::ProcessName, "进程名", name, cx))
@@ -4210,6 +4242,7 @@ impl Editor {
             let value_type = match (&mut node.kind, target) {
                 (NodeKind::ReadMemory { value_type, .. }, ValueTypeTarget::Read) => value_type,
                 (NodeKind::WriteMemory { value_type, .. }, ValueTypeTarget::Write) => value_type,
+                (NodeKind::Constant { value_type, .. }, ValueTypeTarget::Constant) => value_type,
                 _ => return,
             };
             if *value_type != next {
@@ -6492,6 +6525,15 @@ impl Editor {
                 "result_dispatch",
                 "结果分发",
                 NodeKind::ResultDispatch { outputs: 2 },
+            ),
+            (
+                "流程",
+                "constant",
+                "常量输出",
+                NodeKind::Constant {
+                    value_type: ValueType::F32,
+                    value: "0".to_owned(),
+                },
             ),
             (
                 "流程",

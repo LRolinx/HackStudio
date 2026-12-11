@@ -471,6 +471,9 @@ impl RuntimeEvaluator<'_> {
             | NodeKind::FlowDispatch { .. }
             | NodeKind::Group { .. }
             | NodeKind::Comment { .. } => None,
+            NodeKind::Constant { value_type, value } => {
+                Some(RuntimeValue::Bytes(encode_value(value_type, &value)?))
+            }
             NodeKind::Process { name, .. } => {
                 let (pid, handle) = if let Some(cached) = self.cache.processes.get(&name) {
                     *cached
@@ -1292,6 +1295,30 @@ mod tests {
 
         let value = evaluator.eval(dispatch).unwrap();
         assert!(matches!(value, Some(RuntimeValue::Bytes(bytes)) if bytes == vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn constant_node_outputs_the_selected_value_type() {
+        let mut graph = Graph::new();
+        let constant = graph.add_node(
+            NodeKind::Constant {
+                value_type: ValueType::F32,
+                value: "12.5".to_owned(),
+            },
+            0.0,
+            0.0,
+        );
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+
+        let value = evaluator.eval(constant).unwrap();
+        assert!(matches!(
+            value,
+            Some(RuntimeValue::Bytes(bytes)) if bytes == 12.5f32.to_le_bytes()
+        ));
     }
 
     #[test]

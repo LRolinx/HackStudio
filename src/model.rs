@@ -233,6 +233,10 @@ pub enum NodeKind {
         #[serde(default = "default_dispatch_outputs")]
         outputs: u32,
     },
+    Constant {
+        value_type: ValueType,
+        value: String,
+    },
     Process {
         name: String,
         #[serde(default = "default_output_count")]
@@ -522,6 +526,7 @@ impl NodeKind {
             Self::Loop { .. } => "循环",
             Self::FlowDispatch { .. } => "流程分发",
             Self::ResultDispatch { .. } => "结果分发",
+            Self::Constant { .. } => "常量输出",
             Self::Process { .. } => "查找进程",
             Self::HandleDispatch { .. } => "句柄分发",
             Self::Module { .. } => "获取模块",
@@ -549,6 +554,7 @@ impl NodeKind {
             Self::Loop { .. } => 0x52D6A3,
             Self::FlowDispatch { .. } => 0x38BDF8,
             Self::ResultDispatch { .. } => 0x7DD3FC,
+            Self::Constant { .. } => 0x7EE0B5,
             Self::Process { .. } | Self::Module { .. } | Self::GameWindow => 0x6DA9F8,
             Self::HandleDispatch { .. } => 0xF59E0B,
             Self::ReadMemory { .. } => 0x34D4E5,
@@ -569,7 +575,9 @@ impl NodeKind {
 
     pub fn inputs(&self) -> Vec<Port> {
         match self {
-            Self::Start | Self::Group { .. } | Self::Comment { .. } => Vec::new(),
+            Self::Start | Self::Constant { .. } | Self::Group { .. } | Self::Comment { .. } => {
+                Vec::new()
+            }
             Self::Loop { .. } | Self::FlowDispatch { .. } => vec![FLOW_IN],
             Self::ResultDispatch { .. } => vec![RESULT_IN],
             Self::Process { .. } => vec![FLOW_IN],
@@ -595,6 +603,7 @@ impl NodeKind {
     pub fn outputs(&self) -> Vec<Port> {
         match self {
             Self::Start => vec![FLOW_OUT],
+            Self::Constant { .. } => vec![VALUE_OUT],
             Self::Loop { outputs } => LOOP_OUTPUTS[..(*outputs).clamp(1, 8) as usize].to_vec(),
             Self::FlowDispatch { outputs } => generated_flow_outputs(*outputs),
             Self::ResultDispatch { outputs } => generated_result_outputs(*outputs),
@@ -647,6 +656,9 @@ impl NodeKind {
             | Self::ResultDispatch { .. }
             | Self::HandleDispatch { .. }
             | Self::GameWindow => None,
+            Self::Constant { value_type, value } => {
+                Some(format!("{} ; {value}", value_type.label()))
+            }
             Self::Process { name, .. } => Some(name.clone()),
             Self::Module { module } => Some(module.clone()),
             Self::ReadMemory {
@@ -754,6 +766,7 @@ impl NodeKind {
             Self::Loop { .. } => "持续循环执行后续节点",
             Self::FlowDispatch { .. } => "依次连接多个执行输出",
             Self::ResultDispatch { .. } => "把输入结果分发到多个结果输出",
+            Self::Constant { .. } => "类型 ; 固定值",
             Self::Process { .. } => "进程名，例如 cstrike_win64.exe",
             Self::HandleDispatch { .. } => "把输入句柄分发到多个输出",
             Self::Module { .. } => "模块名，例如 server.dll",
@@ -782,6 +795,7 @@ impl NodeKind {
             Self::Loop { outputs } => format!("持续循环 · {outputs} 个输出"),
             Self::FlowDispatch { outputs } => format!("流程分发 · {outputs} 个输出"),
             Self::ResultDispatch { outputs } => format!("结果分发 · {outputs} 个输出"),
+            Self::Constant { value_type, value } => format!("{}  {value}", value_type.label()),
             Self::Process { name, .. } => name.clone(),
             Self::HandleDispatch { outputs } => format!("句柄分发 · {outputs} 个输出"),
             Self::Module { module } => module.clone(),
@@ -883,6 +897,18 @@ impl NodeKind {
             | Self::ResultDispatch { .. }
             | Self::HandleDispatch { .. }
             | Self::GameWindow => false,
+            Self::Constant { value_type, value } => {
+                let parts = split_property(text, 2);
+                let Some(parts) = parts else {
+                    return false;
+                };
+                let Some(next_type) = ValueType::parse(parts[0]) else {
+                    return false;
+                };
+                *value_type = next_type;
+                *value = parts[1].trim().to_owned();
+                true
+            }
             Self::Process {
                 name,
                 handle_outputs,
@@ -1516,6 +1542,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         NodeKind::FlowDispatch { .. }
         | NodeKind::ResultDispatch { .. }
         | NodeKind::HandleDispatch { .. } => 180.0,
+        NodeKind::Constant { .. } => 280.0,
         NodeKind::Comment { .. } => 180.0,
         NodeKind::Process { .. } | NodeKind::Module { .. } | NodeKind::GameWindow => 200.0,
         NodeKind::ReadMemory { count, .. } => {
@@ -1709,6 +1736,14 @@ mod tests {
                 .iter()
                 .all(|port| port.kind == PortKind::Value)
         );
+
+        let constant = NodeKind::Constant {
+            value_type: ValueType::F32,
+            value: "12.5".to_owned(),
+        };
+        assert!(constant.inputs().is_empty());
+        assert_eq!(constant.outputs()[0].kind, PortKind::Value);
+        assert_eq!(constant.property_text().unwrap(), "f32 ; 12.5");
     }
 
     #[test]
