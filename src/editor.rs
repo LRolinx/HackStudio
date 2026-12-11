@@ -242,11 +242,66 @@ fn matrix_status_text(text: impl Into<String>) -> OverlayShape {
     }
 }
 
+fn matrix_address_text(address: Option<usize>) -> OverlayShape {
+    OverlayShape::Text {
+        x: 2.0,
+        y: 4.3,
+        size: 15.0,
+        text: address
+            .map(|address| format!("当前地址：0x{address:X}"))
+            .unwrap_or_else(|| "当前地址：暂无".to_owned()),
+        color: 0xFFFFD34D,
+    }
+}
+
+fn matrix_player_text(position: Option<[f32; 3]>) -> OverlayShape {
+    let (text, color) = match position {
+        Some([x, y, z]) => (
+            format!("玩家坐标：X {x:.2}  Y {y:.2}  Z {z:.2}"),
+            0xFFFFD34D,
+        ),
+        None => ("玩家坐标读取失败".to_owned(), 0xFFFF5C6C),
+    };
+    OverlayShape::Text {
+        x: 2.0,
+        y: 6.5,
+        size: 15.0,
+        text,
+        color,
+    }
+}
+
+fn matrix_progress_shapes(
+    label: &str,
+    count: usize,
+    address: Option<usize>,
+    player_position: Option<[f32; 3]>,
+) -> Vec<OverlayShape> {
+    vec![
+        matrix_count_text(label, count),
+        matrix_address_text(address),
+        matrix_player_text(player_position),
+    ]
+}
+
+fn matrix_status_shapes(
+    status: impl Into<String>,
+    address: Option<usize>,
+    player_position: Option<[f32; 3]>,
+) -> Vec<OverlayShape> {
+    vec![
+        matrix_status_text(status),
+        matrix_address_text(address),
+        matrix_player_text(player_position),
+    ]
+}
+
 struct MatrixCalibrationState {
     target_node: u64,
     camera_node: u64,
     candidates: Vec<crate::hack::MatrixCandidate>,
     original_position: [f32; 3],
+    current_position: Option<[f32; 3]>,
     pid: u32,
     preview_index: usize,
     preview_ready: bool,
@@ -4390,7 +4445,11 @@ impl Editor {
         self.sync_runtime_graph();
         self.overlay.update_graph(&self.graph);
         let overlay = Arc::clone(&self.overlay);
-        overlay.set_shapes(vec![matrix_status_text("矩阵地址扫描中")]);
+        overlay.set_shapes(matrix_status_shapes(
+            "矩阵地址扫描中",
+            None,
+            Some(camera_position),
+        ));
         overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
@@ -4401,12 +4460,21 @@ impl Editor {
             let _ = countdown.join();
             match scanned {
                 Ok(candidates) => {
-                    overlay.set_shapes(vec![matrix_count_text("扫描到地址", candidates.len())]);
+                    overlay.set_shapes(matrix_progress_shapes(
+                        "扫描到地址",
+                        candidates.len(),
+                        candidates.first().map(|candidate| candidate.matrix_address),
+                        Some(camera_position),
+                    ));
                     voice::announce_blocking(format!("扫描到 {} 个地址", candidates.len()));
                     let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
                 }
                 Err(error) => {
-                    overlay.set_shapes(vec![matrix_status_text("矩阵地址扫描失败")]);
+                    overlay.set_shapes(matrix_status_shapes(
+                        "矩阵地址扫描失败",
+                        None,
+                        Some(camera_position),
+                    ));
                     voice::play_blocking(VoicePrompt::MatrixRetry);
                     let _ = sender.send(Err(error));
                 }
@@ -4421,6 +4489,7 @@ impl Editor {
             camera_node,
             candidates: Vec::new(),
             original_position: camera_position,
+            current_position: Some(camera_position),
             pid,
             preview_index: 0,
             preview_ready: false,
@@ -4456,9 +4525,15 @@ impl Editor {
         };
         if let Some(state) = self.matrix_calibration.as_mut() {
             state.auto_validate_started = true;
+            state.current_position = Some(current_position);
         }
         let overlay = Arc::clone(&self.overlay);
-        overlay.set_shapes(vec![matrix_count_text("剩余候选地址", candidates.len())]);
+        overlay.set_shapes(matrix_progress_shapes(
+            "剩余候选地址",
+            candidates.len(),
+            candidates.first().map(|candidate| candidate.matrix_address),
+            Some(current_position),
+        ));
         overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
@@ -4470,7 +4545,7 @@ impl Editor {
                 (VoicePrompt::MatrixQuadBottomLeft, (0.12, 0.88)),
             ] {
                 voice::play_blocking(prompt);
-                std::thread::sleep(std::time::Duration::from_millis(1000));
+                std::thread::sleep(std::time::Duration::from_millis(3500));
                 if let Ok(next) = crate::hack::filter_matrix_candidates(
                     pid,
                     &remaining,
@@ -4479,7 +4554,12 @@ impl Editor {
                     screen,
                 ) {
                     remaining = next;
-                    overlay.set_shapes(vec![matrix_count_text("剩余候选地址", remaining.len())]);
+                    overlay.set_shapes(matrix_progress_shapes(
+                        "剩余候选地址",
+                        remaining.len(),
+                        remaining.first().map(|candidate| candidate.matrix_address),
+                        Some(current_position),
+                    ));
                 }
             }
             voice::play_blocking(VoicePrompt::MatrixQuadComplete);
@@ -4502,18 +4582,33 @@ impl Editor {
                 executor.timer(std::time::Duration::from_millis(500)).await;
                 let should_start = this
                     .update(cx, |this, cx| {
-                        let Some((camera_node, pid, original_position)) =
+                        let Some((camera_node, pid, original_position, count, address)) =
                             this.matrix_calibration.as_ref().and_then(|state| {
                                 (!state.preview_ready && !state.auto_validate_started).then_some((
                                     state.camera_node,
                                     state.pid,
                                     state.original_position,
+                                    state.candidates.len(),
+                                    state
+                                        .candidates
+                                        .first()
+                                        .map(|candidate| candidate.matrix_address),
                                 ))
                             })
                         else {
                             return false;
                         };
-                        let Ok(current) = this.read_camera_position(camera_node, pid) else {
+                        let current = this.read_camera_position(camera_node, pid).ok();
+                        if let Some(state) = this.matrix_calibration.as_mut() {
+                            state.current_position = current;
+                        }
+                        this.overlay.set_shapes(matrix_progress_shapes(
+                            "剩余候选地址",
+                            count,
+                            address,
+                            current,
+                        ));
+                        let Some(current) = current else {
                             return true;
                         };
                         if (current[0] - original_position[0])
@@ -4706,7 +4801,17 @@ impl Editor {
             self.overlay.set_enabled(false);
             return;
         };
-        let mut shapes = vec![matrix_count_text("剩余地址", count)];
+        let player_position = self
+            .matrix_calibration
+            .as_ref()
+            .and_then(|state| state.current_position);
+        let current_address = self
+            .matrix_calibration
+            .as_ref()
+            .and_then(|state| state.candidates.get(state.preview_index))
+            .map(|candidate| candidate.matrix_address);
+        let mut shapes =
+            matrix_progress_shapes("剩余地址", count, current_address, player_position);
         match candidate {
             Some(candidate) => {
                 match crate::hack::project_matrix_candidate(pid, &candidate, original_position) {
