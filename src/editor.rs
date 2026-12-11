@@ -221,6 +221,7 @@ const MATRIX_ADDRESS_LIMIT: usize = 10_000;
 const MATRIX_ROTATION_SAMPLE_MS: u64 = 5_000;
 const MATRIX_STABLE_SAMPLE_MS: u64 = 1_200;
 const MATRIX_MIN_ROTATION_ROUNDS: usize = 3;
+const MATRIX_STABLE_NO_PROGRESS_ROUNDS: usize = 5;
 
 enum MatrixJobResult {
     Scanned(Vec<crate::hack::MatrixCandidate>),
@@ -4558,6 +4559,7 @@ impl Editor {
             }
 
             let mut stable_round = 0;
+            let mut stable_no_progress_rounds = 0;
             loop {
                 stable_round += 1;
                 let previous_count = float_count;
@@ -4589,12 +4591,19 @@ impl Editor {
                 ));
                 voice::announce_blocking(format!("静止筛选剩余 {float_count} 个浮点地址"));
                 let count_reduced = float_count < previous_count;
+                if count_reduced {
+                    stable_no_progress_rounds = 0;
+                } else {
+                    stable_no_progress_rounds += 1;
+                }
                 if float_count <= MATRIX_ADDRESS_LIMIT && !count_reduced {
                     break;
                 }
-                if !count_reduced && float_count > MATRIX_ADDRESS_LIMIT {
+                if float_count > MATRIX_ADDRESS_LIMIT
+                    && stable_no_progress_rounds >= MATRIX_STABLE_NO_PROGRESS_ROUNDS
+                {
                     let error = format!(
-                        "静止筛选停止收敛，仍有 {float_count} 个浮点地址，超过 {MATRIX_ADDRESS_LIMIT} 个上限"
+                        "连续 {stable_no_progress_rounds} 轮静止筛选未减少，仍有 {float_count} 个浮点地址，超过 {MATRIX_ADDRESS_LIMIT} 个上限"
                     );
                     announce_matrix_lookup_failure(&overlay, &error, camera_position);
                     let _ = sender.send(Err(error));
