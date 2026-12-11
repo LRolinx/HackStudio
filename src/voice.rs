@@ -7,7 +7,6 @@ static VOICE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
 pub enum VoicePrompt {
-    MatrixCountdown,
     MatrixRetry,
     MatrixQuadTopLeft,
     MatrixQuadTopRight,
@@ -19,7 +18,6 @@ pub enum VoicePrompt {
 impl VoicePrompt {
     fn wav(self) -> &'static [u8] {
         match self {
-            Self::MatrixCountdown => include_bytes!("../assets/voice/matrix_countdown.wav"),
             Self::MatrixRetry => include_bytes!("../assets/voice/matrix_retry.wav"),
             Self::MatrixQuadTopLeft => {
                 include_bytes!("../assets/voice/matrix_quad_top_left.wav")
@@ -94,10 +92,6 @@ fn voice_lock() -> MutexGuard<'static, ()> {
     VOICE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-pub fn play(prompt: VoicePrompt) {
-    std::thread::spawn(move || play_blocking(prompt));
 }
 
 pub fn play_blocking(prompt: VoicePrompt) {

@@ -63,6 +63,12 @@ pub enum OverlayShape {
         text: String,
         color: u32,
     },
+    CenteredText {
+        y: f32,
+        size: f32,
+        text: String,
+        color: u32,
+    },
     Image {
         x: f32,
         y: f32,
@@ -436,6 +442,32 @@ impl Render for OverlayView {
                             .into_any_element(),
                     );
                 }
+                OverlayShape::CenteredText {
+                    y,
+                    size: font_size,
+                    text,
+                    color,
+                } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    extras.push(
+                        div()
+                            .absolute()
+                            .left(relative(0.0))
+                            .top(relative(*y / 100.0))
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_size(px(*font_size))
+                                    .text_color(rgba(color_to_rgba(*color)))
+                                    .child(text.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 OverlayShape::Image {
                     x,
                     y,
@@ -569,7 +601,9 @@ fn paint_overlay(bounds: Bounds<Pixels>, shapes: &[OverlayShape], window: &mut W
                 paint_circle(center.0, center.1, radius_px, *filled, *color, window);
             }
             // 文字与图片在 OverlayView::render 中用绝对定位元素绘制。
-            OverlayShape::Text { .. } | OverlayShape::Image { .. } => {}
+            OverlayShape::Text { .. }
+            | OverlayShape::CenteredText { .. }
+            | OverlayShape::Image { .. } => {}
         }
     }
 }
