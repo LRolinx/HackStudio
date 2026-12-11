@@ -831,7 +831,7 @@ fn scan_module_for_matrix(
     }
 }
 
-fn collect_view_matrices(
+pub fn collect_view_matrices(
     pid: u32,
     player_position: Option<[f32; 3]>,
 ) -> Result<Vec<MatrixCandidate>, String> {
@@ -902,25 +902,43 @@ pub fn begin_matrix_calibration(
     player_position: [f32; 3],
     rotate_ms: u64,
 ) -> Result<Vec<MatrixCandidate>, String> {
-    let mut candidates = collect_view_matrices(pid, Some(player_position))?;
+    let candidates = collect_view_matrices(pid, Some(player_position))?;
+    filter_rotating_matrix_candidates(pid, &candidates, player_position, rotate_ms)
+}
+
+fn filter_matrix_candidates_by_value_change(
+    pid: u32,
+    candidates: &[MatrixCandidate],
+    player_position: [f32; 3],
+    sample_ms: u64,
+    retain_changed: bool,
+) -> Result<Vec<MatrixCandidate>, String> {
+    if candidates.is_empty() {
+        return Err("没有候选矩阵地址".to_owned());
+    }
     let handle =
         HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
     let result = (|| {
         let before = candidates
             .iter()
-            .map(|candidate| {
+            .filter_map(|candidate| {
                 read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
-                    .map(|bytes| (candidate.matrix_address, bytes))
+                    .ok()
+                    .map(|bytes| (candidate.clone(), bytes))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        std::thread::sleep(std::time::Duration::from_millis(rotate_ms));
-        let mut changed = Vec::new();
-        for (candidate, (_, before_bytes)) in candidates.drain(..).zip(before) {
+            .collect::<Vec<_>>();
+        if before.is_empty() {
+            return Err("候选矩阵地址均无法读取".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(sample_ms));
+        let mut filtered = Vec::new();
+        for (candidate, before_bytes) in before {
             let Ok(after) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
             else {
                 continue;
             };
-            if before_bytes == after {
+            let changed = before_bytes != after;
+            if changed != retain_changed {
                 continue;
             }
             let Some(matrix) = matrix_values(&after) else {
@@ -934,22 +952,44 @@ pub fn begin_matrix_calibration(
                 let mut candidate = candidate;
                 candidate.score = score;
                 candidate.camera_error = Some(camera_error);
-                changed.push(candidate);
+                filtered.push(candidate);
             }
         }
-        if changed.is_empty() {
-            return Err("转动视角期间矩阵没有变化，请确认相机在移动".to_owned());
+        if filtered.is_empty() {
+            return Err(if retain_changed {
+                "转动视角后没有找到变化的矩阵地址".to_owned()
+            } else {
+                "停止转动后没有找到稳定的矩阵地址".to_owned()
+            });
         }
-        changed.sort_by(|left, right| {
+        filtered.sort_by(|left, right| {
             left.camera_error
                 .unwrap_or(f32::INFINITY)
                 .total_cmp(&right.camera_error.unwrap_or(f32::INFINITY))
                 .then_with(|| left.score.total_cmp(&right.score))
         });
-        Ok(changed)
+        Ok(filtered)
     })();
     let _ = unsafe { CloseHandle(handle) };
     result
+}
+
+pub fn filter_rotating_matrix_candidates(
+    pid: u32,
+    candidates: &[MatrixCandidate],
+    player_position: [f32; 3],
+    rotate_ms: u64,
+) -> Result<Vec<MatrixCandidate>, String> {
+    filter_matrix_candidates_by_value_change(pid, candidates, player_position, rotate_ms, true)
+}
+
+pub fn filter_stable_matrix_candidates(
+    pid: u32,
+    candidates: &[MatrixCandidate],
+    player_position: [f32; 3],
+    stable_ms: u64,
+) -> Result<Vec<MatrixCandidate>, String> {
+    filter_matrix_candidates_by_value_change(pid, candidates, player_position, stable_ms, false)
 }
 
 pub fn filter_matrix_candidates(
@@ -960,7 +1000,7 @@ pub fn filter_matrix_candidates(
     expected_screen: (f32, f32),
 ) -> Result<Vec<MatrixCandidate>, String> {
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Err("没有候选矩阵地址".to_owned());
     }
     let handle =
         HANDLE(get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))? as *mut _);
@@ -1002,7 +1042,11 @@ pub fn filter_matrix_candidates(
                 remaining.push(candidate);
             }
         }
-        Ok(remaining)
+        if remaining.is_empty() {
+            Err("该视角位置没有筛出矩阵地址".to_owned())
+        } else {
+            Ok(remaining)
+        }
     })();
     let _ = unsafe { CloseHandle(handle) };
     result

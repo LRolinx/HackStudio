@@ -217,6 +217,11 @@ enum MatrixJobStage {
     Validate,
 }
 
+const MATRIX_ADDRESS_LIMIT: usize = 10_000;
+const MATRIX_ROTATION_SAMPLE_MS: u64 = 5_000;
+const MATRIX_STABLE_SAMPLE_MS: u64 = 1_200;
+const MATRIX_MAX_FILTER_ROUNDS: usize = 5;
+
 enum MatrixJobResult {
     Scanned(Vec<crate::hack::MatrixCandidate>),
     Filtered(Vec<crate::hack::MatrixCandidate>),
@@ -294,6 +299,16 @@ fn matrix_status_shapes(
         matrix_address_text(address),
         matrix_player_text(player_position),
     ]
+}
+
+fn announce_matrix_lookup_failure(overlay: &SharedOverlay, error: &str, player_position: [f32; 3]) {
+    overlay.set_shapes(matrix_status_shapes(
+        "矩阵地址失败，筛选已中止",
+        None,
+        Some(player_position),
+    ));
+    voice::announce_blocking(format!("矩阵地址失败，筛选已中止。{error}"));
+    voice::play_blocking(VoicePrompt::MatrixRetry);
 }
 
 struct MatrixCalibrationState {
@@ -4287,7 +4302,7 @@ impl Editor {
                 format!("matrix-autofind-{}", node.id),
                 if let Some(job) = self.matrix_job.as_ref() {
                     match job.stage {
-                        MatrixJobStage::Rotate => "正在筛选变化矩阵…",
+                        MatrixJobStage::Rotate => "正在扫描并筛选矩阵地址…",
                         MatrixJobStage::Validate => "正在验证视角…",
                     }
                 } else if let Some(state) = self.matrix_calibration.as_ref() {
@@ -4299,7 +4314,7 @@ impl Editor {
                         "等待移动后自动验证"
                     }
                 } else {
-                    "开始旋转筛选"
+                    "自动筛选地址"
                 },
             )
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4326,7 +4341,12 @@ impl Editor {
         }
         controls
             .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
-                if let Some(state) = self.matrix_calibration.as_ref() {
+                if let Some(job) = self.matrix_job.as_ref() {
+                    match job.stage {
+                        MatrixJobStage::Rotate => "扫描地址并执行变化、静止过滤中".to_owned(),
+                        MatrixJobStage::Validate => "正在逐角筛选候选矩阵".to_owned(),
+                    }
+                } else if let Some(state) = self.matrix_calibration.as_ref() {
                     if state.preview_ready {
                         let candidate = state.candidates.get(state.preview_index);
                         format!(
@@ -4340,12 +4360,12 @@ impl Editor {
                         )
                     } else {
                         format!(
-                            "已扫描 {} 个地址，移动到新位置后开始四角验证",
+                            "筛选到 {} 个地址，移动到新位置后开始四角验证",
                             state.candidates.len()
                         )
                     }
                 } else {
-                    "点击后切回游戏，原地持续转动镜头5秒".to_owned()
+                    "点击后自动扫描并过滤地址，再按语音移动和验证".to_owned()
                 },
             ))
             .into_any_element()
@@ -4446,39 +4466,149 @@ impl Editor {
         self.overlay.update_graph(&self.graph);
         let overlay = Arc::clone(&self.overlay);
         overlay.set_shapes(matrix_status_shapes(
-            "矩阵地址扫描中",
+            "正在扫描进程内的矩阵地址",
             None,
             Some(camera_position),
         ));
         overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let countdown = std::thread::spawn(|| {
-                voice::play_blocking(VoicePrompt::MatrixCountdown);
-            });
-            let scanned = crate::hack::begin_matrix_calibration(pid, camera_position, 5000);
-            let _ = countdown.join();
-            match scanned {
-                Ok(candidates) => {
-                    overlay.set_shapes(matrix_progress_shapes(
-                        "扫描到地址",
-                        candidates.len(),
-                        candidates.first().map(|candidate| candidate.matrix_address),
-                        Some(camera_position),
-                    ));
-                    voice::announce_blocking(format!("扫描到 {} 个地址", candidates.len()));
-                    let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
+            let mut candidates =
+                match crate::hack::collect_view_matrices(pid, Some(camera_position)) {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        announce_matrix_lookup_failure(&overlay, &error, camera_position);
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                };
+            overlay.set_shapes(matrix_progress_shapes(
+                "初筛候选地址",
+                candidates.len(),
+                candidates.first().map(|candidate| candidate.matrix_address),
+                Some(camera_position),
+            ));
+            voice::announce_blocking(format!(
+                "初筛找到 {} 个候选地址，开始旋转视角过滤",
+                candidates.len()
+            ));
+
+            let mut rotation_round = 0;
+            loop {
+                rotation_round += 1;
+                let previous_count = candidates.len();
+                overlay.set_shapes(matrix_progress_shapes(
+                    &format!("旋转变化筛选 · 第 {rotation_round} 轮"),
+                    candidates.len(),
+                    candidates.first().map(|candidate| candidate.matrix_address),
+                    Some(camera_position),
+                ));
+                let filtered = if rotation_round == 1 {
+                    let countdown = std::thread::spawn(|| {
+                        voice::play_blocking(VoicePrompt::MatrixCountdown);
+                    });
+                    let result = crate::hack::filter_rotating_matrix_candidates(
+                        pid,
+                        &candidates,
+                        camera_position,
+                        MATRIX_ROTATION_SAMPLE_MS,
+                    );
+                    let _ = countdown.join();
+                    result
+                } else {
+                    voice::announce_blocking(format!("第 {rotation_round} 轮筛选，请继续转动视角"));
+                    crate::hack::filter_rotating_matrix_candidates(
+                        pid,
+                        &candidates,
+                        camera_position,
+                        MATRIX_ROTATION_SAMPLE_MS,
+                    )
+                };
+                candidates = match filtered {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        announce_matrix_lookup_failure(&overlay, &error, camera_position);
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                };
+                overlay.set_shapes(matrix_progress_shapes(
+                    "旋转筛选剩余地址",
+                    candidates.len(),
+                    candidates.first().map(|candidate| candidate.matrix_address),
+                    Some(camera_position),
+                ));
+                voice::announce_blocking(format!("旋转筛选剩余 {} 个地址", candidates.len()));
+                let count_reduced = candidates.len() < previous_count;
+                if candidates.len() <= MATRIX_ADDRESS_LIMIT
+                    && (!count_reduced || rotation_round >= MATRIX_MAX_FILTER_ROUNDS)
+                {
+                    break;
                 }
-                Err(error) => {
-                    overlay.set_shapes(matrix_status_shapes(
-                        "矩阵地址扫描失败",
-                        None,
-                        Some(camera_position),
-                    ));
-                    voice::play_blocking(VoicePrompt::MatrixRetry);
+                if rotation_round >= MATRIX_MAX_FILTER_ROUNDS {
+                    let error = format!(
+                        "旋转筛选 {} 轮后仍超过 {} 个地址",
+                        rotation_round, MATRIX_ADDRESS_LIMIT
+                    );
+                    announce_matrix_lookup_failure(&overlay, &error, camera_position);
                     let _ = sender.send(Err(error));
+                    return;
                 }
             }
+
+            let mut stable_round = 0;
+            loop {
+                stable_round += 1;
+                let previous_count = candidates.len();
+                if stable_round == 1 {
+                    voice::announce_blocking("请停止转动视角并保持静止，开始筛选未变化的地址");
+                } else {
+                    voice::announce_blocking(format!(
+                        "请继续保持静止，进行第 {stable_round} 轮稳定地址筛选"
+                    ));
+                }
+                let stable = crate::hack::filter_stable_matrix_candidates(
+                    pid,
+                    &candidates,
+                    camera_position,
+                    MATRIX_STABLE_SAMPLE_MS,
+                );
+                candidates = match stable {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        announce_matrix_lookup_failure(&overlay, &error, camera_position);
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                };
+                overlay.set_shapes(matrix_progress_shapes(
+                    "静止稳定筛选剩余地址",
+                    candidates.len(),
+                    candidates.first().map(|candidate| candidate.matrix_address),
+                    Some(camera_position),
+                ));
+                voice::announce_blocking(format!("静止筛选剩余 {} 个地址", candidates.len()));
+                let count_reduced = candidates.len() < previous_count;
+                if candidates.len() <= MATRIX_ADDRESS_LIMIT
+                    && (!count_reduced || stable_round >= MATRIX_MAX_FILTER_ROUNDS)
+                {
+                    break;
+                }
+                if stable_round >= MATRIX_MAX_FILTER_ROUNDS {
+                    let error = format!(
+                        "静止筛选 {} 轮后仍超过 {} 个地址",
+                        stable_round, MATRIX_ADDRESS_LIMIT
+                    );
+                    announce_matrix_lookup_failure(&overlay, &error, camera_position);
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            }
+            voice::announce_blocking(format!(
+                "地址过滤完成，剩余 {} 个地址，请移动到新位置",
+                candidates.len()
+            ));
+            let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
@@ -4495,7 +4625,7 @@ impl Editor {
             preview_ready: false,
             auto_validate_started: false,
         });
-        self.status = format!("切回 {name}，按语音提示原地转动镜头");
+        self.status = format!("正在扫描 {name} 的矩阵候选地址");
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
@@ -4546,21 +4676,39 @@ impl Editor {
             ] {
                 voice::play_blocking(prompt);
                 std::thread::sleep(std::time::Duration::from_millis(3500));
-                if let Ok(next) = crate::hack::filter_matrix_candidates(
+                match crate::hack::filter_matrix_candidates(
                     pid,
                     &remaining,
                     original_position,
                     current_position,
                     screen,
                 ) {
-                    remaining = next;
-                    overlay.set_shapes(matrix_progress_shapes(
-                        "剩余候选地址",
-                        remaining.len(),
-                        remaining.first().map(|candidate| candidate.matrix_address),
-                        Some(current_position),
-                    ));
+                    Ok(next) if !next.is_empty() => remaining = next,
+                    Ok(_) => {
+                        let error = "四角筛选后没有剩余候选地址".to_owned();
+                        announce_matrix_lookup_failure(&overlay, &error, current_position);
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                    Err(error) => {
+                        let error = format!("四角验证失败：{error}");
+                        announce_matrix_lookup_failure(&overlay, &error, current_position);
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
                 }
+                overlay.set_shapes(matrix_progress_shapes(
+                    "剩余候选地址",
+                    remaining.len(),
+                    remaining.first().map(|candidate| candidate.matrix_address),
+                    Some(current_position),
+                ));
+            }
+            if remaining.is_empty() {
+                let error = "四角筛选后没有剩余候选地址".to_owned();
+                announce_matrix_lookup_failure(&overlay, &error, current_position);
+                let _ = sender.send(Err(error));
+                return;
             }
             voice::play_blocking(VoicePrompt::MatrixQuadComplete);
             voice::announce_blocking(format!("剩余 {} 个地址", remaining.len()));
@@ -4646,25 +4794,50 @@ impl Editor {
                         this.matrix_job = None;
                         match (stage, result) {
                             (MatrixJobStage::Rotate, Ok(MatrixJobResult::Scanned(candidates))) => {
+                                if candidates.is_empty() {
+                                    this.matrix_calibration = None;
+                                    this.status = "矩阵地址失败：没有剩余候选地址".to_owned();
+                                    this.overlay.set_shapes(matrix_status_shapes(
+                                        "矩阵地址失败，筛选已中止",
+                                        None,
+                                        None,
+                                    ));
+                                    this.overlay.set_enabled(true);
+                                    voice::play(VoicePrompt::MatrixRetry);
+                                    cx.notify();
+                                    return false;
+                                }
                                 let count = candidates.len();
                                 if let Some(state) = this.matrix_calibration.as_mut() {
                                     state.candidates = candidates;
                                     state.preview_ready = false;
                                 }
                                 this.status = format!(
-                                    "扫描到 {count} 个地址：移动到新位置后自动开始四角验证"
+                                    "地址筛选完成，剩余 {count} 个：移动到新位置后自动开始四角验证"
                                 );
                                 this.wait_for_player_move_and_start_validation(cx);
                             }
                             (MatrixJobStage::Rotate, Err(error)) => {
                                 this.matrix_calibration = None;
-                                this.status = format!("矩阵筛选失败：{error}");
-                                voice::play(VoicePrompt::MatrixRetry);
+                                this.status = format!("矩阵地址失败：{error}");
                             }
                             (
                                 MatrixJobStage::Validate,
                                 Ok(MatrixJobResult::Filtered(candidates)),
                             ) => {
+                                if candidates.is_empty() {
+                                    this.matrix_calibration = None;
+                                    this.status = "矩阵地址失败：没有剩余候选地址".to_owned();
+                                    this.overlay.set_shapes(matrix_status_shapes(
+                                        "矩阵地址失败，筛选已中止",
+                                        None,
+                                        None,
+                                    ));
+                                    this.overlay.set_enabled(true);
+                                    voice::play(VoicePrompt::MatrixRetry);
+                                    cx.notify();
+                                    return false;
+                                }
                                 let count = candidates.len();
                                 if let Some(state) = this.matrix_calibration.as_mut() {
                                     state.candidates = candidates;
@@ -4680,8 +4853,8 @@ impl Editor {
                                 this.start_matrix_preview(cx);
                             }
                             (MatrixJobStage::Validate, Err(error)) => {
-                                this.status = format!("四角验证失败：{error}");
-                                voice::play(VoicePrompt::MatrixRetry);
+                                this.matrix_calibration = None;
+                                this.status = format!("矩阵地址失败：{error}");
                             }
                             _ => {
                                 this.status = "矩阵校准返回了意外状态".to_owned();
