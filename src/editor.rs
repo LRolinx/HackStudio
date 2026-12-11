@@ -218,7 +218,6 @@ enum MatrixJobStage {
     Validate,
 }
 
-const MATRIX_ADDRESS_LIMIT: usize = 10_000;
 const MATRIX_MANUAL_SAMPLE_MS: u64 = 700;
 const MATRIX_PLAYER_MOVE_THRESHOLD: f32 = 1.0;
 const MATRIX_PLAYER_POSITION_EPSILON: f32 = 0.05;
@@ -4428,7 +4427,7 @@ impl Editor {
                     match job.stage {
                         MatrixJobStage::Prepare => "同时按小键盘 - 和 + 开始单浮点扫描".to_owned(),
                         MatrixJobStage::Manual => {
-                            "按 +/- 继续筛选；达到候选条件后同时按 -/+ 生成候选".to_owned()
+                            "按 +/- 继续筛选；需要生成候选时同时按 -/+".to_owned()
                         }
                         MatrixJobStage::Validate => {
                             "每个象限对准后按小键盘 + 读取并过滤".to_owned()
@@ -4615,10 +4614,7 @@ impl Editor {
                 plus_was_down = plus;
                 minus_was_down = minus;
                 if plus && minus {
-                    if float_count < MATRIX_ADDRESS_LIMIT {
-                        break;
-                    }
-                    continue;
+                    break;
                 }
                 let changed = plus_started;
                 let unchanged = minus_started;
@@ -4649,11 +4645,7 @@ impl Editor {
                     }
                 };
                 overlay.set_shapes(matrix_progress_shapes(
-                    if float_count < MATRIX_ADDRESS_LIMIT {
-                        "可继续筛选 · 同时按 -/+ 生成候选"
-                    } else {
-                        "等待手动筛选 · +变化 / -未变化"
-                    },
+                    "等待手动筛选 · 同时按 -/+ 可生成候选",
                     float_count,
                     None,
                     Some(camera_position),
@@ -4663,6 +4655,12 @@ impl Editor {
                     changed,
                 }));
             }
+            overlay.set_shapes(matrix_progress_shapes(
+                "正在生成矩阵候选，请保持原地",
+                float_count,
+                None,
+                Some(camera_position),
+            ));
             voice::announce_blocking("收到生成候选指令，正在生成矩阵候选，请保持原地");
             let candidates = match scan.matrix_candidates(camera_position) {
                 Ok(candidates) => candidates,
@@ -4745,40 +4743,43 @@ impl Editor {
             voice::announce_blocking(
                 "开始四角验证。请将原站立位置依次放入屏幕四个象限，对准后按小键盘加号确认",
             );
-            for (prompt, quadrant) in [
+            for (instruction, quadrant) in [
                 (
-                    VoicePrompt::MatrixQuadTopLeft,
+                    "开始左上角验证。请把原先站位坐标放到屏幕左上象限，准备好后按小键盘加号确认",
                     crate::hack::ScreenQuadrant::LeftTop,
                 ),
                 (
-                    VoicePrompt::MatrixQuadTopRight,
+                    "左上角验证完成。开始右上角验证，请把原先站位坐标放到屏幕右上象限，准备好后按加号确认",
                     crate::hack::ScreenQuadrant::RightTop,
                 ),
                 (
-                    VoicePrompt::MatrixQuadBottomRight,
+                    "右上角验证完成。开始右下角验证，请把原先站位坐标放到屏幕右下象限，准备好后按加号确认",
                     crate::hack::ScreenQuadrant::RightBottom,
                 ),
                 (
-                    VoicePrompt::MatrixQuadBottomLeft,
+                    "右下角验证完成。开始左下角验证，请把原先站位坐标放到屏幕左下象限，准备好后按加号确认",
                     crate::hack::ScreenQuadrant::LeftBottom,
                 ),
             ] {
-                voice::play_blocking(prompt);
                 overlay.set_shapes(matrix_quad_guide_shapes(
-                    "对准后按小键盘 + 确认",
+                    "准备好后按小键盘 + 确认",
                     remaining.len(),
                     remaining.first().map(|candidate| candidate.matrix_address),
                     Some(current_position),
                     current_matrix_guide_rect(pid),
                 ));
-                voice::announce_blocking("调整到当前象限后，按小键盘加号确认");
+                let speech = std::thread::spawn(move || {
+                    voice::announce_blocking(instruction);
+                });
                 wait_for_fresh_key_press(VK_ADD as i32);
-                match crate::hack::filter_matrix_candidates(
+                let filtered = crate::hack::filter_matrix_candidates(
                     pid,
                     &remaining,
                     original_position,
                     quadrant,
-                ) {
+                );
+                let _ = speech.join();
+                match filtered {
                     Ok(next) if !next.is_empty() => remaining = next,
                     Ok(_) => {
                         let error = "四角筛选后没有剩余候选地址".to_owned();
@@ -4807,9 +4808,8 @@ impl Editor {
                 let _ = sender.send(Err(error));
                 return;
             }
-            voice::play_blocking(VoicePrompt::MatrixQuadComplete);
             voice::announce_blocking(
-                "四角验证完成。开始绘制原站立点圆圈，请观察圆圈位置，小键盘加减切换地址",
+                "左下角验证完成。四角验证结束。开始绘制原站立点，请观察圆圈位置，小键盘加减切换地址",
             );
             let _ = sender.send(Ok(MatrixJobResult::Filtered(remaining)));
         });
@@ -5039,20 +5039,11 @@ impl Editor {
                                     .as_ref()
                                     .and_then(|state| state.current_position);
                                 this.status = format!(
-                                    "初始扫描完成：{count} 个地址。{}",
-                                    if count < MATRIX_ADDRESS_LIMIT {
-                                        "可继续按 +/- 筛选，或同时按 -/+ 生成候选"
-                                    } else {
-                                        "转动后按 +，保持静止后按 -"
-                                    }
+                                    "初始扫描完成：{count} 个地址。转动后按 +，保持静止后按 -，或同时按 -/+ 生成候选"
                                 );
                                 if let Some(position) = position {
                                     this.overlay.set_shapes(matrix_progress_shapes(
-                                        if count < MATRIX_ADDRESS_LIMIT {
-                                            "可继续筛选 · 同时按 -/+ 生成候选"
-                                        } else {
-                                            "等待手动筛选 · +变化 / -未变化"
-                                        },
+                                        "等待手动筛选 · 同时按 -/+ 可生成候选",
                                         count,
                                         None,
                                         Some(position),
@@ -5067,21 +5058,12 @@ impl Editor {
                                     .as_ref()
                                     .and_then(|state| state.current_position);
                                 this.status = format!(
-                                    "{}筛选完成：{count} 个地址，{}",
-                                    if changed { "变化" } else { "未变化" },
-                                    if count < MATRIX_ADDRESS_LIMIT {
-                                        "可继续按 +/-，或同时按 -/+ 生成候选"
-                                    } else {
-                                        "继续按 + / - 筛选"
-                                    }
+                                    "{}筛选完成：{count} 个地址，可继续按 + / - 或同时按 -/+ 生成候选",
+                                    if changed { "变化" } else { "未变化" }
                                 );
                                 if let Some(position) = position {
                                     this.overlay.set_shapes(matrix_progress_shapes(
-                                        if count < MATRIX_ADDRESS_LIMIT {
-                                            "可继续筛选 · 同时按 -/+ 生成候选"
-                                        } else {
-                                            "等待手动筛选 · +变化 / -未变化"
-                                        },
+                                        "等待手动筛选 · 同时按 -/+ 可生成候选",
                                         count,
                                         None,
                                         Some(position),

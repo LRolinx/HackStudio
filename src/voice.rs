@@ -8,32 +8,12 @@ static VOICE_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy)]
 pub enum VoicePrompt {
     MatrixRetry,
-    MatrixQuadTopLeft,
-    MatrixQuadTopRight,
-    MatrixQuadBottomRight,
-    MatrixQuadBottomLeft,
-    MatrixQuadComplete,
 }
 
 impl VoicePrompt {
     fn wav(self) -> &'static [u8] {
         match self {
             Self::MatrixRetry => include_bytes!("../assets/voice/matrix_retry.wav"),
-            Self::MatrixQuadTopLeft => {
-                include_bytes!("../assets/voice/matrix_quad_top_left.wav")
-            }
-            Self::MatrixQuadTopRight => {
-                include_bytes!("../assets/voice/matrix_quad_top_right.wav")
-            }
-            Self::MatrixQuadBottomRight => {
-                include_bytes!("../assets/voice/matrix_quad_bottom_right.wav")
-            }
-            Self::MatrixQuadBottomLeft => {
-                include_bytes!("../assets/voice/matrix_quad_bottom_left.wav")
-            }
-            Self::MatrixQuadComplete => {
-                include_bytes!("../assets/voice/matrix_quad_complete.wav")
-            }
         }
     }
 }

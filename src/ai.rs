@@ -711,7 +711,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
-- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera；输出 matrix。同时按小键盘 -/+ 启动初始单浮点扫描，之后由用户手动按 + 筛选变化值、按 - 筛选未变化值；低于候选生成上限后仍可继续筛选，再次同时按 -/+ 才生成矩阵候选。移动后等坐标稳定，同时按小键盘 +/- 开始四角验证。十字分割线仅覆盖游戏客户区，每个象限由用户对准后按 + 确认；验证会同时尝试横竖两种矩阵投影，评分和摄像机误差不提前删除候选。预览显示客户区中心十字线、到投影点的连线和圆圈，并随玩家移动、视角及地址切换实时更新。\n\
+- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera；输出 matrix。同时按小键盘 -/+ 启动初始单浮点扫描，之后由用户手动按 + 筛选变化值、按 - 筛选未变化值；候选生成不设一万数量限制，用户觉得足够时随时同时按 -/+ 生成矩阵候选。移动后等坐标稳定，同时按小键盘 +/- 开始四角验证。十字分割线仅覆盖游戏客户区，每个象限不播放倒计时，用户准备好后直接按 + 确认；验证会同时保留横竖两种矩阵投影方向，评分和摄像机误差不提前删除候选。预览显示客户区中心十字线、到投影点的连线和圆圈，并随玩家移动、视角及地址切换实时更新。\n\
 - world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
 value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\

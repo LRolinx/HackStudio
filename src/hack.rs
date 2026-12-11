@@ -1,7 +1,7 @@
 #![allow(dead_code, non_snake_case)]
 
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions, create_dir_all, remove_file};
@@ -977,19 +977,10 @@ impl UnknownFloatScan {
         &mut self,
         player_position: [f32; 3],
     ) -> Result<Vec<MatrixCandidate>, String> {
-        const MATRIX_FLOAT_ADDRESS_LIMIT: usize = 10_000;
-        const MATRIX_MATRIX_CANDIDATE_LIMIT: usize = MATRIX_FLOAT_ADDRESS_LIMIT * 16;
         if self.candidate_count == 0 {
             return Err("没有候选浮点地址".to_owned());
         }
-        if self.candidate_count > MATRIX_FLOAT_ADDRESS_LIMIT {
-            return Err(format!(
-                "浮点地址仍有 {} 个，尚未降到 {} 个以内",
-                self.candidate_count, MATRIX_FLOAT_ADDRESS_LIMIT
-            ));
-        }
-
-        let mut active_addresses = Vec::with_capacity(self.candidate_count);
+        let mut base_ranges = Vec::<(usize, usize)>::new();
         for region in &self.regions {
             let float_count = region.length / 4;
             for index in 0..float_count {
@@ -998,53 +989,54 @@ impl UnknownFloatScan {
                     .as_ref()
                     .is_none_or(|mask| float_mask_contains(mask, index));
                 if active {
-                    active_addresses.push(region.base + index * 4);
+                    let address = region.base + index * 4;
+                    let start = address.saturating_sub(MATRIX_BYTES - 4);
+                    if let Some((_, end)) = base_ranges.last_mut()
+                        && start <= end.saturating_add(4)
+                    {
+                        *end = (*end).max(address);
+                    } else {
+                        base_ranges.push((start, address));
+                    }
                 }
             }
         }
 
-        let mut possible_bases = HashSet::with_capacity(active_addresses.len().saturating_mul(8));
-        for address in active_addresses {
-            for float_index in 0..16usize {
-                if let Some(base) = address.checked_sub(float_index * 4) {
-                    possible_bases.insert(base);
-                }
-            }
-        }
-        let mut possible_bases = possible_bases.into_iter().collect::<Vec<_>>();
-        possible_bases.sort_unstable();
         let modules = enumerate_modules(self.pid);
         let mut candidates = Vec::new();
-        for address in possible_bases {
-            let Some(bytes) = self.read_matrix_snapshot(address) else {
-                continue;
-            };
-            let Some(matrix) = matrix_values(&bytes) else {
-                continue;
-            };
-            let Some((layout, score)) = preferred_matrix_layout(&matrix) else {
-                continue;
-            };
-            let camera_error = matrix_camera_error(&matrix, player_position);
-            let module = modules.iter().find(|module| {
-                address >= module.base
-                    && address.saturating_add(MATRIX_BYTES)
-                        <= module.base.saturating_add(module.size)
-            });
-            let (module_name, module_base) = module
-                .map(|module| (module.name.clone(), module.base))
-                .unwrap_or_else(|| ("进程内存".to_owned(), address));
-            candidates.push(MatrixCandidate {
-                module: module_name,
-                module_offset: address.saturating_sub(module_base),
-                absolute_base: address,
-                offsets: Vec::new(),
-                matrix_address: address,
-                layout,
-                layout_mask: MatrixLayout::ALL,
-                score,
-                camera_error: camera_error.is_finite().then_some(camera_error),
-            });
+        for (start, end) in base_ranges {
+            let mut address = start;
+            while address <= end {
+                if let Some(bytes) = self.read_matrix_snapshot(address)
+                    && let Some(matrix) = matrix_values(&bytes)
+                    && let Some((layout, score)) = preferred_matrix_layout(&matrix)
+                {
+                    let camera_error = matrix_camera_error(&matrix, player_position);
+                    let module = modules.iter().find(|module| {
+                        address >= module.base
+                            && address.saturating_add(MATRIX_BYTES)
+                                <= module.base.saturating_add(module.size)
+                    });
+                    let (module_name, module_base) = module
+                        .map(|module| (module.name.clone(), module.base))
+                        .unwrap_or_else(|| ("进程内存".to_owned(), address));
+                    candidates.push(MatrixCandidate {
+                        module: module_name,
+                        module_offset: address.saturating_sub(module_base),
+                        absolute_base: address,
+                        offsets: Vec::new(),
+                        matrix_address: address,
+                        layout,
+                        layout_mask: MatrixLayout::ALL,
+                        score,
+                        camera_error: camera_error.is_finite().then_some(camera_error),
+                    });
+                }
+                match address.checked_add(4) {
+                    Some(next) => address = next,
+                    None => break,
+                }
+            }
         }
         candidates.sort_by(|left, right| {
             left.camera_error
@@ -1055,14 +1047,6 @@ impl UnknownFloatScan {
         candidates.dedup_by_key(|candidate| candidate.matrix_address);
         if candidates.is_empty() {
             return Err("浮点地址筛选后没有找到符合玩家坐标的 4×4 矩阵".to_owned());
-        }
-        if candidates.len() > MATRIX_MATRIX_CANDIDATE_LIMIT {
-            return Err(format!(
-                "浮点地址只剩 {} 个，但组合出 {} 个矩阵地址，超过验证上限 {}",
-                self.candidate_count,
-                candidates.len(),
-                MATRIX_MATRIX_CANDIDATE_LIMIT
-            ));
         }
         Ok(candidates)
     }
