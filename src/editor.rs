@@ -109,6 +109,7 @@ enum NodeField {
     ReadCount,
     MatrixAddress,
     MatrixOffsets,
+    ConstantCount,
     ConstantValue,
     WriteAddress,
     WriteOffsets,
@@ -670,6 +671,14 @@ impl Editor {
                 *offsets = text.trim().to_owned();
                 true
             }
+            (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => {
+                if let Ok(value) = text.trim().parse::<u32>() {
+                    *count = value.clamp(1, 16);
+                    true
+                } else {
+                    false
+                }
+            }
             (NodeKind::Constant { value, .. }, NodeField::ConstantValue) => {
                 *value = text.trim().to_owned();
                 true
@@ -847,6 +856,7 @@ impl Editor {
                 format!("0x{address:X}")
             }
             (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => offsets.clone(),
+            (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => count.to_string(),
             (NodeKind::Constant { value, .. }, NodeField::ConstantValue) => value.clone(),
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
                 format!("0x{address:X}")
@@ -910,6 +920,9 @@ impl Editor {
         };
         match (&mut node.kind, field) {
             (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => {
+                *count = value.round().clamp(1.0, 16.0) as u32;
+            }
+            (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => {
                 *count = value.round().clamp(1.0, 16.0) as u32;
             }
             (NodeKind::WorldToScreen { width, .. }, NodeField::WorldBoxWidth) => {
@@ -3119,13 +3132,27 @@ impl Editor {
                             ),
                     );
             }
-            NodeKind::Constant { value_type, value } => {
+            NodeKind::Constant {
+                value_type,
+                value,
+                count,
+            } => {
                 detail = detail
                     .child(self.value_type_grid(
                         node.id,
                         *value_type,
                         None,
                         ValueTypeTarget::Constant,
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::ConstantCount,
+                        "数量",
+                        *count as f32,
+                        1.0,
+                        16.0,
+                        &format!("{count}"),
                         cx,
                     ))
                     .child(self.text_field_row(
@@ -3139,7 +3166,7 @@ impl Editor {
                         div()
                             .text_size(px(9.0 * zoom))
                             .text_color(rgb(COLOR_MUTED))
-                            .child("按所选类型编码后从 value 输出；bytes 用逗号分隔"),
+                            .child("值可用逗号分隔；少于数量时重复第一个值"),
                     );
             }
             NodeKind::Process { name, .. } => {
@@ -6533,6 +6560,7 @@ impl Editor {
                 NodeKind::Constant {
                     value_type: ValueType::F32,
                     value: "0".to_owned(),
+                    count: 1,
                 },
             ),
             (

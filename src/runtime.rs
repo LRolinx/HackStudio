@@ -457,23 +457,41 @@ impl RuntimeEvaluator<'_> {
         if let Some(value) = self.values.get(&id) {
             return Ok(Some(value.clone()));
         }
-        if !self.evaluating.insert(id) {
-            return Err(format!("节点 {id} 形成循环依赖"));
-        }
         let node = self
             .graph
             .node(id)
             .cloned()
             .ok_or_else(|| format!("节点 {id} 不存在"))?;
+        if !self.evaluating.insert(id) {
+            return Err(format!("节点 {id} 形成循环依赖"));
+        }
+        let result = self.eval_node(id, node);
+        self.evaluating.remove(&id);
+        let result = result?;
+        if let Some(value) = &result {
+            self.values.insert(id, value.clone());
+        }
+        Ok(result)
+    }
+
+    fn eval_node(
+        &mut self,
+        id: u64,
+        node: crate::model::Node,
+    ) -> Result<Option<RuntimeValue>, String> {
         let result = match node.kind {
             NodeKind::Start
             | NodeKind::Loop { .. }
             | NodeKind::FlowDispatch { .. }
             | NodeKind::Group { .. }
             | NodeKind::Comment { .. } => None,
-            NodeKind::Constant { value_type, value } => {
-                Some(RuntimeValue::Bytes(encode_value(value_type, &value)?))
-            }
+            NodeKind::Constant {
+                value_type,
+                value,
+                count,
+            } => Some(RuntimeValue::Bytes(encode_values(
+                value_type, &value, count,
+            )?)),
             NodeKind::Process { name, .. } => {
                 let (pid, handle) = if let Some(cached) = self.cache.processes.get(&name) {
                     *cached
@@ -794,10 +812,6 @@ impl RuntimeEvaluator<'_> {
                 None
             }
         };
-        self.evaluating.remove(&id);
-        if let Some(value) = &result {
-            self.values.insert(id, value.clone());
-        }
         Ok(result)
     }
 
@@ -931,6 +945,25 @@ fn encode_value(value_type: ValueType, text: &str) -> Result<Vec<u8>, String> {
             })
             .collect(),
     }
+}
+
+fn encode_values(value_type: ValueType, text: &str, count: u32) -> Result<Vec<u8>, String> {
+    let values = text
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let Some(first) = values.first().copied() else {
+        return Err("常量值不能为空".to_owned());
+    };
+    let count = count.clamp(1, 16) as usize;
+    let element_size = value_type.element_size();
+    let mut bytes = Vec::with_capacity(element_size.saturating_mul(count));
+    for index in 0..count {
+        let value = values.get(index).copied().unwrap_or(first);
+        bytes.extend(encode_value(value_type, value)?);
+    }
+    Ok(bytes)
 }
 
 pub fn stop(runtime: &mut Option<RuntimeHandle>) {
@@ -1304,6 +1337,7 @@ mod tests {
             NodeKind::Constant {
                 value_type: ValueType::F32,
                 value: "12.5".to_owned(),
+                count: 3,
             },
             0.0,
             0.0,
@@ -1317,7 +1351,11 @@ mod tests {
         let value = evaluator.eval(constant).unwrap();
         assert!(matches!(
             value,
-            Some(RuntimeValue::Bytes(bytes)) if bytes == 12.5f32.to_le_bytes()
+            Some(RuntimeValue::Bytes(bytes))
+                if bytes == [12.5f32, 12.5, 12.5]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>()
         ));
     }
 
@@ -1422,6 +1460,105 @@ mod tests {
         assert!((*y - 50.0).abs() < 0.001);
         assert!((*width - 50.0 / 1920.0 * 100.0).abs() < 0.001);
         assert!((*height - 100.0 / 1080.0 * 100.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn offscreen_projection_does_not_report_a_false_cycle() {
+        let mut graph = Graph::new();
+        let world = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0,
+                offsets: "0".to_owned(),
+                size: 12,
+                value_type: ValueType::F32,
+                count: 3,
+            },
+            0.0,
+            0.0,
+        );
+        let matrix = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0,
+                offsets: "0".to_owned(),
+                size: 64,
+                value_type: ValueType::F32,
+                count: 16,
+            },
+            0.0,
+            0.0,
+        );
+        let window = graph.add_node(NodeKind::GameWindow, 0.0, 0.0);
+        let projection = graph.add_node(
+            NodeKind::WorldToScreen {
+                width: 10.0,
+                height: 20.0,
+            },
+            0.0,
+            0.0,
+        );
+        let overlay = graph.add_node(
+            NodeKind::BoxOverlay {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                color: 0xFFFFFFFF,
+            },
+            0.0,
+            0.0,
+        );
+        for (from, output, to, input) in [
+            (world, "value", projection, "world"),
+            (matrix, "value", projection, "matrix"),
+            (window, "window", projection, "window"),
+            (projection, "value", overlay, "value"),
+        ] {
+            graph.edges.push(crate::model::Edge {
+                from,
+                output: output.to_owned(),
+                to,
+                input: input.to_owned(),
+            });
+        }
+
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        evaluator.values.insert(
+            world,
+            RuntimeValue::Bytes(
+                [2.0f32, 2.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            ),
+        );
+        let identity = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        evaluator.values.insert(
+            matrix,
+            RuntimeValue::Bytes(identity.into_iter().flat_map(f32::to_le_bytes).collect()),
+        );
+        evaluator.values.insert(
+            window,
+            RuntimeValue::Window {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                screen_width: 100.0,
+                screen_height: 100.0,
+            },
+        );
+
+        assert!(matches!(
+            evaluator.eval(projection).unwrap(),
+            Some(RuntimeValue::Bytes(bytes)) if bytes.is_empty()
+        ));
+        assert!(evaluator.eval(overlay).unwrap().is_none());
     }
 
     fn evaluator_for<'a>(graph: &'a Graph, cache: &'a mut RuntimeCache) -> RuntimeEvaluator<'a> {

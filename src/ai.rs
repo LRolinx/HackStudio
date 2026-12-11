@@ -706,7 +706,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - loop：持续循环控制节点，无 props。输入 flow；输出 next，不放多个分支。\n\
 - flow_dispatch：流程分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 flow；按输出 1、2、3…依次执行各分支。\n\
 - result_dispatch：结果分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 result；输出 result、result_2、result_3…，都透传同一个结果。\n\
-- constant：常量输出 {\"value_type\":\"f32\",\"value\":\"1.0\"}。无输入；按所选数值类型编码固定值，从 value 输出。\n\
+- constant：常量输出 {\"value_type\":\"f32\",\"count\":3,\"value\":\"1.0,2.0,3.0\"}。无输入；按所选数值类型和数量编码固定值，从 value 输出。\n\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
 - game_window：获取游戏窗口，无 props。输入 flow、process；输出 next、window。window 包含客户端位置、宽高和桌面尺寸。\n\
 - handle_dispatch：句柄分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
@@ -1230,6 +1230,7 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
         "constant" | "常量输出" => NodeKind::Constant {
             value_type: ValueType::parse(&prop_string(props, "value_type", "f32"))
                 .unwrap_or(ValueType::F32),
+            count: prop_u32(props, "count", 1).clamp(1, 16),
             value: prop_string(props, "value", "0"),
         },
         "process" | "查找进程" | "进程" => NodeKind::Process {
@@ -1359,11 +1360,18 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             }
             Ok(())
         }
-        NodeKind::Constant { value_type, value } => {
+        NodeKind::Constant {
+            value_type,
+            value,
+            count,
+        } => {
             if props.get("value_type").is_some() {
                 *value_type =
                     ValueType::parse(&prop_string(props, "value_type", value_type.label()))
                         .unwrap_or(*value_type);
+            }
+            if props.get("count").is_some() {
+                *count = prop_u32(props, "count", *count).clamp(1, 16);
             }
             if props.get("value").is_some() {
                 *value = prop_string(props, "value", value);
@@ -1753,11 +1761,11 @@ mod tests {
         assert!(matches!(
             node_kind_from_ai(
                 "constant",
-                &json!({"value_type":"f32","value":"12.5"})
+                &json!({"value_type":"f32","count":2,"value":"12.5,13.5"})
             )
             .unwrap(),
-            NodeKind::Constant { value_type, value }
-                if value_type == ValueType::F32 && value == "12.5"
+            NodeKind::Constant { value_type, value, count }
+                if value_type == ValueType::F32 && value == "12.5,13.5" && count == 2
         ));
         assert!(matches!(
             node_kind_from_ai(
