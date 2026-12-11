@@ -711,7 +711,8 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
-- world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、camera、matrix、window；输出 next、value。camera 是自身世界坐标，用于自动查找矩阵。\
+- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 handle、camera；输出 matrix。节点按钮完成两阶段校准。\n\
+- world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
 value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\
 输入 flow、base，输出 next。\n\
@@ -725,7 +726,7 @@ value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_
 - crosshair：绘制准星 {\"size\":18,\"color\":\"#59C98E\"}。输入 flow。\n\
 - group：分组备注 {\"title\":\"目标读取\",\"width\":760,\"height\":520,\"color\":\"#7E8CE0\"}，用于框住并移动一组节点。\n\
 - comment：画布注释 {\"text\":\"说明文字\"}，不参与运行。\n\
-端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。窗口输入/输出都叫 window；基址输入/输出都叫 base；普通数值输入/输出都叫 value。world_to_screen 的数值输入为 world、camera、matrix。\n";
+端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。窗口输入/输出都叫 window；基址输入/输出都叫 base；普通数值输入/输出都叫 value。matrix_finder 的输入为 handle、camera，输出为 matrix；world_to_screen 的数值输入为 world、matrix。\n";
 
 /// AI 指令应用到流程图后的结果。
 #[derive(Debug, Default)]
@@ -1245,6 +1246,10 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
             width: prop_f32(props, "width", 50.0).clamp(1.0, 500.0),
             height: prop_f32(props, "height", 100.0).clamp(1.0, 500.0),
         },
+        "matrix_finder" | "相机矩阵查找" => NodeKind::MatrixFinder {
+            address: prop_u64(props, "address", 0),
+            offsets: prop_string(props, "offsets", ""),
+        },
         "write_memory" | "write" | "写入内存链" => NodeKind::WriteMemory {
             address: prop_u64(props, "address", 0),
             offsets: prop_string(props, "offsets", "0x0"),
@@ -1392,6 +1397,15 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             }
             if props.get("height").is_some() {
                 *height = prop_f32(props, "height", *height).clamp(1.0, 500.0);
+            }
+            Ok(())
+        }
+        NodeKind::MatrixFinder { address, offsets } => {
+            if props.get("address").is_some() {
+                *address = prop_u64(props, "address", *address);
+            }
+            if props.get("offsets").is_some() {
+                *offsets = prop_string(props, "offsets", offsets);
             }
             Ok(())
         }
@@ -1696,6 +1710,12 @@ mod tests {
             node_kind_from_ai("world_to_screen", &json!({"width":60,"height":120})).unwrap(),
             NodeKind::WorldToScreen { width, height }
                 if (width - 60.0).abs() < f32::EPSILON && (height - 120.0).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            node_kind_from_ai("matrix_finder", &json!({"address":"0x1234","offsets":"0x2D4"}))
+                .unwrap(),
+            NodeKind::MatrixFinder { address, offsets }
+                if address == 0x1234 && offsets == "0x2D4"
         ));
         assert!(matches!(
             node_kind_from_ai(

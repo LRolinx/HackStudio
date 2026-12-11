@@ -205,6 +205,11 @@ const MATRIX_IN: Port = Port {
     label: "相机矩阵",
     kind: PortKind::Value,
 };
+const MATRIX_OUT: Port = Port {
+    name: Cow::Borrowed("matrix"),
+    label: "相机矩阵",
+    kind: PortKind::Value,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -242,6 +247,10 @@ pub enum NodeKind {
     WorldToScreen {
         width: f32,
         height: f32,
+    },
+    MatrixFinder {
+        address: u64,
+        offsets: String,
     },
     WriteMemory {
         address: u64,
@@ -494,6 +503,7 @@ impl NodeKind {
             Self::GameWindow => "获取游戏窗口",
             Self::ReadMemory { .. } => "读取内存链",
             Self::WorldToScreen { .. } => "世界坐标转屏幕",
+            Self::MatrixFinder { .. } => "相机矩阵查找",
             Self::WriteMemory { .. } => "写入内存链",
             Self::BoxOverlay { .. } => "绘制方框",
             Self::Crosshair { .. } => "绘制准星",
@@ -517,6 +527,7 @@ impl NodeKind {
             Self::HandleDispatch { .. } => 0xF59E0B,
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WorldToScreen { .. } => 0x5BD6C4,
+            Self::MatrixFinder { .. } => 0xC084FC,
             Self::WriteMemory { .. } => 0xE08EB5,
             Self::BoxOverlay { .. } | Self::FillRect { .. } => 0xE8C46A,
             Self::Crosshair { .. } => 0xE8D06A,
@@ -541,9 +552,8 @@ impl NodeKind {
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => {
                 vec![FLOW_IN, HANDLE_IN, BASE_IN]
             }
-            Self::WorldToScreen { .. } => {
-                vec![FLOW_IN, WORLD_IN, CAMERA_IN, MATRIX_IN, WINDOW_IN]
-            }
+            Self::WorldToScreen { .. } => vec![FLOW_IN, WORLD_IN, MATRIX_IN, WINDOW_IN],
+            Self::MatrixFinder { .. } => vec![HANDLE_IN, CAMERA_IN],
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
             Self::FillRect { .. }
@@ -571,6 +581,7 @@ impl NodeKind {
             Self::GameWindow => vec![FLOW_OUT, WINDOW_OUT],
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WorldToScreen { .. } => vec![FLOW_OUT, VALUE_OUT],
+            Self::MatrixFinder { .. } => vec![MATRIX_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
             Self::BoxOverlay { .. }
             | Self::Crosshair { .. }
@@ -620,6 +631,7 @@ impl NodeKind {
                 value_type.label()
             )),
             Self::WorldToScreen { width, height } => Some(format!("{width:.0}, {height:.0}")),
+            Self::MatrixFinder { address, offsets } => Some(format!("0x{address:X} ; {offsets}")),
             Self::WriteMemory {
                 address,
                 offsets,
@@ -718,6 +730,7 @@ impl NodeKind {
             Self::GameWindow => "读取进程客户区在桌面上的位置和尺寸",
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
+            Self::MatrixFinder { .. } => "自动查找的矩阵地址和偏移",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
             Self::Crosshair { .. } => "尺寸, 颜色",
@@ -753,6 +766,13 @@ impl NodeKind {
                 value_type.label()
             ),
             Self::WorldToScreen { width, height } => format!("{width:.0}px × {height:.0}px"),
+            Self::MatrixFinder { address, offsets } => {
+                if *address == 0 {
+                    "尚未查找".to_owned()
+                } else {
+                    format!("0x{address:X} [{offsets}]")
+                }
+            }
             Self::WriteMemory {
                 address,
                 offsets,
@@ -882,6 +902,18 @@ impl NodeKind {
                 };
                 *width = values[0].clamp(1.0, 500.0);
                 *height = values[1].clamp(1.0, 500.0);
+                true
+            }
+            Self::MatrixFinder { address, offsets } => {
+                let parts = text.split(';').map(str::trim).collect::<Vec<_>>();
+                if parts.len() != 2 {
+                    return false;
+                }
+                let Some(next_address) = parse_address(parts[0]) else {
+                    return false;
+                };
+                *address = next_address;
+                *offsets = parts[1].to_owned();
                 true
             }
             Self::WriteMemory {
@@ -1460,6 +1492,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
             }
         }
         NodeKind::WorldToScreen { .. } => 230.0,
+        NodeKind::MatrixFinder { .. } => 300.0,
         NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
         NodeKind::Crosshair { .. } => 230.0,
@@ -1519,12 +1552,19 @@ mod tests {
             height: 100.0,
         };
         assert_eq!(projection.inputs()[1].name, "world");
-        assert_eq!(projection.inputs()[2].name, "camera");
-        assert_eq!(projection.inputs()[3].name, "matrix");
-        assert_eq!(projection.inputs()[4].kind, PortKind::Window);
+        assert_eq!(projection.inputs()[2].name, "matrix");
+        assert_eq!(projection.inputs()[3].kind, PortKind::Window);
         assert_eq!(projection.outputs()[1].kind, PortKind::Value);
         assert!(PortKind::Window.accepts(PortKind::Window));
         assert!(!PortKind::Value.accepts(PortKind::Window));
+
+        let finder = NodeKind::MatrixFinder {
+            address: 0,
+            offsets: String::new(),
+        };
+        assert_eq!(finder.inputs()[0].kind, PortKind::Process);
+        assert_eq!(finder.inputs()[1].name, "camera");
+        assert_eq!(finder.outputs()[0].name, "matrix");
     }
 
     #[test]

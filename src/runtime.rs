@@ -604,6 +604,24 @@ impl RuntimeEvaluator<'_> {
                         .collect(),
                 ))
             }
+            NodeKind::MatrixFinder { address, offsets } => {
+                if address == 0 {
+                    return Err(format!("节点 {id} 尚未查找相机矩阵"));
+                }
+                let handle_id = self.input_source(id, "handle")?;
+                let Some(RuntimeValue::Process { handle, .. }) = self.eval(handle_id)? else {
+                    return Err(format!("节点 {id} 的句柄输入无效"));
+                };
+                let address = usize::try_from(address).map_err(|_| "矩阵地址超出当前架构范围")?;
+                let offsets = parse_offsets(&offsets)?;
+                let (_, bytes) = hack::read_memory_chain_bytes(
+                    HANDLE(handle as *mut _),
+                    0,
+                    &combine_offsets(address, &offsets),
+                    Some(64),
+                )?;
+                Some(RuntimeValue::Bytes(bytes))
+            }
             NodeKind::WriteMemory {
                 address,
                 offsets,

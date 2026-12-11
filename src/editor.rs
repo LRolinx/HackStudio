@@ -2695,6 +2695,17 @@ impl Editor {
                     .child(parameter_row("方框宽", &format!("{width:.0} px"), zoom))
                     .child(parameter_row("方框高", &format!("{height:.0} px"), zoom));
             }
+            NodeKind::MatrixFinder { address, offsets } => {
+                detail = detail
+                    .child(parameter_row("地址", &format!("0x{address:X}"), zoom))
+                    .child(parameter_row("偏移", offsets, zoom))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("输入进程句柄和自身坐标后查找矩阵"),
+                    );
+            }
             NodeKind::WriteMemory {
                 address,
                 offsets,
@@ -3056,83 +3067,17 @@ impl Editor {
                         cx,
                     ))
                     .child(
-                        button(
-                            format!("matrix-autofind-{}", node.id),
-                            if let Some(job) = self.matrix_job.as_ref() {
-                                match job.stage {
-                                    MatrixJobStage::Rotate => "正在筛选变化矩阵…",
-                                    MatrixJobStage::Validate => "正在验证视角…",
-                                }
-                            } else if self.matrix_calibration.is_some() {
-                                "验证视角并写入"
-                            } else {
-                                "开始旋转筛选"
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_matrix_lookup(detail_node_id, cx);
-                            cx.stop_propagation();
-                        })),
-                    )
-                    .when(self.matrix_calibration.is_some(), |detail| {
-                        detail.child(
-                            div().flex().gap(px(4.0)).children(
-                                [
-                                    MatrixAimAnchor::TopLeft,
-                                    MatrixAimAnchor::TopRight,
-                                    MatrixAimAnchor::Center,
-                                    MatrixAimAnchor::BottomRight,
-                                    MatrixAimAnchor::BottomLeft,
-                                ]
-                                .into_iter()
-                                .map(|anchor| {
-                                    let selected = self.matrix_aim_anchor == anchor;
-                                    button(
-                                        format!("matrix-anchor-{}-{}", node.id, anchor.label()),
-                                        if selected {
-                                            format!("● {}", anchor.label())
-                                        } else {
-                                            anchor.label().to_owned()
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.matrix_aim_anchor = anchor;
-                                            this.status = format!(
-                                                "请把最初站立点放到屏幕{}后验证",
-                                                anchor.label()
-                                            );
-                                            voice::play(match anchor {
-                                                MatrixAimAnchor::TopLeft => {
-                                                    VoicePrompt::MatrixAnchorTopLeft
-                                                }
-                                                MatrixAimAnchor::TopRight => {
-                                                    VoicePrompt::MatrixAnchorTopRight
-                                                }
-                                                MatrixAimAnchor::Center => {
-                                                    VoicePrompt::MatrixAnchorCenter
-                                                }
-                                                MatrixAimAnchor::BottomRight => {
-                                                    VoicePrompt::MatrixAnchorBottomRight
-                                                }
-                                                MatrixAimAnchor::BottomLeft => {
-                                                    VoicePrompt::MatrixAnchorBottomLeft
-                                                }
-                                            });
-                                            cx.notify();
-                                        },
-                                    ))
-                                }),
-                            ),
-                        )
-                    })
-                    .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
-                        if self.matrix_calibration.is_some() {
-                            "移动到新位置，把准星对准最初站立点后点击验证"
-                        } else {
-                            "点击后切回游戏，原地持续转动镜头5秒"
-                        },
-                    ));
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child("相机矩阵从“相机矩阵查找”节点连接"),
+                    );
+            }
+            NodeKind::MatrixFinder { address, offsets } => {
+                detail = detail
+                    .child(parameter_row("地址", &format!("0x{address:X}"), zoom))
+                    .child(parameter_row("偏移", offsets, zoom))
+                    .child(self.matrix_finder_controls(node, cx));
             }
             NodeKind::WriteMemory {
                 address,
@@ -4278,35 +4223,129 @@ impl Editor {
         Ok([position[0], position[1], position[2]])
     }
 
-    fn start_matrix_lookup(&mut self, projection_node: u64, cx: &mut Context<Self>) {
+    fn matrix_finder_controls(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        let node_id = node.id;
+        let mut controls = div().flex().flex_col().gap(px(5.0)).child(
+            button(
+                format!("matrix-autofind-{}", node.id),
+                if let Some(job) = self.matrix_job.as_ref() {
+                    match job.stage {
+                        MatrixJobStage::Rotate => "正在筛选变化矩阵…",
+                        MatrixJobStage::Validate => "正在验证视角…",
+                    }
+                } else if self.matrix_calibration.is_some() {
+                    "验证视角并写入"
+                } else {
+                    "开始旋转筛选"
+                },
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.start_matrix_lookup(node_id, cx);
+                cx.stop_propagation();
+            })),
+        );
+        if self.matrix_calibration.is_some() {
+            controls = controls.child(
+                div().flex().gap(px(4.0)).children(
+                    [
+                        MatrixAimAnchor::TopLeft,
+                        MatrixAimAnchor::TopRight,
+                        MatrixAimAnchor::Center,
+                        MatrixAimAnchor::BottomRight,
+                        MatrixAimAnchor::BottomLeft,
+                    ]
+                    .into_iter()
+                    .map(|anchor| {
+                        let selected = self.matrix_aim_anchor == anchor;
+                        button(
+                            format!("matrix-anchor-{}-{}", node.id, anchor.label()),
+                            if selected {
+                                format!("● {}", anchor.label())
+                            } else {
+                                anchor.label().to_owned()
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.matrix_aim_anchor = anchor;
+                            this.status = format!("请把最初站立点放到屏幕{}后验证", anchor.label());
+                            voice::play(match anchor {
+                                MatrixAimAnchor::TopLeft => VoicePrompt::MatrixAnchorTopLeft,
+                                MatrixAimAnchor::TopRight => VoicePrompt::MatrixAnchorTopRight,
+                                MatrixAimAnchor::Center => VoicePrompt::MatrixAnchorCenter,
+                                MatrixAimAnchor::BottomRight => {
+                                    VoicePrompt::MatrixAnchorBottomRight
+                                }
+                                MatrixAimAnchor::BottomLeft => VoicePrompt::MatrixAnchorBottomLeft,
+                            });
+                            cx.notify();
+                        }))
+                    }),
+                ),
+            );
+        }
+        controls
+            .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
+                if self.matrix_calibration.is_some() {
+                    "移动到新位置并对准所选位置后验证"
+                } else {
+                    "点击后切回游戏，原地持续转动镜头5秒"
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn upstream_process_node(&self, node_id: u64) -> Option<u64> {
+        let mut pending = vec![node_id];
+        let mut visited = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if self
+                .graph
+                .node(id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Process { .. }))
+            {
+                return Some(id);
+            }
+            pending.extend(
+                self.graph
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.to == id
+                            && matches!(edge.input.as_str(), "handle" | "process" | "base")
+                    })
+                    .map(|edge| edge.from),
+            );
+        }
+        None
+    }
+
+    fn start_matrix_lookup(&mut self, finder_node: u64, cx: &mut Context<Self>) {
         if self.matrix_job.is_some() {
             self.status = "矩阵扫描正在进行".to_owned();
             cx.notify();
             return;
         }
-        let Some(window_node) = self.input_node(projection_node, "window") else {
-            self.status = "请先连接获取游戏窗口节点".to_owned();
-            cx.notify();
-            return;
-        };
         if !self
             .graph
-            .node(window_node)
-            .is_some_and(|node| matches!(node.kind, NodeKind::GameWindow))
+            .node(finder_node)
+            .is_some_and(|node| matches!(node.kind, NodeKind::MatrixFinder { .. }))
         {
-            self.status = "窗口输入必须来自获取游戏窗口节点".to_owned();
+            self.status = "矩阵查找节点不存在".to_owned();
             cx.notify();
             return;
         }
-        let Some(process_node) = self.input_node(window_node, "process") else {
-            self.status = "请先把查找进程节点连接到获取游戏窗口".to_owned();
+        let Some(process_node) = self.upstream_process_node(finder_node) else {
+            self.status = "请先把进程句柄连接到相机矩阵查找节点".to_owned();
             cx.notify();
             return;
         };
         let Some(NodeKind::Process { name, .. }) =
             self.graph.node(process_node).map(|node| node.kind.clone())
         else {
-            self.status = "获取游戏窗口的进程输入无效".to_owned();
+            self.status = "进程句柄输入无效".to_owned();
             cx.notify();
             return;
         };
@@ -4315,8 +4354,8 @@ impl Editor {
             cx.notify();
             return;
         };
-        let Some(camera_node) = self.input_node(projection_node, "camera") else {
-            self.status = "请先把读取自身坐标的节点连接到自身坐标输入".to_owned();
+        let Some(camera_node) = self.input_node(finder_node, "camera") else {
+            self.status = "请先把读取自身坐标的节点连接到相机矩阵查找".to_owned();
             cx.notify();
             return;
         };
@@ -4328,7 +4367,7 @@ impl Editor {
                 return;
             }
         };
-        if let Some((candidate, original_position, matrix_node)) = self.matrix_calibration.clone() {
+        if let Some((candidate, original_position, target_node)) = self.matrix_calibration.clone() {
             let current_position = camera_position;
             let expected_screen = self.matrix_aim_anchor.ratios();
             let (sender, receiver) = mpsc::channel();
@@ -4343,7 +4382,7 @@ impl Editor {
             });
             self.matrix_job = Some(MatrixLookupJob {
                 receiver,
-                matrix_node,
+                matrix_node: target_node,
                 stage: MatrixJobStage::Validate,
                 original_position,
             });
@@ -4352,49 +4391,11 @@ impl Editor {
             cx.notify();
             return;
         }
-        let matrix_node = if let Some(matrix_node) = self.input_node(projection_node, "matrix") {
-            if !self
-                .graph
-                .node(matrix_node)
-                .is_some_and(|node| matches!(node.kind, NodeKind::ReadMemory { .. }))
-            {
-                self.status = "相机矩阵输入必须来自读取内存链节点".to_owned();
-                cx.notify();
-                return;
-            }
-            matrix_node
-        } else {
-            let position = self
-                .graph
-                .node(projection_node)
-                .map(|node| (node.x - 320.0, node.y + 20.0))
-                .unwrap_or((0.0, 0.0));
-            let matrix_node = self.graph.add_node(
-                NodeKind::ReadMemory {
-                    address: 0,
-                    offsets: String::new(),
-                    size: 64,
-                    value_type: ValueType::F32,
-                    count: 16,
-                },
-                position.0,
-                position.1,
-            );
-            self.graph.edges.push(Edge {
-                from: matrix_node,
-                output: "value".to_owned(),
-                to: projection_node,
-                input: "matrix".to_owned(),
-            });
-            matrix_node
-        };
-        if self.input_node(matrix_node, "handle").is_none()
-            && self.input_node(matrix_node, "base").is_none()
-        {
+        if self.input_node(finder_node, "handle").is_none() {
             self.graph.edges.push(Edge {
                 from: process_node,
                 output: "process".to_owned(),
-                to: matrix_node,
+                to: finder_node,
                 input: "handle".to_owned(),
             });
         }
@@ -4410,7 +4411,7 @@ impl Editor {
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
-            matrix_node,
+            matrix_node: finder_node,
             stage: MatrixJobStage::Rotate,
             original_position: camera_position,
         });
@@ -4483,22 +4484,11 @@ impl Editor {
 
     fn apply_matrix_candidate(
         &mut self,
-        matrix_node: u64,
+        finder_node: u64,
         candidate: crate::hack::MatrixCandidate,
     ) -> Result<String, String> {
-        let base_source = self.input_node(matrix_node, "base");
-        let handle_source = self.input_node(matrix_node, "handle");
-        let module_source = handle_source
-            .is_none()
-            .then_some(base_source)
-            .flatten()
-            .filter(|source| {
-                self.graph
-                    .node(*source)
-                    .is_some_and(|node| matches!(node.kind, NodeKind::Module { .. }))
-            });
-        if module_source.is_none() && handle_source.is_none() && base_source.is_none() {
-            return Err("读取内存链缺少句柄或模块地址输入".to_owned());
+        if self.input_node(finder_node, "handle").is_none() {
+            return Err("相机矩阵查找缺少进程句柄输入".to_owned());
         }
         let offsets = candidate
             .offsets
@@ -4506,45 +4496,28 @@ impl Editor {
             .map(|offset| format!("0x{offset:X}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let (address, chain) = if let Some(module_node) = module_source {
-            let Some(module) = self.graph.node_mut(module_node) else {
-                return Err("模块节点不存在".to_owned());
-            };
-            let NodeKind::Module { module: name } = &mut module.kind else {
-                return Err("模块输入无效".to_owned());
-            };
-            *name = candidate.module.clone();
-            (candidate.module_offset, offsets)
-        } else {
-            (candidate.absolute_base, offsets)
+        let address = candidate.absolute_base;
+        let Some(node) = self.graph.node_mut(finder_node) else {
+            return Err("相机矩阵查找节点不存在".to_owned());
         };
-        let Some(node) = self.graph.node_mut(matrix_node) else {
-            return Err("矩阵读取节点不存在".to_owned());
-        };
-        let NodeKind::ReadMemory {
+        let NodeKind::MatrixFinder {
             address: current_address,
             offsets: current_offsets,
-            size,
-            value_type,
-            count,
         } = &mut node.kind
         else {
-            return Err("矩阵输入不是读取内存链节点".to_owned());
+            return Err("目标节点不是相机矩阵查找".to_owned());
         };
         *current_address = address as u64;
-        *current_offsets = chain.clone();
-        *size = 64;
-        *value_type = ValueType::F32;
-        *count = 16;
-        self.selected = Some(matrix_node);
+        *current_offsets = offsets.clone();
+        self.selected = Some(finder_node);
         self.selected_nodes.clear();
-        self.selected_nodes.insert(matrix_node);
+        self.selected_nodes.insert(finder_node);
         self.sync_runtime_graph();
         self.overlay.update_graph(&self.graph);
-        let suffix = if chain.is_empty() {
+        let suffix = if offsets.is_empty() {
             format!(" + 0x{address:X}")
         } else {
-            format!(" + 0x{address:X} → {chain}")
+            format!(" + 0x{address:X} → {offsets}")
         };
         let match_text = candidate
             .camera_error
@@ -5355,6 +5328,15 @@ impl Editor {
                     width: 760.0,
                     height: 520.0,
                     color: 0xFF7E8CE0,
+                },
+            ),
+            (
+                "工具类",
+                "matrix_finder",
+                "相机矩阵查找",
+                NodeKind::MatrixFinder {
+                    address: 0,
+                    offsets: String::new(),
                 },
             ),
             (
