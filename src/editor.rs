@@ -4381,7 +4381,7 @@ impl Editor {
                     match job.stage {
                         MatrixJobStage::Prepare => "同时按小键盘 - 和 + 开始单浮点扫描".to_owned(),
                         MatrixJobStage::Manual => {
-                            "转动后按 + 筛选变化；保持静止按 - 筛选未变化".to_owned()
+                            "按 +/- 继续筛选；达到候选条件后同时按 -/+ 生成候选".to_owned()
                         }
                         MatrixJobStage::Validate => "正在预筛游戏窗口并验证四角".to_owned(),
                     }
@@ -4551,20 +4551,28 @@ impl Editor {
                 Some(camera_position),
             ));
             voice::announce_blocking(
-                "初始扫描完成。转动视角后按加号筛选变化地址；停止并保持静止后按减号筛选未变化地址",
+                "初始扫描完成。转动视角后按加号筛选变化地址；停止并保持静止后按减号筛选未变化地址。需要生成矩阵候选时，同时按下小键盘减号和加号，四角验证会继续过滤无关地址",
             );
             let _ = sender.send(Ok(MatrixJobResult::ManualReady(float_count)));
             let mut plus_was_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
             let mut minus_was_down =
                 unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-            while float_count >= MATRIX_ADDRESS_LIMIT {
+            loop {
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
                 let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                let changed = plus && !plus_was_down;
-                let unchanged = minus && !minus_was_down;
+                let plus_started = plus && !plus_was_down;
+                let minus_started = minus && !minus_was_down;
                 plus_was_down = plus;
                 minus_was_down = minus;
+                if plus && minus {
+                    if float_count < MATRIX_ADDRESS_LIMIT {
+                        break;
+                    }
+                    continue;
+                }
+                let changed = plus_started;
+                let unchanged = minus_started;
                 if !changed && !unchanged {
                     continue;
                 }
@@ -4592,7 +4600,11 @@ impl Editor {
                     }
                 };
                 overlay.set_shapes(matrix_progress_shapes(
-                    "等待手动筛选 · +变化 / -未变化",
+                    if float_count < MATRIX_ADDRESS_LIMIT {
+                        "可继续筛选 · 同时按 -/+ 生成候选"
+                    } else {
+                        "等待手动筛选 · +变化 / -未变化"
+                    },
                     float_count,
                     None,
                     Some(camera_position),
@@ -4602,7 +4614,7 @@ impl Editor {
                     changed,
                 }));
             }
-            voice::announce_blocking("地址已达到矩阵候选筛选条件，正在生成矩阵候选，请保持原地");
+            voice::announce_blocking("收到生成候选指令，正在生成矩阵候选，请保持原地");
             let candidates = match scan.matrix_candidates(camera_position) {
                 Ok(candidates) => candidates,
                 Err(error) => {
@@ -4975,11 +4987,20 @@ impl Editor {
                                     .as_ref()
                                     .and_then(|state| state.current_position);
                                 this.status = format!(
-                                    "初始扫描完成：{count} 个地址。转动后按 +，保持静止后按 -"
+                                    "初始扫描完成：{count} 个地址。{}",
+                                    if count < MATRIX_ADDRESS_LIMIT {
+                                        "可继续按 +/- 筛选，或同时按 -/+ 生成候选"
+                                    } else {
+                                        "转动后按 +，保持静止后按 -"
+                                    }
                                 );
                                 if let Some(position) = position {
                                     this.overlay.set_shapes(matrix_progress_shapes(
-                                        "等待手动筛选 · +变化 / -未变化",
+                                        if count < MATRIX_ADDRESS_LIMIT {
+                                            "可继续筛选 · 同时按 -/+ 生成候选"
+                                        } else {
+                                            "等待手动筛选 · +变化 / -未变化"
+                                        },
                                         count,
                                         None,
                                         Some(position),
@@ -4994,12 +5015,21 @@ impl Editor {
                                     .as_ref()
                                     .and_then(|state| state.current_position);
                                 this.status = format!(
-                                    "{}筛选完成：{count} 个地址，继续按 + / - 筛选",
-                                    if changed { "变化" } else { "未变化" }
+                                    "{}筛选完成：{count} 个地址，{}",
+                                    if changed { "变化" } else { "未变化" },
+                                    if count < MATRIX_ADDRESS_LIMIT {
+                                        "可继续按 +/-，或同时按 -/+ 生成候选"
+                                    } else {
+                                        "继续按 + / - 筛选"
+                                    }
                                 );
                                 if let Some(position) = position {
                                     this.overlay.set_shapes(matrix_progress_shapes(
-                                        "等待手动筛选 · +变化 / -未变化",
+                                        if count < MATRIX_ADDRESS_LIMIT {
+                                            "可继续筛选 · 同时按 -/+ 生成候选"
+                                        } else {
+                                            "等待手动筛选 · +变化 / -未变化"
+                                        },
                                         count,
                                         None,
                                         Some(position),
