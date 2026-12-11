@@ -1038,6 +1038,20 @@ pub fn project_matrix_candidate(
     result
 }
 
+pub fn matrix_candidate_signature(pid: u32, candidates: &[MatrixCandidate]) -> Vec<u8> {
+    let Some(handle) = get_process_handle(pid).map(|handle| HANDLE(handle as *mut _)) else {
+        return Vec::new();
+    };
+    let mut signature = Vec::with_capacity(candidates.len() * MATRIX_BYTES);
+    for candidate in candidates {
+        if let Ok(bytes) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES) {
+            signature.extend_from_slice(&bytes);
+        }
+    }
+    let _ = unsafe { CloseHandle(handle) };
+    signature
+}
+
 pub fn finish_matrix_calibration(
     pid: u32,
     mut candidate: MatrixCandidate,

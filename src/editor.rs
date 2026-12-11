@@ -224,11 +224,13 @@ enum MatrixJobResult {
 
 struct MatrixCalibrationState {
     target_node: u64,
+    camera_node: u64,
     candidates: Vec<crate::hack::MatrixCandidate>,
     original_position: [f32; 3],
     pid: u32,
     preview_index: usize,
     preview_ready: bool,
+    auto_validate_started: bool,
 }
 
 pub struct Editor {
@@ -4216,8 +4218,10 @@ impl Editor {
                 } else if let Some(state) = self.matrix_calibration.as_ref() {
                     if state.preview_ready {
                         "重新查找"
+                    } else if state.auto_validate_started {
+                        "正在四角验证…"
                     } else {
-                        "开始四角验证"
+                        "等待移动后自动验证"
                     }
                 } else {
                     "开始旋转筛选"
@@ -4350,44 +4354,8 @@ impl Editor {
                 self.matrix_calibration = None;
                 self.overlay.set_enabled(false);
             } else {
-                let candidates = state.candidates.clone();
-                let original_position = state.original_position;
-                let current_position = camera_position;
-                let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let mut remaining = candidates;
-                    voice::play(VoicePrompt::MatrixQuadStart);
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    for (prompt, screen) in [
-                        (VoicePrompt::MatrixAnchorTopLeft, (0.12, 0.12)),
-                        (VoicePrompt::MatrixAnchorTopRight, (0.88, 0.12)),
-                        (VoicePrompt::MatrixAnchorBottomRight, (0.88, 0.88)),
-                        (VoicePrompt::MatrixAnchorBottomLeft, (0.12, 0.88)),
-                    ] {
-                        voice::play(prompt);
-                        std::thread::sleep(std::time::Duration::from_millis(2500));
-                        let Ok(next) = crate::hack::filter_matrix_candidates(
-                            pid,
-                            &remaining,
-                            original_position,
-                            current_position,
-                            screen,
-                        ) else {
-                            continue;
-                        };
-                        remaining = next;
-                        if remaining.is_empty() {
-                            break;
-                        }
-                    }
-                    let _ = sender.send(Ok(MatrixJobResult::Filtered(remaining)));
-                });
-                self.matrix_job = Some(MatrixLookupJob {
-                    receiver,
-                    stage: MatrixJobStage::Validate,
-                });
-                self.status = "正在依次验证左上、右上、右下、左下".to_owned();
-                self.poll_matrix_lookup(cx);
+                self.status = "请移动到新位置，移动后将自动开始四角验证".to_owned();
+                voice::play(VoicePrompt::MatrixMoveAuto);
                 cx.notify();
                 return;
             }
@@ -4415,16 +4383,130 @@ impl Editor {
         });
         self.matrix_calibration = Some(MatrixCalibrationState {
             target_node: finder_node,
+            camera_node,
             candidates: Vec::new(),
             original_position: camera_position,
             pid,
             preview_index: 0,
             preview_ready: false,
+            auto_validate_started: false,
         });
         self.status = format!("切回 {name}，原地持续转动镜头5秒");
         voice::play(VoicePrompt::MatrixRotateStart);
         self.poll_matrix_lookup(cx);
         cx.notify();
+    }
+
+    fn start_quad_validation(&mut self, cx: &mut Context<Self>) {
+        let Some((camera_node, pid, original_position, candidates)) =
+            self.matrix_calibration.as_ref().and_then(|state| {
+                (!state.preview_ready && !state.auto_validate_started).then(|| {
+                    (
+                        state.camera_node,
+                        state.pid,
+                        state.original_position,
+                        state.candidates.clone(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        let current_position = match self.read_camera_position(camera_node, pid) {
+            Ok(position) => position,
+            Err(error) => {
+                self.status = format!("读取新位置失败：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(state) = self.matrix_calibration.as_mut() {
+            state.auto_validate_started = true;
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut remaining = candidates;
+            voice::play(VoicePrompt::MatrixQuadStart);
+            std::thread::sleep(std::time::Duration::from_millis(1800));
+            for (prompt, screen) in [
+                (VoicePrompt::MatrixAnchorTopLeft, (0.12, 0.12)),
+                (VoicePrompt::MatrixAnchorTopRight, (0.88, 0.12)),
+                (VoicePrompt::MatrixAnchorBottomRight, (0.88, 0.88)),
+                (VoicePrompt::MatrixAnchorBottomLeft, (0.12, 0.88)),
+            ] {
+                let previous = crate::hack::matrix_candidate_signature(pid, &remaining);
+                voice::play(prompt);
+                let started = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let current = crate::hack::matrix_candidate_signature(pid, &remaining);
+                    if current != previous || started.elapsed().as_secs() >= 12 {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                let Ok(next) = crate::hack::filter_matrix_candidates(
+                    pid,
+                    &remaining,
+                    original_position,
+                    current_position,
+                    screen,
+                ) else {
+                    continue;
+                };
+                remaining = next;
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            let _ = sender.send(Ok(MatrixJobResult::Filtered(remaining)));
+        });
+        self.matrix_job = Some(MatrixLookupJob {
+            receiver,
+            stage: MatrixJobStage::Validate,
+        });
+        self.status = "正在依次验证左上、右上、右下、左下".to_owned();
+        self.poll_matrix_lookup(cx);
+        cx.notify();
+    }
+
+    fn wait_for_player_move_and_start_validation(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            loop {
+                executor.timer(std::time::Duration::from_millis(500)).await;
+                let should_start = this
+                    .update(cx, |this, cx| {
+                        let Some((camera_node, pid, original_position)) =
+                            this.matrix_calibration.as_ref().and_then(|state| {
+                                (!state.preview_ready && !state.auto_validate_started).then_some((
+                                    state.camera_node,
+                                    state.pid,
+                                    state.original_position,
+                                ))
+                            })
+                        else {
+                            return false;
+                        };
+                        let Ok(current) = this.read_camera_position(camera_node, pid) else {
+                            return true;
+                        };
+                        if (current[0] - original_position[0])
+                            .hypot(current[1] - original_position[1])
+                            > 1.0
+                        {
+                            this.start_quad_validation(cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !should_start {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn poll_matrix_lookup(&mut self, cx: &mut Context<Self>) {
@@ -4449,13 +4531,15 @@ impl Editor {
                                     state.candidates = candidates;
                                     state.preview_ready = false;
                                 }
-                                this.status =
-                                    format!("扫描到 {count} 个地址：移动到新位置后开始四角验证");
-                                voice::play(VoicePrompt::MatrixValidate);
+                                this.status = format!(
+                                    "扫描到 {count} 个地址：移动到新位置后自动开始四角验证"
+                                );
+                                voice::play(VoicePrompt::MatrixMoveAuto);
                                 std::thread::spawn(move || {
-                                    std::thread::sleep(std::time::Duration::from_millis(5500));
+                                    std::thread::sleep(std::time::Duration::from_millis(9000));
                                     voice::announce(format!("扫描到 {count} 个地址"));
                                 });
+                                this.wait_for_player_move_and_start_validation(cx);
                             }
                             (MatrixJobStage::Rotate, Err(error)) => {
                                 this.matrix_calibration = None;
@@ -4480,7 +4564,7 @@ impl Editor {
                                     format!("四角验证完成：剩余 {count} 个地址，小键盘 +/- 切换");
                                 voice::play(VoicePrompt::MatrixFilterDone);
                                 std::thread::spawn(move || {
-                                    std::thread::sleep(std::time::Duration::from_millis(5500));
+                                    std::thread::sleep(std::time::Duration::from_millis(9000));
                                     voice::announce(format!("剩余 {count} 个地址"));
                                 });
                                 this.start_matrix_preview(cx);

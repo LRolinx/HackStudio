@@ -5,7 +5,6 @@ use windows::core::PCWSTR;
 #[derive(Clone, Copy)]
 pub enum VoicePrompt {
     MatrixRotateStart,
-    MatrixValidate,
     MatrixRetry,
     MatrixAnchorTopLeft,
     MatrixAnchorTopRight,
@@ -13,6 +12,7 @@ pub enum VoicePrompt {
     MatrixAnchorBottomLeft,
     MatrixQuadStart,
     MatrixFilterDone,
+    MatrixMoveAuto,
 }
 
 impl VoicePrompt {
@@ -21,7 +21,6 @@ impl VoicePrompt {
             Self::MatrixRotateStart => {
                 include_bytes!("../assets/voice/matrix_rotate_start.wav")
             }
-            Self::MatrixValidate => include_bytes!("../assets/voice/matrix_validate.wav"),
             Self::MatrixRetry => include_bytes!("../assets/voice/matrix_retry.wav"),
             Self::MatrixAnchorTopLeft => {
                 include_bytes!("../assets/voice/matrix_anchor_topleft.wav")
@@ -39,6 +38,7 @@ impl VoicePrompt {
             Self::MatrixFilterDone => {
                 include_bytes!("../assets/voice/matrix_filter_done.wav")
             }
+            Self::MatrixMoveAuto => include_bytes!("../assets/voice/matrix_move_auto.wav"),
         }
     }
 }
