@@ -92,6 +92,7 @@ const VALUE_OUT: Port = Port {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeKind {
     Start,
+    Loop,
     Process {
         name: String,
     },
@@ -297,6 +298,7 @@ impl NodeKind {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Start => "开始",
+            Self::Loop => "循环",
             Self::Process { .. } => "查找进程",
             Self::Module { .. } => "获取模块",
             Self::ReadMemory { .. } => "读取内存链",
@@ -316,6 +318,7 @@ impl NodeKind {
     pub fn accent(&self) -> u32 {
         match self {
             Self::Start => 0x59C98E,
+            Self::Loop => 0x52D6A3,
             Self::Process { .. } | Self::Module { .. } => 0x6DA9F8,
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WriteMemory { .. } => 0xE08EB5,
@@ -333,6 +336,7 @@ impl NodeKind {
     pub fn inputs(&self) -> Vec<Port> {
         match self {
             Self::Start | Self::Comment { .. } => Vec::new(),
+            Self::Loop => vec![FLOW_IN],
             Self::Process { .. } => vec![FLOW_IN],
             Self::Module { .. } => vec![FLOW_IN, PROCESS_IN],
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => vec![FLOW_IN, BASE_IN],
@@ -349,7 +353,7 @@ impl NodeKind {
 
     pub fn outputs(&self) -> Vec<Port> {
         match self {
-            Self::Start => vec![FLOW_OUT],
+            Self::Start | Self::Loop => vec![FLOW_OUT],
             Self::Process { .. } => vec![FLOW_OUT, PROCESS_OUT],
             Self::Module { .. } => vec![FLOW_OUT, BASE_OUT],
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
@@ -381,7 +385,7 @@ impl NodeKind {
 
     pub fn property_text(&self) -> Option<String> {
         match self {
-            Self::Start => None,
+            Self::Start | Self::Loop => None,
             Self::Process { name } => Some(name.clone()),
             Self::Module { module } => Some(module.clone()),
             Self::ReadMemory {
@@ -482,6 +486,7 @@ impl NodeKind {
     pub fn property_hint(&self) -> &'static str {
         match self {
             Self::Start => "流程入口",
+            Self::Loop => "持续循环执行后续节点",
             Self::Process { .. } => "进程名，例如 cstrike_win64.exe",
             Self::Module { .. } => "模块名，例如 server.dll",
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
@@ -502,6 +507,7 @@ impl NodeKind {
     pub fn summary(&self) -> String {
         match self {
             Self::Start => "流程入口".to_owned(),
+            Self::Loop => "持续循环".to_owned(),
             Self::Process { name } => name.clone(),
             Self::Module { module } => module.clone(),
             Self::ReadMemory {
@@ -580,7 +586,7 @@ impl NodeKind {
     #[allow(dead_code)]
     pub fn apply_property(&mut self, text: &str) -> bool {
         match self {
-            Self::Start => false,
+            Self::Start | Self::Loop => false,
             Self::Process { name } => {
                 *name = text.trim().to_owned();
                 true
@@ -1143,6 +1149,7 @@ pub fn node_height(kind: &NodeKind) -> f32 {
 fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
         NodeKind::Start => 132.0,
+        NodeKind::Loop => 160.0,
         NodeKind::Comment { .. } => 180.0,
         NodeKind::Process { .. } | NodeKind::Module { .. } => 200.0,
         NodeKind::ReadMemory { .. } | NodeKind::WriteMemory { .. } => 280.0,
@@ -1185,6 +1192,14 @@ mod tests {
         };
         assert_eq!(read.inputs()[1].kind, PortKind::Base);
         assert_eq!(read.outputs()[1].kind, PortKind::Value);
+    }
+
+    #[test]
+    fn loop_node_uses_flow_ports() {
+        let node = NodeKind::Loop;
+        assert_eq!(node.inputs(), vec![FLOW_IN]);
+        assert_eq!(node.outputs(), vec![FLOW_OUT]);
+        assert_eq!(node_base_height(&node), 160.0);
     }
 
     #[test]

@@ -1038,6 +1038,7 @@ impl Editor {
             cx.notify();
             return;
         }
+        self.overlay.set_shapes(Vec::new());
         self.runtime = Some(RuntimeHandle::start(
             self.graph.clone(),
             self.overlay.clone(),
@@ -2319,6 +2320,14 @@ impl Editor {
                         .child("流程入口"),
                 );
             }
+            NodeKind::Loop => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("连接执行线后，后续节点会在运行期间持续循环刷新"),
+                );
+            }
             NodeKind::Process { name } => {
                 detail = detail.child(parameter_row("进程名", name, zoom)).child(
                     div()
@@ -2465,6 +2474,14 @@ impl Editor {
                         .text_size(px(11.0))
                         .text_color(rgb(COLOR_MUTED))
                         .child("流程入口"),
+                );
+            }
+            NodeKind::Loop => {
+                detail = detail.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("连接执行线后，后续节点会在运行期间持续循环刷新"),
                 );
             }
             NodeKind::Process { name } => {
@@ -4151,6 +4168,7 @@ impl Editor {
     fn node_menu_catalog() -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
         vec![
             ("流程", "start", "开始", NodeKind::Start),
+            ("流程", "loop", "循环", NodeKind::Loop),
             (
                 "进程与模块",
                 "process",

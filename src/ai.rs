@@ -1206,6 +1206,7 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
     let normalized = normalized.as_str();
     Ok(match normalized {
         "start" | "开始" => NodeKind::Start,
+        "loop" | "循环" => NodeKind::Loop,
         "process" | "查找进程" | "进程" => NodeKind::Process {
             name: prop_string(props, "name", "game.exe"),
         },
@@ -1298,7 +1299,7 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
         return Err("props 必须是对象".to_owned());
     }
     match kind {
-        NodeKind::Start => Ok(()),
+        NodeKind::Start | NodeKind::Loop => Ok(()),
         NodeKind::Process { name } => {
             if props.get("name").is_some() {
                 *name = prop_string(props, "name", name);
@@ -1604,6 +1605,10 @@ mod tests {
         assert!(node_kind_from_ai("circle", &json!({})).is_ok());
         assert!(node_kind_from_ai("text", &json!({})).is_ok());
         assert!(node_kind_from_ai("image", &json!({})).is_ok());
+        assert!(matches!(
+            node_kind_from_ai("loop", &json!({})).unwrap(),
+            NodeKind::Loop
+        ));
         assert!(node_kind_from_ai("not_a_node", &json!({})).is_err());
     }
 

@@ -144,11 +144,14 @@ impl Drop for RuntimeHandle {
 impl RuntimeEvaluator<'_> {
     fn frame(&mut self) -> Result<Vec<OverlayShape>, String> {
         self.graph.validate()?;
+        let reachable = self.reachable_flow_nodes();
         let read_nodes = self
             .graph
             .nodes
             .iter()
-            .filter(|node| matches!(node.kind, NodeKind::ReadMemory { .. }))
+            .filter(|node| {
+                reachable.contains(&node.id) && matches!(node.kind, NodeKind::ReadMemory { .. })
+            })
             .map(|node| node.id)
             .collect::<Vec<_>>();
         for id in read_nodes {
@@ -158,13 +161,37 @@ impl RuntimeEvaluator<'_> {
             .graph
             .nodes
             .iter()
-            .filter(|node| node.kind.is_overlay())
+            .filter(|node| reachable.contains(&node.id) && node.kind.is_overlay())
             .map(|node| node.id)
             .collect::<Vec<_>>();
         for id in overlay_nodes {
             self.eval(id)?;
         }
         Ok(std::mem::take(&mut self.shapes))
+    }
+
+    fn reachable_flow_nodes(&self) -> HashSet<u64> {
+        let mut reachable = HashSet::new();
+        let mut pending = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::Start))
+            .map(|node| node.id)
+            .collect::<Vec<_>>();
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            pending.extend(
+                self.graph
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.from == id && edge.output == "next" && edge.input == "flow")
+                    .map(|edge| edge.to),
+            );
+        }
+        reachable
     }
 
     fn eval(&mut self, id: u64) -> Result<Option<RuntimeValue>, String> {
@@ -180,7 +207,7 @@ impl RuntimeEvaluator<'_> {
             .cloned()
             .ok_or_else(|| format!("节点 {id} 不存在"))?;
         let result = match node.kind {
-            NodeKind::Start | NodeKind::Comment { .. } => None,
+            NodeKind::Start | NodeKind::Loop | NodeKind::Comment { .. } => None,
             NodeKind::Process { name } => {
                 let (pid, handle) = if let Some(cached) = self.cache.processes.get(&name) {
                     *cached
@@ -602,6 +629,26 @@ mod tests {
         ] {
             graph.add_node(kind, 0.0, 0.0);
         }
+        let start = graph
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, NodeKind::Start))
+            .expect("test graph should contain a start node")
+            .id;
+        let overlays = graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind.is_overlay())
+            .map(|node| node.id)
+            .collect::<Vec<_>>();
+        for overlay in overlays {
+            graph.edges.push(crate::model::Edge {
+                from: start,
+                output: "next".to_owned(),
+                to: overlay,
+                input: "flow".to_owned(),
+            });
+        }
         graph
     }
 
@@ -632,9 +679,31 @@ mod tests {
     }
 
     #[test]
-    fn invalid_curve_returns_an_error_instead_of_panicking() {
+    fn disconnected_overlay_nodes_are_not_drawn() {
         let mut graph = Graph::new();
         graph.add_node(
+            NodeKind::BoxOverlay {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+                color: 0x78B5FF,
+            },
+            0.0,
+            0.0,
+        );
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        assert!(evaluator.frame().unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_curve_returns_an_error_instead_of_panicking() {
+        let mut graph = Graph::new();
+        let overlay = graph.add_node(
             NodeKind::CurveOverlay {
                 points: "10,20".to_owned(),
                 thickness: 2.0,
@@ -643,6 +712,18 @@ mod tests {
             0.0,
             0.0,
         );
+        let start = graph
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, NodeKind::Start))
+            .expect("test graph should contain a start node")
+            .id;
+        graph.edges.push(crate::model::Edge {
+            from: start,
+            output: "next".to_owned(),
+            to: overlay,
+            input: "flow".to_owned(),
+        });
         let mut cache = RuntimeCache {
             processes: HashMap::new(),
             modules: HashMap::new(),
