@@ -575,6 +575,10 @@ fn target_finder_count_text(
 
 fn target_finder_keyboard_help(phase: TargetFinderPhase) -> [OverlayShape; 2] {
     let (first, second) = match phase {
+        TargetFinderPhase::AwaitInitialScan => (
+            "待命：小键盘按住 / 再松 * 开始初筛",
+            "准备好后再按；初筛完成会进入轨迹记录",
+        ),
         TargetFinderPhase::RecordTrail => (
             "小键盘：松开 + 记录 · 松开 - 撤销",
             "按住 / 再松开 * 筛选 / 下一流程 · 按住 * 再松开 / 上一步",
@@ -685,7 +689,9 @@ fn target_world_shapes(
             },
         },
     ];
-    shapes.extend(if status.contains("初筛中") {
+    shapes.extend(if status.contains("等待准备") {
+        target_finder_keyboard_help(TargetFinderPhase::AwaitInitialScan).to_vec()
+    } else if status.contains("初筛中") {
         target_finder_scan_keyboard_help().to_vec()
     } else if status.contains("批量筛选") {
         target_finder_keyboard_help(TargetFinderPhase::BulkFilter).to_vec()
@@ -843,6 +849,7 @@ enum TargetCandidateHalf {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetFinderPhase {
+    AwaitInitialScan,
     RecordTrail,
     BulkFilter,
     Selection,
@@ -5469,6 +5476,12 @@ impl Editor {
                 } else if self
                     .target_calibration
                     .as_ref()
+                    .is_some_and(|state| state.phase == TargetFinderPhase::AwaitInitialScan)
+                {
+                    "等待按键开始初筛"
+                } else if self
+                    .target_calibration
+                    .as_ref()
                     .is_some_and(|state| state.preview_ready)
                 {
                     "重新查找"
@@ -5515,7 +5528,7 @@ impl Editor {
                 div()
                     .text_size(px(9.0))
                     .text_color(rgb(COLOR_MUTED))
-                    .child("+记录 · -删除 · 同时按下开始围圈搜索"),
+                    .child("按键说明显示在屏幕顶部"),
             )
             .into_any_element()
     }
@@ -6211,6 +6224,15 @@ impl Editor {
             return;
         };
         match phase {
+            TargetFinderPhase::AwaitInitialScan => {
+                if let Some(target_node) = self
+                    .target_calibration
+                    .as_ref()
+                    .map(|state| state.target_node)
+                {
+                    self.start_target_finder_internal(target_node, false, cx);
+                }
+            }
             TargetFinderPhase::RecordTrail => self.start_target_polygon_filter(cx),
             TargetFinderPhase::BulkFilter => {
                 let Some((target_node, candidate, count)) =
@@ -6286,6 +6308,10 @@ impl Editor {
             return;
         };
         match state.phase {
+            TargetFinderPhase::AwaitInitialScan => {
+                state.message = Some("已经是第一流程".to_owned());
+                self.status = "已经是第一流程".to_owned();
+            }
             TargetFinderPhase::RecordTrail => {
                 state.message = Some("已经是第一流程".to_owned());
                 self.status = "已经是第一流程".to_owned();
@@ -6386,6 +6412,9 @@ impl Editor {
             saved.coordinate = candidate.coordinate;
         }
         let status = match phase {
+            TargetFinderPhase::AwaitInitialScan => {
+                message.unwrap_or_else(|| "等待准备 · 按住小键盘 / 再松开 * 开始初筛".to_owned())
+            }
             TargetFinderPhase::RecordTrail => {
                 message.unwrap_or_else(|| format!("轨迹记录 · 已记录 {} 点", points.len()))
             }
@@ -6634,6 +6663,15 @@ impl Editor {
     }
 
     fn start_target_finder(&mut self, node_id: u64, cx: &mut Context<Self>) {
+        self.start_target_finder_internal(node_id, true, cx);
+    }
+
+    fn start_target_finder_internal(
+        &mut self,
+        node_id: u64,
+        wait_for_ready: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.target_job.is_some() {
             self.status = "目标坐标查找正在进行".to_owned();
             cx.notify();
@@ -6673,13 +6711,6 @@ impl Editor {
             self.show_target_finder_notice("请连接相机矩阵查找节点", cx);
             return;
         };
-        let initial_position = match self.read_camera_position(camera_node, pid) {
-            Ok(position) => position,
-            Err(error) => {
-                self.show_target_finder_notice(format!("读取自身坐标失败：{error}"), cx);
-                return;
-            }
-        };
         let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
             Ok(spec) => spec,
             Err(error) => {
@@ -6697,6 +6728,52 @@ impl Editor {
         if self.target_calibration.is_some() {
             self.stop_target_finder(cx);
         }
+
+        if wait_for_ready {
+            let preview_handle = match TargetProcessHandle::open(pid) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.show_target_finder_notice(format!("目标坐标预览失败：{error}"), cx);
+                    return;
+                }
+            };
+            let process_file = name.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.target_calibration = Some(TargetCalibrationState {
+                target_node: node_id,
+                camera_node,
+                pid,
+                process_file,
+                camera_spec,
+                matrix_spec,
+                preview_handle,
+                projection_cache: TargetProjectionCache::default(),
+                points: Vec::new(),
+                candidates: Vec::new(),
+                scanned_float_count: 0,
+                scan: None,
+                phase: TargetFinderPhase::AwaitInitialScan,
+                message: None,
+                consume_divide_release: false,
+                locked_halves: [false; 2],
+                freeze_worker: None,
+                preview_index: 0,
+                preview_ready: true,
+                cancel,
+            });
+            self.status = "等待准备 · 按住小键盘 / 再松开 * 开始初筛".to_owned();
+            self.start_target_preview(cx);
+            cx.notify();
+            return;
+        }
+
+        let initial_position = match self.read_camera_position(camera_node, pid) {
+            Ok(position) => position,
+            Err(error) => {
+                self.show_target_finder_notice(format!("读取自身坐标失败：{error}"), cx);
+                return;
+            }
+        };
 
         let preview_handle = match TargetProcessHandle::open(pid) {
             Ok(handle) => handle,
