@@ -225,7 +225,12 @@ impl TargetCoordinateScan {
             )?;
             first = end;
         }
-        candidates.sort_by(|left, right| left.distance.total_cmp(&right.distance));
+        candidates.sort_by(|left, right| {
+            left.coordinate[2]
+                .total_cmp(&right.coordinate[2])
+                .then_with(|| left.distance.total_cmp(&right.distance))
+                .then_with(|| left.address.cmp(&right.address))
+        });
         if candidates.is_empty() {
             return Err("轨迹圈内没有候选，请调整初筛范围或围圈位置后重新查找".to_owned());
         }

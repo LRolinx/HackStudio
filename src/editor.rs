@@ -5671,7 +5671,7 @@ impl Editor {
             saved.coordinate = candidate.coordinate;
         }
         let status = format!(
-            "目标坐标预览 · 当前 {}/{} · 按 +/- 切换",
+            "目标坐标预览（高度由低到高）· 当前 {}/{} · 按 +/- 切换",
             index.saturating_add(1),
             count
         );
