@@ -19,6 +19,7 @@ const CANCELLED: &str = "目标坐标查找已停止";
 // Only matching XYZ start addresses survive the initial pass; no float snapshot.
 pub struct TargetCoordinateScan {
     addresses: Vec<usize>,
+    scanned_float_count: usize,
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -99,7 +100,7 @@ impl TargetCoordinateScan {
         center: [f32; 3],
         range: f32,
         cancel: &AtomicBool,
-        mut report: impl FnMut(usize),
+        mut report: impl FnMut(usize, usize),
     ) -> Result<Self, String> {
         check_cancel(cancel)?;
         if center.iter().any(|value| !value.is_finite())
@@ -110,10 +111,11 @@ impl TargetCoordinateScan {
         }
         let mut scan = Self {
             addresses: Vec::new(),
+            scanned_float_count: 0,
         };
         let mut cursor = 0x10000usize;
         let mut last_report = std::time::Instant::now();
-        report(0);
+        report(0, 0);
         loop {
             check_cancel(cancel)?;
             let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -137,6 +139,7 @@ impl TargetCoordinateScan {
             if info.State == MEM_COMMIT && readable {
                 let start = cursor.max(info.BaseAddress as usize).saturating_add(3) & !3;
                 visit_xyz_windows(handle, start, region_end & !3, cancel, |address, xyz| {
+                    scan.scanned_float_count = scan.scanned_float_count.saturating_add(1);
                     if xyz.iter().zip(center).all(|(value, origin)| {
                         value.is_finite() && (*value - origin).abs() <= range
                     }) {
@@ -148,7 +151,7 @@ impl TargetCoordinateScan {
                     if address & 0xFFFF == 0
                         && last_report.elapsed() >= std::time::Duration::from_millis(150)
                     {
-                        report(scan.addresses.len());
+                        report(scan.scanned_float_count, scan.addresses.len());
                         last_report = std::time::Instant::now();
                     }
                     Ok(())
@@ -159,7 +162,7 @@ impl TargetCoordinateScan {
             }
             cursor = region_end;
         }
-        report(scan.addresses.len());
+        report(scan.scanned_float_count, scan.addresses.len());
         if scan.addresses.is_empty() {
             return Err("自身坐标范围内没有 XYZ 候选，请扩大初筛范围后重试".to_owned());
         }
@@ -168,6 +171,10 @@ impl TargetCoordinateScan {
 
     pub fn candidate_count(&self) -> usize {
         self.addresses.len()
+    }
+
+    pub fn scanned_float_count(&self) -> usize {
+        self.scanned_float_count
     }
 
     pub fn search_polygon(
@@ -318,7 +325,7 @@ mod tests {
         let edge = memory.put(96, [center[0] - 10.0, center[1] + 10.0, center[2] - 10.0]);
         let cancel = AtomicBool::new(false);
         let handle = unsafe { GetCurrentProcess() };
-        let scan = TargetCoordinateScan::scan(handle, center, 10.0, &cancel, |_| {}).unwrap();
+        let scan = TargetCoordinateScan::scan(handle, center, 10.0, &cancel, |_, _| {}).unwrap();
         assert!(scan.addresses.contains(&inside));
         assert!(scan.addresses.contains(&edge));
         assert!(!scan.addresses.contains(&outside));
@@ -360,7 +367,7 @@ mod tests {
         }
         let handle = unsafe { GetCurrentProcess() };
         let cancel = AtomicBool::new(false);
-        let scan = TargetCoordinateScan::scan(handle, center, 0.5, &cancel, |_| {}).unwrap();
+        let scan = TargetCoordinateScan::scan(handle, center, 0.5, &cancel, |_, _| {}).unwrap();
         assert!(scan.candidate_count() >= count);
         let last_address = memory.base as usize + (count - 1) * 12;
         assert!(scan.addresses.binary_search(&last_address).is_ok());
@@ -421,12 +428,15 @@ mod tests {
         assert!(validate_trail(&[[0.0; 3], [f32::NAN; 3], [1.0; 3]]).is_err());
         let cancel = AtomicBool::new(true);
         assert!(
-            TargetCoordinateScan::scan(HANDLE::default(), [1.0; 3], 20.0, &cancel, |_| panic!(
+            TargetCoordinateScan::scan(HANDLE::default(), [1.0; 3], 20.0, &cancel, |_, _| panic!(
                 "cancelled scan read memory"
             ))
             .is_err()
         );
-        let scan = TargetCoordinateScan { addresses: vec![1] };
+        let scan = TargetCoordinateScan {
+            addresses: vec![1],
+            scanned_float_count: 1,
+        };
         assert!(
             scan.search_polygon(HANDLE::default(), &[], &cancel)
                 .is_err()

@@ -28,7 +28,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ADD, VK_SUBTRACT};
@@ -479,8 +479,63 @@ fn resolve_value_source(graph: &Graph, source_node: u64) -> Result<u64, String> 
     }
 }
 
+fn target_finder_count_text(
+    scanned_float_count: usize,
+    remaining_address_count: usize,
+    candidate: Option<&crate::hack::TargetCoordinateCandidate>,
+) -> OverlayShape {
+    let counts = format!(
+        "已扫描 {scanned_float_count} 个浮点地址 · 剩余候选地址：{remaining_address_count} 个"
+    );
+    OverlayShape::OutlinedCenteredText {
+        y: 4.3,
+        size: 15.0,
+        text: candidate
+            .map(|candidate| format!("{counts} · 当前 0x{:X}", candidate.address))
+            .unwrap_or(counts),
+        color: 0xFFF6A65D,
+    }
+}
+
+fn target_finder_keyboard_help() -> OverlayShape {
+    OverlayShape::OutlinedCenteredText {
+        y: 10.7,
+        size: 13.0,
+        text: "操作：初筛完成后 + 记录、- 撤销；同时按 +/- 围圈搜索；预览 +/- 切换".to_owned(),
+        color: 0xFFF6A65D,
+    }
+}
+
+fn target_finder_scan_keyboard_help() -> OverlayShape {
+    OverlayShape::OutlinedCenteredText {
+        y: 10.7,
+        size: 13.0,
+        text: "初筛中请等待；完成后 + 记录、- 撤销；同时按 +/- 围圈搜索".to_owned(),
+        color: 0xFFF6A65D,
+    }
+}
+
+fn target_finder_notice_shapes(
+    message: impl Into<String>,
+    scanned_float_count: usize,
+    remaining: usize,
+) -> Vec<OverlayShape> {
+    vec![
+        OverlayShape::OutlinedCenteredText {
+            y: 2.0,
+            size: 16.0,
+            text: message.into(),
+            color: 0xFFFF5C6C,
+        },
+        target_finder_count_text(scanned_float_count, remaining, None),
+        target_finder_keyboard_help(),
+    ]
+}
+
 fn target_world_shapes(
     status: &str,
+    scanned_float_count: usize,
+    remaining_address_count: usize,
     player_position: Option<[f32; 3]>,
     points: &[[f32; 3]],
     candidate: Option<&crate::hack::TargetCoordinateCandidate>,
@@ -496,22 +551,7 @@ fn target_world_shapes(
             text: status.to_owned(),
             color: 0xFFF6A65D,
         },
-        OverlayShape::OutlinedCenteredText {
-            y: 4.3,
-            size: 15.0,
-            text: candidate
-                .map(|candidate| {
-                    format!(
-                        "目标地址：0x{:X}  X {:.2}  Y {:.2}  Z {:.2}",
-                        candidate.address,
-                        candidate.coordinate[0],
-                        candidate.coordinate[1],
-                        candidate.coordinate[2]
-                    )
-                })
-                .unwrap_or_else(|| "目标地址：暂无".to_owned()),
-            color: 0xFFF6A65D,
-        },
+        target_finder_count_text(scanned_float_count, remaining_address_count, candidate),
         OverlayShape::OutlinedCenteredText {
             y: 6.5,
             size: 15.0,
@@ -531,6 +571,11 @@ fn target_world_shapes(
             },
         },
     ];
+    shapes.push(if status.contains("初筛中") {
+        target_finder_scan_keyboard_help()
+    } else {
+        target_finder_keyboard_help()
+    });
     let matrix = read_chain_f32_values(handle, matrix_address, matrix_offsets, 16)
         .ok()
         .and_then(|values| <[f32; 16]>::try_from(values).ok());
@@ -653,11 +698,14 @@ struct MatrixCalibrationState {
 struct TargetLookupJob {
     receiver: Receiver<Result<TargetLookupOutput, String>>,
     cancel: Arc<AtomicBool>,
+    scanned_float_count: Arc<AtomicUsize>,
+    candidate_count: Arc<AtomicUsize>,
 }
 
 struct TargetLookupOutput {
     candidates: Vec<crate::hack::TargetCoordinateCandidate>,
     points: Vec<[f32; 3]>,
+    scanned_float_count: usize,
 }
 
 struct TargetCalibrationState {
@@ -667,6 +715,7 @@ struct TargetCalibrationState {
     pid: u32,
     points: Vec<[f32; 3]>,
     candidates: Vec<crate::hack::TargetCoordinateCandidate>,
+    scanned_float_count: usize,
     preview_index: usize,
     preview_ready: bool,
     cancel: Arc<AtomicBool>,
@@ -5412,12 +5461,24 @@ impl Editor {
                         }) else {
                             return this.target_job.is_some();
                         };
+                        let (scanned_float_count, remaining_address_count) = this
+                            .target_job
+                            .as_ref()
+                            .map(|job| {
+                                (
+                                    job.scanned_float_count.load(Ordering::Acquire),
+                                    job.candidate_count.load(Ordering::Acquire),
+                                )
+                            })
+                            .unwrap_or_default();
                         this.target_job = None;
                         match result {
                             Ok(output) if !output.candidates.is_empty() => {
+                                let candidate_count = output.candidates.len();
                                 if let Some(state) = this.target_calibration.as_mut() {
                                     state.points = output.points;
                                     state.candidates = output.candidates;
+                                    state.scanned_float_count = output.scanned_float_count;
                                     state.preview_index = 0;
                                     state.preview_ready = true;
                                     if let Some(candidate) = state.candidates.first().cloned() {
@@ -5425,31 +5486,36 @@ impl Editor {
                                         let _ = this.apply_target_candidate(target, candidate);
                                     }
                                 }
-                                this.status = "目标坐标查找完成，小键盘 +/- 切换候选".to_owned();
+                                this.status = format!(
+                                    "目标坐标查找完成 · 已扫描 {} 个浮点地址 · 剩余候选地址：{} 个 · 按 +/- 切换",
+                                    output.scanned_float_count, candidate_count
+                                );
                                 this.start_target_preview(cx);
                             }
                             Ok(_) => {
                                 this.target_calibration = None;
                                 this.status = "目标坐标查找失败：没有候选地址".to_owned();
-                                this.overlay
-                                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
-                                        y: 2.0,
-                                        size: 16.0,
-                                        text: "没有找到目标坐标候选".to_owned(),
-                                        color: 0xFFFF5C6C,
-                                    }]);
+                                this.overlay.set_shapes(target_finder_notice_shapes(
+                                    "没有找到目标坐标候选",
+                                    scanned_float_count,
+                                    0,
+                                ));
                                 this.overlay.set_enabled(true);
                             }
                             Err(error) => {
                                 this.target_calibration = None;
-                                this.status = format!("目标坐标查找失败：{error}");
-                                this.overlay
-                                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
-                                        y: 2.0,
-                                        size: 16.0,
-                                        text: "目标坐标查找失败".to_owned(),
-                                        color: 0xFFFF5C6C,
-                                    }]);
+                                let message = format!("目标坐标查找失败：{error}");
+                                this.status = message.clone();
+                                let remaining = if error.contains("轨迹圈内") {
+                                    0
+                                } else {
+                                    remaining_address_count
+                                };
+                                this.overlay.set_shapes(target_finder_notice_shapes(
+                                    message,
+                                    scanned_float_count,
+                                    remaining,
+                                ));
                                 this.overlay.set_enabled(true);
                             }
                         }
@@ -5506,20 +5572,39 @@ impl Editor {
         cx.notify();
     }
 
+    fn show_target_finder_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = message.into();
+        self.status = message.clone();
+        self.overlay
+            .set_shapes(target_finder_notice_shapes(message, 0, 0));
+        self.overlay.set_enabled(true);
+        cx.notify();
+    }
+
     fn update_target_preview(&mut self, _cx: &mut Context<Self>) {
-        let Some((target_node, camera_node, matrix_node, pid, points, candidate, index, count)) =
-            self.target_calibration.as_ref().and_then(|state| {
-                state.preview_ready.then_some((
-                    state.target_node,
-                    state.camera_node,
-                    state.matrix_node,
-                    state.pid,
-                    state.points.clone(),
-                    state.candidates.get(state.preview_index).cloned(),
-                    state.preview_index,
-                    state.candidates.len(),
-                ))
-            })
+        let Some((
+            target_node,
+            camera_node,
+            matrix_node,
+            pid,
+            scanned_float_count,
+            points,
+            candidate,
+            index,
+            count,
+        )) = self.target_calibration.as_ref().and_then(|state| {
+            state.preview_ready.then_some((
+                state.target_node,
+                state.camera_node,
+                state.matrix_node,
+                state.pid,
+                state.scanned_float_count,
+                state.points.clone(),
+                state.candidates.get(state.preview_index).cloned(),
+                state.preview_index,
+                state.candidates.len(),
+            ))
+        })
         else {
             self.overlay.set_shapes(Vec::new());
             self.overlay.set_enabled(false);
@@ -5529,13 +5614,11 @@ impl Editor {
         let handle = match open_owned_process_handle(pid) {
             Ok(handle) => handle,
             Err(error) => {
-                self.overlay
-                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
-                        y: 2.0,
-                        size: 16.0,
-                        text: format!("目标坐标预览失败：{error}"),
-                        color: 0xFFFF5C6C,
-                    }]);
+                self.overlay.set_shapes(target_finder_notice_shapes(
+                    format!("目标坐标预览失败：{error}"),
+                    scanned_float_count,
+                    count,
+                ));
                 self.overlay.set_enabled(true);
                 return;
             }
@@ -5543,13 +5626,11 @@ impl Editor {
         let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
             Ok(spec) => spec,
             Err(error) => {
-                self.overlay
-                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
-                        y: 2.0,
-                        size: 16.0,
-                        text: format!("目标坐标预览失败：{error}"),
-                        color: 0xFFFF5C6C,
-                    }]);
+                self.overlay.set_shapes(target_finder_notice_shapes(
+                    format!("目标坐标预览失败：{error}"),
+                    scanned_float_count,
+                    count,
+                ));
                 self.overlay.set_enabled(true);
                 return;
             }
@@ -5557,13 +5638,11 @@ impl Editor {
         let matrix_spec = match self.memory_read_spec(matrix_node, pid, 16) {
             Ok(spec) => spec,
             Err(error) => {
-                self.overlay
-                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
-                        y: 2.0,
-                        size: 16.0,
-                        text: format!("目标坐标预览失败：{error}"),
-                        color: 0xFFFF5C6C,
-                    }]);
+                self.overlay.set_shapes(target_finder_notice_shapes(
+                    format!("目标坐标预览失败：{error}"),
+                    scanned_float_count,
+                    count,
+                ));
                 self.overlay.set_enabled(true);
                 return;
             }
@@ -5592,16 +5671,14 @@ impl Editor {
             saved.coordinate = candidate.coordinate;
         }
         let status = format!(
-            "目标候选 {}/{} · 0x{} · 小键盘 +/- 切换",
+            "目标坐标预览 · 当前 {}/{} · 按 +/- 切换",
             index.saturating_add(1),
-            count,
-            candidate
-                .as_ref()
-                .map(|candidate| format!("{:X}", candidate.address))
-                .unwrap_or_else(|| "--".to_owned())
+            count
         );
         let mut shapes = target_world_shapes(
             &status,
+            scanned_float_count,
+            count,
             player,
             &points,
             candidate.as_ref(),
@@ -5703,58 +5780,49 @@ impl Editor {
             NodeKind::TargetFinder { radius, .. } => Some(radius),
             _ => None,
         }) else {
-            self.status = "找目标坐标节点不存在".to_owned();
-            cx.notify();
+            self.show_target_finder_notice("找目标坐标节点不存在", cx);
             return;
         };
         let Some(process_node) = self.upstream_process_node(node_id) else {
-            self.status = "请先把进程句柄连接到找目标坐标节点".to_owned();
-            cx.notify();
+            self.show_target_finder_notice("请先把进程句柄连接到找目标坐标节点", cx);
             return;
         };
         let Some(NodeKind::Process { name, .. }) =
             self.graph.node(process_node).map(|node| node.kind.clone())
         else {
-            self.status = "进程句柄输入无效".to_owned();
-            cx.notify();
+            self.show_target_finder_notice("进程句柄输入无效", cx);
             return;
         };
         let Some(pid) = crate::hack::find_pid_by_name(&name) else {
-            self.status = format!("未找到进程 {name}");
-            cx.notify();
+            self.show_target_finder_notice(format!("未找到进程 {name}"), cx);
             return;
         };
         let Some(camera_node) = self.input_node(node_id, "camera") else {
-            self.status = "请连接自身坐标读取节点".to_owned();
-            cx.notify();
+            self.show_target_finder_notice("请连接自身坐标读取节点", cx);
             return;
         };
         let Some(matrix_node) = self.input_node(node_id, "matrix") else {
-            self.status = "请连接相机矩阵查找节点".to_owned();
-            cx.notify();
+            self.show_target_finder_notice("请连接相机矩阵查找节点", cx);
             return;
         };
         let initial_position = match self.read_camera_position(camera_node, pid) {
             Ok(position) => position,
             Err(error) => {
-                self.status = format!("读取自身坐标失败：{error}");
-                cx.notify();
+                self.show_target_finder_notice(format!("读取自身坐标失败：{error}"), cx);
                 return;
             }
         };
         let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
             Ok(spec) => spec,
             Err(error) => {
-                self.status = format!("自身坐标输入无效：{error}");
-                cx.notify();
+                self.show_target_finder_notice(format!("自身坐标输入无效：{error}"), cx);
                 return;
             }
         };
         let matrix_spec = match self.memory_read_spec(matrix_node, pid, 16) {
             Ok(spec) => spec,
             Err(error) => {
-                self.status = format!("相机矩阵输入无效：{error}");
-                cx.notify();
+                self.show_target_finder_notice(format!("相机矩阵输入无效：{error}"), cx);
                 return;
             }
         };
@@ -5762,18 +5830,25 @@ impl Editor {
             self.stop_target_finder(cx);
         }
 
-        self.overlay
-            .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+        self.overlay.set_shapes(vec![
+            OverlayShape::OutlinedCenteredText {
                 y: 2.0,
                 size: 16.0,
-                text: "正在准备自身坐标范围初筛".to_owned(),
+                text: format!("准备自身 XYZ ±{radius:.1} 范围初筛"),
                 color: 0xFFF6A65D,
-            }]);
+            },
+            target_finder_count_text(0, 0, None),
+            target_finder_scan_keyboard_help(),
+        ]);
         self.overlay.set_enabled(true);
 
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let overlay = Arc::clone(&self.overlay);
+        let scanned_progress = Arc::new(AtomicUsize::new(0));
+        let candidate_progress = Arc::new(AtomicUsize::new(0));
+        let worker_scanned_progress = Arc::clone(&scanned_progress);
+        let worker_candidate_progress = Arc::clone(&candidate_progress);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let handle = match open_owned_process_handle(pid) {
@@ -5796,9 +5871,13 @@ impl Editor {
                 initial_position,
                 radius,
                 &worker_cancel,
-                |count| {
+                |scanned_count, candidate_count| {
+                    worker_scanned_progress.store(scanned_count, Ordering::Release);
+                    worker_candidate_progress.store(candidate_count, Ordering::Release);
                     overlay.set_shapes(target_world_shapes(
-                        &format!("自身 XYZ ±{radius:.1} 初筛中 · {count} 个候选地址"),
+                        &format!("自身 XYZ ±{radius:.1} 初筛中"),
+                        scanned_count,
+                        candidate_count,
                         Some(initial_position),
                         &[],
                         None,
@@ -5820,10 +5899,12 @@ impl Editor {
             if worker_cancel.load(Ordering::Acquire) {
                 return;
             }
+            let scanned_float_count = scan.scanned_float_count();
             let candidate_count = scan.candidate_count();
+            worker_scanned_progress.store(scanned_float_count, Ordering::Release);
+            worker_candidate_progress.store(candidate_count, Ordering::Release);
             let mut points = Vec::<[f32; 3]>::new();
-            let record_status =
-                format!("初筛 {candidate_count} 个候选 · +记录 · -删除上一点 · 同时-/+搜索");
+            let record_status = "初筛完成 · 沿目标周围移动并按 + 记录坐标".to_owned();
             let mut plus_was_down = false;
             let mut minus_was_down = false;
             let player = loop {
@@ -5855,6 +5936,8 @@ impl Editor {
                 }
                 overlay.set_shapes(target_world_shapes(
                     &status,
+                    scanned_float_count,
+                    candidate_count,
                     player,
                     &points,
                     None,
@@ -5870,6 +5953,8 @@ impl Editor {
 
             overlay.set_shapes(target_world_shapes(
                 "正在按轨迹围圈筛选候选地址",
+                scanned_float_count,
+                candidate_count,
                 player,
                 &points,
                 None,
@@ -5887,12 +5972,18 @@ impl Editor {
                     return;
                 }
             };
-            let _ = sender.send(Ok(TargetLookupOutput { candidates, points }));
+            let _ = sender.send(Ok(TargetLookupOutput {
+                candidates,
+                points,
+                scanned_float_count,
+            }));
         });
 
         self.target_job = Some(TargetLookupJob {
             receiver,
             cancel: Arc::clone(&cancel),
+            scanned_float_count: scanned_progress,
+            candidate_count: candidate_progress,
         });
         self.target_calibration = Some(TargetCalibrationState {
             target_node: node_id,
@@ -5901,6 +5992,7 @@ impl Editor {
             pid,
             points: Vec::new(),
             candidates: Vec::new(),
+            scanned_float_count: 0,
             preview_index: 0,
             preview_ready: false,
             cancel,
