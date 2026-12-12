@@ -468,6 +468,7 @@ impl RuntimeEvaluator<'_> {
                     | NodeKind::ReadMemory { .. }
                     | NodeKind::MatrixFinder { .. }
                     | NodeKind::TargetFinder { .. }
+                    | NodeKind::SelfFinder { .. }
                     | NodeKind::WorldToScreen { .. }
                     | NodeKind::WriteMemory { .. }
             );
@@ -700,15 +701,16 @@ impl RuntimeEvaluator<'_> {
             }
             NodeKind::TargetFinder {
                 address, offsets, ..
-            } => {
+            }
+            | NodeKind::SelfFinder { address, offsets } => {
                 if address == 0 {
-                    return Err(format!("节点 {id} 尚未选择目标坐标地址"));
+                    return Err(format!("节点 {id} 尚未选择坐标地址"));
                 }
                 let handle_id = self.input_source(id, "handle")?;
                 let Some(RuntimeValue::Process { handle, .. }) = self.eval(handle_id)? else {
                     return Err(format!("节点 {id} 的句柄输入无效"));
                 };
-                let address = usize::try_from(address).map_err(|_| "目标地址超出当前架构范围")?;
+                let address = usize::try_from(address).map_err(|_| "坐标地址超出当前架构范围")?;
                 let offsets = parse_offsets(&offsets)?;
                 let (_, bytes) = hack::read_memory_chain_bytes(
                     HANDLE(handle as *mut _),
@@ -1695,6 +1697,63 @@ mod tests {
             executed: HashSet::new(),
             errors: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn self_finder_reads_three_live_floats_from_selected_xyz_address() {
+        let mut xyz = [1.25f32, 2.5, 3.75];
+        let mut graph = Graph::new();
+        let process = graph.add_node(
+            NodeKind::Process {
+                name: "test.exe".to_owned(),
+                handle_outputs: 1,
+            },
+            0.0,
+            0.0,
+        );
+        let finder = graph.add_node(
+            NodeKind::SelfFinder {
+                address: xyz.as_ptr() as usize as u64,
+                offsets: String::new(),
+            },
+            0.0,
+            0.0,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: process,
+            output: "process".to_owned(),
+            to: finder,
+            input: "handle".to_owned(),
+        });
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let mut evaluator = evaluator_for(&graph, &mut cache);
+        evaluator.values.insert(
+            process,
+            RuntimeValue::Process {
+                pid: unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
+                handle: unsafe { windows::Win32::System::Threading::GetCurrentProcess() }.0
+                    as usize,
+            },
+        );
+        let Some(RuntimeValue::Bytes(bytes)) = evaluator.eval(finder).unwrap() else {
+            panic!("应输出 XYZ 字节");
+        };
+        assert_eq!(
+            bytes,
+            xyz.into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        xyz[2] = 9.0;
+        std::hint::black_box(&xyz);
+        evaluator.values.remove(&finder);
+        let Some(RuntimeValue::Bytes(bytes)) = evaluator.eval(finder).unwrap() else {
+            panic!("应持续读取 XYZ");
+        };
+        assert_eq!(bytes[8..12], 9.0f32.to_le_bytes());
     }
 
     fn drawing_graph() -> Graph {

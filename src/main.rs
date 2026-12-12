@@ -13,6 +13,7 @@ mod kmauto;
 mod model;
 mod overlay;
 mod runtime;
+mod self_scan;
 mod shell;
 mod target_scan;
 mod ui_dialog;

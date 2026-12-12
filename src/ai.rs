@@ -713,8 +713,9 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
-- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera；输出 matrix。camera 可直接来自读取内存链，也可经过结果分发。地址和偏移链可直接编辑，节点底部显示当前 4×4 个 f32，运行时随节点读取刷新。同时按小键盘 -/+ 启动初始单浮点扫描，之后由用户手动按 + 筛选变化值、按 - 筛选未变化值；候选生成不设一万数量限制，用户觉得足够时随时同时按 -/+ 生成矩阵候选。界面提供“停止查找”，可取消扫描、手动筛选、移动等待和四角验证。移动后等坐标稳定，同时按小键盘 +/- 开始四角验证。十字分割线仅覆盖游戏客户区，每个象限不播放倒计时，用户准备好后直接按 + 确认；验证会同时保留横竖两种矩阵投影方向，评分和摄像机误差不提前删除候选。预览显示客户区中心十字线、到投影点的连线和圆圈，并随玩家移动、视角及地址切换实时更新。\n\
-- target_finder：找目标坐标 {\"address\":\"0x0\",\"offsets\":\"\",\"mode\":\"trail\",\"radius\":500}。输入 flow、handle、camera、matrix；输出 value。camera 和 matrix 可直接来自内存节点，也可经过结果分发。点击开始后按自身 XYZ 各 ±radius 的浮点数值范围直接初筛连续 XYZ，仅保留匹配地址，不保存全量浮点快照。只使用轨迹围圈：+记录自身位置、-删除上一点，同时 -/+ 按多边形筛选已有候选。结果用小键盘 +/- 预览并写入目标地址。\n\
+- matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera，输出 matrix。camera 可来自 self_finder、读取内存链或结果分发。点击后等待下一步，未知单浮点扫描后由用户松 + 筛变化、松 - 筛未变化；下一步生成候选，移动稳定后再下一步逐区域验证。下一步统一为按住小键盘 / 再松 *，上一步为按住 * 再松 /；四键 / * - + 同按重新开始。顶部显示步骤，底部显示当前按键，无语音讲解，按键有短提示音。候选数量无固定门槛。\n\
+- target_finder：找目标坐标 {\"address\":\"0x0\",\"offsets\":\"\",\"mode\":\"trail\",\"radius\":500,\"center_range\":50}。输入 flow、handle、camera、matrix，输出 value 三个 f32 XYZ。先待命，用户下一步后按自身 XYZ ±radius 初筛，再用松 + 记录和松 - 撤销轨迹点；下一步按多边形及对角线中心半径筛选，排除自身地址。列表按 Z 从低到高排序。分半操作：按住 / 再松 - 锁/解上半，按住 / 再松 + 锁/解下半，按住 * 再松 - 移上半，按住 * 再松 + 移下半；只允许锁定一半，切换先解锁，锁定保存当时 XYZ 的 12 字节并持续写回。下一步进入选择，再下一步确认；上一步返回，四键重启。无数量限制或自动切步骤。\n\
+- self_finder：找自身坐标 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle，输出 value 三个 f32 XYZ，可连接 matrix_finder 和 target_finder 的 camera。点击待命，下一步扫描全部未知单浮点，扫描完成再下一步进入 Z 过滤：松 + 增加、松 - 减少、松 / 无变化、松 * 有变化。用户自行决定下一步进入互斥分半锁定与排除，按键与 target_finder 相同，锁定只写回 Z 的 4 字节，可跳跃确认。分半保留数量向上补成偶数，例如 9 或 11 条保留 6 条。之后下一步选择，松 +/- 切换，下一步确认。默认输出起点为所选 Z 地址减 8 字节，地址和偏移链可手动编辑。支持上一步、四键重启和短提示音。\n\
 - world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
 value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\
@@ -1264,6 +1265,10 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
             address: prop_u64(props, "address", 0),
             offsets: prop_string(props, "offsets", ""),
         },
+        "self_finder" | "找自身坐标" => NodeKind::SelfFinder {
+            address: prop_u64(props, "address", 0),
+            offsets: prop_string(props, "offsets", ""),
+        },
         "target_finder" | "找目标坐标" => NodeKind::TargetFinder {
             address: prop_u64(props, "address", 0),
             offsets: prop_string(props, "offsets", ""),
@@ -1441,7 +1446,7 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             }
             Ok(())
         }
-        NodeKind::MatrixFinder { address, offsets } => {
+        NodeKind::MatrixFinder { address, offsets } | NodeKind::SelfFinder { address, offsets } => {
             if props.get("address").is_some() {
                 *address = prop_u64(props, "address", *address);
             }
@@ -1779,6 +1784,10 @@ mod tests {
                 .unwrap(),
             NodeKind::MatrixFinder { address, offsets }
                 if address == 0x1234 && offsets == "0x2D4"
+        ));
+        assert!(matches!(
+            node_kind_from_ai("self_finder",&json!({"address":"0x2340","offsets":"0x8"})).unwrap(),
+            NodeKind::SelfFinder {address:0x2340,offsets} if offsets=="0x8"
         ));
         assert!(matches!(
             node_kind_from_ai("flow_dispatch", &json!({"outputs":4})).unwrap(),

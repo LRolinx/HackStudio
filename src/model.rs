@@ -276,6 +276,10 @@ pub enum NodeKind {
         address: u64,
         offsets: String,
     },
+    SelfFinder {
+        address: u64,
+        offsets: String,
+    },
     TargetFinder {
         address: u64,
         offsets: String,
@@ -557,6 +561,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => "读取内存链",
             Self::WorldToScreen { .. } => "世界坐标转屏幕",
             Self::MatrixFinder { .. } => "相机矩阵查找",
+            Self::SelfFinder { .. } => "找自身坐标",
             Self::TargetFinder { .. } => "找目标坐标",
             Self::WriteMemory { .. } => "写入内存链",
             Self::BoxOverlay { .. } => "绘制方框",
@@ -584,6 +589,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WorldToScreen { .. } => 0x5BD6C4,
             Self::MatrixFinder { .. } => 0xC084FC,
+            Self::SelfFinder { .. } => 0x52D6A3,
             Self::TargetFinder { .. } => 0xF6A65D,
             Self::WriteMemory { .. } => 0xE08EB5,
             Self::BoxOverlay { .. } | Self::FillRect { .. } => 0xE8C46A,
@@ -614,6 +620,7 @@ impl NodeKind {
             }
             Self::WorldToScreen { .. } => vec![FLOW_IN, WORLD_IN, MATRIX_IN, WINDOW_IN],
             Self::MatrixFinder { .. } => vec![FLOW_IN, HANDLE_IN, CAMERA_IN],
+            Self::SelfFinder { .. } => vec![FLOW_IN, HANDLE_IN],
             Self::TargetFinder { .. } => {
                 vec![FLOW_IN, HANDLE_IN, CAMERA_IN, MATRIX_IN]
             }
@@ -647,6 +654,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WorldToScreen { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::MatrixFinder { .. } => vec![MATRIX_OUT],
+            Self::SelfFinder { .. } => vec![VALUE_OUT],
             Self::TargetFinder { .. } => vec![VALUE_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
             Self::BoxOverlay { .. }
@@ -703,7 +711,9 @@ impl NodeKind {
                 value_type.label()
             )),
             Self::WorldToScreen { width, height } => Some(format!("{width:.0}, {height:.0}")),
-            Self::MatrixFinder { address, offsets } => Some(format!("0x{address:X} ; {offsets}")),
+            Self::MatrixFinder { address, offsets } | Self::SelfFinder { address, offsets } => {
+                Some(format!("0x{address:X} ; {offsets}"))
+            }
             Self::TargetFinder {
                 address,
                 offsets,
@@ -817,6 +827,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
             Self::MatrixFinder { .. } => "可编辑的矩阵地址、偏移链和读取结果",
+            Self::SelfFinder { .. } => "未知单浮点初筛后按 Z 变化过滤，再分半锁定确认自身 XYZ",
             Self::TargetFinder { .. } => "自身坐标范围初筛后，以轨迹中心范围筛选目标 XYZ",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
@@ -859,7 +870,7 @@ impl NodeKind {
                 value_type.label()
             ),
             Self::WorldToScreen { width, height } => format!("{width:.0}px × {height:.0}px"),
-            Self::MatrixFinder { address, offsets } => {
+            Self::MatrixFinder { address, offsets } | Self::SelfFinder { address, offsets } => {
                 if *address == 0 {
                     "尚未查找".to_owned()
                 } else {
@@ -1030,7 +1041,7 @@ impl NodeKind {
                 *height = values[1].clamp(1.0, 500.0);
                 true
             }
-            Self::MatrixFinder { address, offsets } => {
+            Self::MatrixFinder { address, offsets } | Self::SelfFinder { address, offsets } => {
                 let parts = text.split(';').map(str::trim).collect::<Vec<_>>();
                 if parts.len() != 2 {
                     return false;
@@ -1660,6 +1671,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         }
         NodeKind::WorldToScreen { .. } => 230.0,
         NodeKind::MatrixFinder { .. } => 440.0,
+        NodeKind::SelfFinder { .. } => 420.0,
         NodeKind::TargetFinder { .. } => 420.0,
         NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
@@ -1686,6 +1698,28 @@ pub fn port_color(kind: PortKind) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn self_finder_round_trips_address_and_exposes_xyz_value_port() {
+        let mut node = super::NodeKind::SelfFinder {
+            address: 0,
+            offsets: String::new(),
+        };
+        assert!(node.apply_property("0x1234 ; 0x10, 0x20"));
+        assert_eq!(
+            node.inputs()
+                .iter()
+                .map(|port| port.name.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["flow", "handle"]
+        );
+        assert_eq!(node.outputs()[0].name.as_ref(), "value");
+        let saved = serde_json::to_string(&node).unwrap();
+        let loaded: super::NodeKind = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, node);
+        assert!(
+            matches!(loaded,super::NodeKind::SelfFinder {address:0x1234,offsets} if offsets=="0x10, 0x20")
+        );
+    }
     #[test]
     fn legacy_radius_target_finder_loads_as_trail() {
         let mut target: super::NodeKind = serde_json::from_str(

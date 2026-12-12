@@ -9,6 +9,7 @@ use crate::overlay::{OverlayShape, SharedOverlay};
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
 use crate::shell::SIDEBAR_WIDTH;
 use crate::voice;
+mod self_finder;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -116,6 +117,8 @@ enum NodeField {
     TargetOffsets,
     TargetRadius,
     TargetCenterRange,
+    SelfAddress,
+    SelfOffsets,
     ConstantCount,
     ConstantValue,
     WriteAddress,
@@ -344,6 +347,105 @@ impl MatrixFlowKeys {
             voice::key_feedback();
         }
         action
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinderAction {
+    Next,
+    Previous,
+    Minus,
+    Plus,
+    Divide,
+    Multiply,
+    LockUpper,
+    LockLower,
+    RemoveUpper,
+    RemoveLower,
+}
+
+struct FinderActionKeys {
+    down: [bool; 4],
+    suppress_divide: bool,
+    suppress_multiply: bool,
+}
+
+impl FinderActionKeys {
+    fn current() -> Self {
+        let down = finder_key_state();
+        Self {
+            down,
+            suppress_divide: down[0],
+            suppress_multiply: down[1],
+        }
+    }
+
+    fn poll(&mut self) -> Option<FinderAction> {
+        self.update(finder_key_state(), finder_keys_blocked())
+    }
+
+    fn update(&mut self, down: [bool; 4], blocked: bool) -> Option<FinderAction> {
+        let released: [bool; 4] = std::array::from_fn(|index| self.down[index] && !down[index]);
+        self.down = down;
+        if blocked {
+            self.suppress_divide = false;
+            self.suppress_multiply = false;
+            return None;
+        }
+        if (released[0] && released[1])
+            || ((released[0] || released[1])
+                && (released[2] || released[3])
+                && !down[0]
+                && !down[1])
+        {
+            self.suppress_divide = false;
+            self.suppress_multiply = false;
+            return None;
+        }
+        let [divide, multiply, _, _] = down;
+        if divide && released[1] {
+            self.suppress_divide = true;
+            return Some(FinderAction::Next);
+        }
+        if multiply && released[0] {
+            self.suppress_multiply = true;
+            return Some(FinderAction::Previous);
+        }
+        if divide && released[2] {
+            self.suppress_divide = true;
+            return Some(FinderAction::LockUpper);
+        }
+        if divide && released[3] {
+            self.suppress_divide = true;
+            return Some(FinderAction::LockLower);
+        }
+        if multiply && released[2] {
+            self.suppress_multiply = true;
+            return Some(FinderAction::RemoveUpper);
+        }
+        if multiply && released[3] {
+            self.suppress_multiply = true;
+            return Some(FinderAction::RemoveLower);
+        }
+        if !divide && !multiply && released[2] {
+            return Some(FinderAction::Minus);
+        }
+        if !divide && !multiply && released[3] {
+            return Some(FinderAction::Plus);
+        }
+        if released[0] {
+            if std::mem::take(&mut self.suppress_divide) {
+                return None;
+            }
+            return Some(FinderAction::Divide);
+        }
+        if released[1] {
+            if std::mem::take(&mut self.suppress_multiply) {
+                return None;
+            }
+            return Some(FinderAction::Multiply);
+        }
+        None
     }
 }
 
@@ -756,11 +858,11 @@ impl TargetOverlayStep {
                 "按住 / 再松 * 过滤中心范围",
             ],
             Self::BulkFilter => [
-                "小键盘：松 -/+ 切换 · 松 / 锁/解上半 · 松 * 锁/解下半",
-                "按 / 再松 - 移上半 · 按 / 再松 + 移下半 · /再松*前进 · *再松/返回",
+                "松 -/+ 切换 · 按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半",
+                "按 * 再松 - 移上半 · 按 * 再松 + 移下半 · /再松*前进 · *再松/返回",
             ],
             Self::Selection => [
-                "小键盘：松 -/+ 选择地址",
+                "松 -/+ 选择 · 按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半",
                 "按住 / 再松 * 完成 · 按住 * 再松 / 返回批量筛选",
             ],
         }
@@ -1116,6 +1218,12 @@ enum TargetCandidateHalf {
     Lower,
 }
 
+fn exclusive_half_state(current: [bool; 2], half: usize) -> [bool; 2] {
+    let mut next = [false; 2];
+    next[half] = !current[half];
+    next
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetFinderPhase {
     AwaitInitialScan,
@@ -1144,6 +1252,10 @@ struct TargetFreezeWorker {
 
 impl TargetFreezeWorker {
     fn start(pid: u32, addresses: Vec<usize>) -> Self {
+        Self::start_values(pid, addresses, 12)
+    }
+
+    fn start_values(pid: u32, addresses: Vec<usize>, value_bytes: usize) -> Self {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
@@ -1165,11 +1277,18 @@ impl TargetFreezeWorker {
                 }
                 let command = match next_command.take() {
                     Some(command) => Ok(command),
-                    None => receiver.recv_timeout(std::time::Duration::from_millis(50)),
+                    None => receiver.recv_timeout(std::time::Duration::from_millis(
+                        if value_bytes == 4 { 10 } else { 50 },
+                    )),
                 };
                 match command {
                     Ok(TargetFreezeCommand::Add(addresses)) => {
-                        match snapshot_frozen_target_ranges(handle.0, &addresses, &worker_cancel) {
+                        match snapshot_frozen_target_ranges(
+                            handle.0,
+                            &addresses,
+                            value_bytes,
+                            &worker_cancel,
+                        ) {
                             Ok(mut added) => {
                                 preserve_existing_frozen_values(&ranges, &mut added);
                                 ranges.extend(added);
@@ -1214,15 +1333,6 @@ impl TargetFreezeWorker {
             error,
             join: Some(join),
         }
-    }
-
-    fn add(&self, addresses: Vec<usize>) -> Result<(), Vec<usize>> {
-        self.sender
-            .send(TargetFreezeCommand::Add(addresses))
-            .map_err(|error| match error.0 {
-                TargetFreezeCommand::Add(addresses) => addresses,
-                TargetFreezeCommand::Stop => Vec::new(),
-            })
     }
 }
 
@@ -1274,6 +1384,7 @@ fn read_frozen_target_bytes(
 fn snapshot_frozen_target_ranges(
     handle: windows::Win32::Foundation::HANDLE,
     addresses: &[usize],
+    value_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<FrozenTargetRange>, String> {
     let mut addresses = addresses.to_vec();
@@ -1285,7 +1396,7 @@ fn snapshot_frozen_target_ranges(
             return Err("目标坐标锁定已停止".to_owned());
         }
         let end = address
-            .checked_add(12)
+            .checked_add(value_bytes)
             .ok_or_else(|| format!("锁定地址 0x{address:X} 超出当前架构范围"))?;
         match spans.last_mut() {
             Some((_, previous_end)) if address <= *previous_end => {
@@ -1351,6 +1462,75 @@ struct TargetCalibrationState {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelfFinderPhase {
+    Ready,
+    Scanning,
+    AwaitFilter,
+    Filter,
+    Filtering,
+    PreparingCandidates,
+    BulkFilter,
+    Selection,
+}
+
+impl SelfFinderPhase {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Ready => "步骤 1/5 · 等待准备",
+            Self::Scanning => "步骤 2/5 · 未知单浮点初筛",
+            Self::AwaitFilter => "步骤 2/5 · 初筛完成，等待下一步",
+            Self::Filter => "步骤 3/5 · Z 数值过滤",
+            Self::Filtering => "步骤 3/5 · 正在过滤 Z 数值",
+            Self::PreparingCandidates => "步骤 3/5 · 正在整理候选地址",
+            Self::BulkFilter => "步骤 4/5 · 分半锁定与排除",
+            Self::Selection => "步骤 5/5 · 选择自身坐标地址",
+        }
+    }
+
+    fn busy(self) -> bool {
+        matches!(
+            self,
+            Self::Scanning | Self::Filtering | Self::PreparingCandidates
+        )
+    }
+
+    fn help(self) -> [&'static str; 2] {
+        match self {
+            Self::Ready => ["按住 / 再松 * 开始未知单浮点扫描", ""],
+            Self::AwaitFilter => ["按住 / 再松 * 进入 Z 过滤 · 按住 * 再松 / 返回待命", ""],
+            Self::Filter => [
+                "松 +：Z 增加 · 松 -：Z 减少 · 松 /：无变化 · 松 *：有变化",
+                "/ 再松 * 进入分半筛选 · * 再松 / 返回初筛结果",
+            ],
+            Self::BulkFilter => [
+                "按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半 · 松 -/+ 切换地址，跳跃确认",
+                "按 * 再松 - 移上半 · 按 * 再松 + 移下半 · /再松* 选择 · *再松/ 返回过滤",
+            ],
+            Self::Selection => [
+                "松 -/+ 选择 · 按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半，跳跃确认",
+                "按住 / 再松 * 确认 XYZ 地址 · 按住 * 再松 / 返回分半筛选",
+            ],
+            _ => ["正在处理，请稍候", ""],
+        }
+    }
+}
+
+struct SelfCalibrationState {
+    target_node: u64,
+    pid: u32,
+    process_file: String,
+    worker: crate::self_scan::SelfScanWorker,
+    phase: SelfFinderPhase,
+    candidates: Vec<crate::hack::FloatCandidate>,
+    preview_index: usize,
+    locked_halves: [bool; 2],
+    freeze_worker: Option<TargetFreezeWorker>,
+    handle: Arc<TargetProcessHandle>,
+    message: Option<String>,
+    initial_count: usize,
+}
+
 pub struct Editor {
     graph: Graph,
     saved_graph: Arc<Graph>,
@@ -1389,6 +1569,7 @@ pub struct Editor {
     matrix_calibration: Option<MatrixCalibrationState>,
     target_job: Option<TargetLookupJob>,
     target_calibration: Option<TargetCalibrationState>,
+    self_calibration: Option<SelfCalibrationState>,
     finder_hotkey_watch: bool,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
@@ -1528,6 +1709,7 @@ impl Editor {
             matrix_calibration: None,
             target_job: None,
             target_calibration: None,
+            self_calibration: None,
             finder_hotkey_watch: false,
             process_picker_open: false,
             process_picker_node: None,
@@ -1601,7 +1783,8 @@ impl Editor {
                     false
                 }
             }
-            (NodeKind::MatrixFinder { address, .. }, NodeField::MatrixAddress) => {
+            (NodeKind::MatrixFinder { address, .. }, NodeField::MatrixAddress)
+            | (NodeKind::SelfFinder { address, .. }, NodeField::SelfAddress) => {
                 if let Some(value) = parse_u64(&text) {
                     *address = value;
                     true
@@ -1609,7 +1792,8 @@ impl Editor {
                     false
                 }
             }
-            (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => {
+            (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets)
+            | (NodeKind::SelfFinder { offsets, .. }, NodeField::SelfOffsets) => {
                 *offsets = text.trim().to_owned();
                 true
             }
@@ -1812,10 +1996,12 @@ impl Editor {
             }
             (NodeKind::ReadMemory { offsets, .. }, NodeField::ReadOffsets) => offsets.clone(),
             (NodeKind::ReadMemory { count, .. }, NodeField::ReadCount) => count.to_string(),
-            (NodeKind::MatrixFinder { address, .. }, NodeField::MatrixAddress) => {
+            (NodeKind::MatrixFinder { address, .. }, NodeField::MatrixAddress)
+            | (NodeKind::SelfFinder { address, .. }, NodeField::SelfAddress) => {
                 format!("0x{address:X}")
             }
             (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => offsets.clone(),
+            (NodeKind::SelfFinder { offsets, .. }, NodeField::SelfOffsets) => offsets.clone(),
             (NodeKind::TargetFinder { address, .. }, NodeField::TargetAddress) => {
                 format!("0x{address:X}")
             }
@@ -2068,6 +2254,23 @@ impl Editor {
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(own) = self
+            .self_calibration
+            .as_ref()
+            .map(|state| state.target_node)
+        {
+            let process = self.upstream_process_node(own);
+            let deleting = |id| self.selected == Some(id) || self.selected_nodes.contains(&id);
+            let disconnected = self
+                .selected_edge
+                .and_then(|index| self.graph.edges.get(index))
+                .is_some_and(|edge| edge.to == own);
+            let deleting_node =
+                self.selected_edge.is_none() && (deleting(own) || process.is_some_and(deleting));
+            if disconnected || deleting_node {
+                self.stop_self_finder(cx);
+            }
+        }
         if let Some(edge_index) = self.selected_edge.take() {
             if edge_index < self.graph.edges.len() {
                 self.graph.edges.remove(edge_index);
@@ -2272,6 +2475,7 @@ impl Editor {
     }
 
     fn new_graph(&mut self, cx: &mut Context<Self>) {
+        self.stop_finder_sessions(cx);
         stop_runtime(&mut self.runtime);
         self.executed_nodes.clear();
         self.node_errors.clear();
@@ -2340,6 +2544,7 @@ impl Editor {
         let graph = load_graph_file(&path);
         match graph {
             Ok(graph) => {
+                self.stop_finder_sessions(cx);
                 stop_runtime(&mut self.runtime);
                 self.overlay.set_enabled(false);
                 self.graph = graph;
@@ -2362,6 +2567,11 @@ impl Editor {
     }
 
     fn toggle_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.runtime.is_none() && self.self_calibration.is_some() {
+            self.status = "请先结束自身坐标查找，再运行流程".to_owned();
+            cx.notify();
+            return;
+        }
         if let Some(runtime) = self.runtime.take() {
             let mut runtime = runtime;
             runtime.stop();
@@ -4332,6 +4542,24 @@ impl Editor {
                     .child(self.matrix_finder_controls(node, cx))
                     .child(self.matrix_finder_result_view(node, active));
             }
+            NodeKind::SelfFinder { address, offsets } => {
+                detail = detail
+                    .child(self.address_field_row(
+                        node.id,
+                        NodeField::SelfAddress,
+                        &format!("0x{address:X}"),
+                        cx,
+                    ))
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::SelfOffsets,
+                        "偏移",
+                        offsets,
+                        cx,
+                    ))
+                    .child(self.self_finder_controls(node, cx))
+                    .child(self.target_finder_result_view(node, active));
+            }
             NodeKind::TargetFinder {
                 address,
                 offsets,
@@ -5545,70 +5773,24 @@ impl Editor {
     }
 
     fn read_camera_position(&self, source_node: u64, pid: u32) -> Result<[f32; 3], String> {
-        let source_node = resolve_value_source(&self.graph, source_node)?;
-        let Some(node) = self.graph.node(source_node) else {
-            return Err("自身坐标节点不存在".to_owned());
-        };
-        let NodeKind::ReadMemory {
-            address,
-            offsets,
-            value_type,
-            count,
-            ..
-        } = &node.kind
-        else {
-            return Err("自身坐标必须来自读取内存链节点，可经过结果分发".to_owned());
-        };
-        if *value_type != ValueType::F32 || *count < 3 {
-            return Err("自身坐标读取节点必须使用 f32，数量至少为 3".to_owned());
+        let source = resolve_value_source(&self.graph, source_node)?;
+        if !self.graph.node(source).is_some_and(|node| {
+            matches!(
+                node.kind,
+                NodeKind::ReadMemory { .. } | NodeKind::SelfFinder { .. }
+            )
+        }) {
+            return Err("自身坐标必须来自读取内存链或找自身坐标节点，可经过结果分发".to_owned());
         }
-        let offsets = parse_memory_offsets(offsets)?;
-        let base = if self.input_node(source_node, "handle").is_some() {
-            0
-        } else if let Some(base_node) = self.input_node(source_node, "base") {
-            match self.graph.node(base_node).map(|node| &node.kind) {
-                Some(NodeKind::Module { module }) => {
-                    crate::hack::get_module_base_address(pid, module)
-                        .ok_or_else(|| format!("进程 {pid} 中未找到模块 {module}"))?
-                }
-                _ => 0,
-            }
-        } else {
-            return Err("自身坐标读取节点缺少句柄或模块地址输入".to_owned());
-        };
-        let address = usize::try_from(*address).map_err(|_| "自身坐标地址超出范围")?;
-        let handle =
-            crate::hack::get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {pid}"))?;
-        let mut chain = Vec::with_capacity(offsets.len() + 1);
-        chain.push(address);
-        chain.extend(offsets);
-        let result = crate::hack::read_memory_chain_bytes(
-            windows::Win32::Foundation::HANDLE(handle as *mut _),
-            base,
-            &chain,
-            Some(12),
-        );
-        let _ = unsafe {
-            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-                handle as *mut _,
-            ))
-        };
-        let (_, bytes) = result?;
-        let position = (0..3)
-            .map(|index| {
-                let start = index * 4;
-                f32::from_le_bytes([
-                    bytes[start],
-                    bytes[start + 1],
-                    bytes[start + 2],
-                    bytes[start + 3],
-                ])
-            })
-            .collect::<Vec<_>>();
+        let (address, offsets) = self.memory_read_spec(source, pid, 3)?;
+        let handle = TargetProcessHandle::open(pid)?;
+        let position = read_chain_f32_values(handle.raw(), address, &offsets, 3)?;
+        let position =
+            <[f32; 3]>::try_from(position).map_err(|_| "自身坐标读取不完整".to_owned())?;
         if !position.iter().all(|value| value.is_finite()) {
             return Err("自身坐标不是有效浮点数".to_owned());
         }
-        Ok([position[0], position[1], position[2]])
+        Ok(position)
     }
 
     fn memory_read_spec(
@@ -5630,8 +5812,9 @@ impl Editor {
                 ..
             } => (*address, offsets, *value_type, *count),
             NodeKind::MatrixFinder { address, offsets } => (*address, offsets, ValueType::F32, 16),
+            NodeKind::SelfFinder { address, offsets } => (*address, offsets, ValueType::F32, 3),
             _ => {
-                return Err("数据源必须是读取内存链或相机矩阵查找，可经过结果分发".to_owned());
+                return Err("数据源必须是内存读取或坐标、矩阵查找工具，可经过结果分发".to_owned());
             }
         };
         if value_type != ValueType::F32 || count < minimum_f32_count {
@@ -5915,7 +6098,11 @@ impl Editor {
                 div()
                     .text_size(px((9.0 * self.zoom).clamp(7.0, 9.0)))
                     .text_color(rgb(COLOR_MUTED))
-                    .child("目标坐标"),
+                    .child(if matches!(node.kind, NodeKind::SelfFinder { .. }) {
+                        "自身坐标"
+                    } else {
+                        "目标坐标"
+                    }),
             );
         if let Some(bytes) = bytes.filter(|bytes| bytes.len() >= 12) {
             let values = (0..3)
@@ -5952,7 +6139,7 @@ impl Editor {
                     .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
                     .text_color(rgb(COLOR_MUTED))
                     .child(if active {
-                        "尚未选择目标地址"
+                        "尚未选择坐标地址"
                     } else {
                         "运行或选中节点后显示"
                     }),
@@ -5962,14 +6149,15 @@ impl Editor {
     }
 
     fn read_target_finder_bytes(&self, node: &Node) -> Result<Vec<u8>, String> {
-        let NodeKind::TargetFinder {
-            address, offsets, ..
-        } = &node.kind
-        else {
-            return Err("节点不是找目标坐标".to_owned());
+        let (address, offsets) = match &node.kind {
+            NodeKind::TargetFinder {
+                address, offsets, ..
+            }
+            | NodeKind::SelfFinder { address, offsets } => (address, offsets),
+            _ => return Err("节点不是坐标查找工具".to_owned()),
         };
         if *address == 0 {
-            return Err("尚未选择目标地址".to_owned());
+            return Err("尚未选择坐标地址".to_owned());
         }
         let process_node = self
             .upstream_process_node(node.id)
@@ -6068,7 +6256,11 @@ impl Editor {
                             .target_calibration
                             .as_ref()
                             .map(|state| state.target_node);
-                        if matrix.is_none() && target.is_none() {
+                        let own = this
+                            .self_calibration
+                            .as_ref()
+                            .map(|state| state.target_node);
+                        if matrix.is_none() && target.is_none() && own.is_none() {
                             this.finder_hotkey_watch = false;
                             FINDER_KEYS_SUPPRESSED.store(false, Ordering::Release);
                             return false;
@@ -6084,6 +6276,9 @@ impl Editor {
                             } else if let Some(node) = target {
                                 this.stop_target_finder(cx);
                                 this.start_target_finder(node, cx);
+                            } else if let Some(node) = own {
+                                this.stop_self_finder(cx);
+                                this.start_self_finder(node, cx);
                             }
                         }
                         true
@@ -6095,6 +6290,18 @@ impl Editor {
             }
         })
         .detach();
+    }
+
+    fn stop_finder_sessions(&mut self, cx: &mut Context<Self>) {
+        if self.self_calibration.is_some() {
+            self.stop_self_finder(cx);
+        }
+        if self.target_calibration.is_some() || self.target_job.is_some() {
+            self.stop_target_finder(cx);
+        }
+        if self.matrix_calibration.is_some() || self.matrix_job.is_some() {
+            self.stop_matrix_lookup(cx);
+        }
     }
 
     fn stop_matrix_lookup(&mut self, cx: &mut Context<Self>) {
@@ -6379,96 +6586,41 @@ impl Editor {
     }
 
     fn lock_target_candidate_half(&mut self, half: TargetCandidateHalf, cx: &mut Context<Self>) {
-        let Some((pid, was_locked, new_addresses, all_locked_addresses, existing_worker)) =
-            self.target_calibration.as_mut().and_then(|state| {
-                if !state.preview_ready
-                    || !matches!(
-                        state.phase,
-                        TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
-                    )
-                    || state.candidates.len() < 2
-                {
-                    return None;
-                }
-                let index = match half {
-                    TargetCandidateHalf::Upper => 0,
-                    TargetCandidateHalf::Lower => 1,
-                };
-                let was_locked = state.locked_halves[index];
-                let split = state.candidates.len().div_ceil(2);
-                state.locked_halves[index] = !was_locked;
-                state.message = None;
-                let new_addresses = if was_locked {
-                    Vec::new()
-                } else {
-                    match half {
-                        TargetCandidateHalf::Upper => &state.candidates[..split],
-                        TargetCandidateHalf::Lower => &state.candidates[split..],
-                    }
-                    .iter()
-                    .map(|candidate| candidate.address)
-                    .collect::<Vec<_>>()
-                };
-                let mut all_locked_addresses = Vec::new();
-                if state.locked_halves[0] {
-                    all_locked_addresses.extend(
-                        state.candidates[..split]
-                            .iter()
-                            .map(|candidate| candidate.address),
-                    );
-                }
-                if state.locked_halves[1] {
-                    all_locked_addresses.extend(
-                        state.candidates[split..]
-                            .iter()
-                            .map(|candidate| candidate.address),
-                    );
-                }
-                Some((
-                    state.pid,
-                    was_locked,
-                    new_addresses,
-                    all_locked_addresses,
-                    state.freeze_worker.take(),
-                ))
-            })
-        else {
+        let Some(state) = self.target_calibration.as_mut().filter(|state| {
+            state.preview_ready
+                && matches!(
+                    state.phase,
+                    TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+                )
+        }) else {
             return;
         };
-        let worker = if was_locked {
-            drop(existing_worker);
-            if all_locked_addresses.is_empty() {
-                None
-            } else {
-                Some(TargetFreezeWorker::start(pid, all_locked_addresses))
-            }
-        } else {
-            let worker = if let Some(worker) = existing_worker {
-                match worker.add(new_addresses) {
-                    Ok(()) => worker,
-                    Err(_) => {
-                        drop(worker);
-                        TargetFreezeWorker::start(pid, all_locked_addresses)
-                    }
-                }
-            } else {
-                TargetFreezeWorker::start(pid, all_locked_addresses)
-            };
-            Some(worker)
+        let index = match half {
+            TargetCandidateHalf::Upper => 0,
+            TargetCandidateHalf::Lower => 1,
         };
-        if let Some(state) = self.target_calibration.as_mut() {
-            state.freeze_worker = worker;
+        let was_locked = state.locked_halves[index];
+        let next_locked = exclusive_half_state(state.locked_halves, index);
+        drop(state.freeze_worker.take());
+        state.locked_halves = [false; 2];
+        state.message = None;
+        if !was_locked {
+            let range = crate::self_scan::half_lock_range(state.candidates.len(), index == 0);
+            let addresses = state.candidates[range]
+                .iter()
+                .map(|candidate| candidate.address)
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                state.message = Some("该半区没有候选地址".to_owned());
+            } else {
+                state.freeze_worker = Some(TargetFreezeWorker::start(state.pid, addresses));
+                state.locked_halves = next_locked;
+            }
         }
         self.status = if was_locked {
-            match half {
-                TargetCandidateHalf::Upper => "已解锁候选列表上半地址".to_owned(),
-                TargetCandidateHalf::Lower => "已解锁候选列表下半地址".to_owned(),
-            }
+            "已解除半区锁定".to_owned()
         } else {
-            match half {
-                TargetCandidateHalf::Upper => "正在锁定候选列表上半地址".to_owned(),
-                TargetCandidateHalf::Lower => "正在锁定候选列表下半地址".to_owned(),
-            }
+            "已切换锁定半区，其他地址已解锁".to_owned()
         };
         self.update_target_preview(cx);
         cx.notify();
@@ -6698,6 +6850,7 @@ impl Editor {
         let points = state.points.clone();
         let phase = state.phase;
         let count = state.candidates.len();
+        let locked_halves = state.locked_halves;
         let index = state.preview_index;
         let mut candidate = matches!(
             phase,
@@ -6735,8 +6888,7 @@ impl Editor {
                     let locked = match state.locked_halves {
                         [true, false] => " · 已锁定上半",
                         [false, true] => " · 已锁定下半",
-                        [true, true] => " · 已锁定两半",
-                        [false, false] => "",
+                        _ => "",
                     };
                     format!("当前 {}/{}{locked}", index + 1, count)
                 }
@@ -6781,6 +6933,28 @@ impl Editor {
                 matrix_spec.0,
                 &matrix_spec.1,
             );
+            if matches!(
+                phase,
+                TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+            ) {
+                let text = if locked_halves[0] {
+                    "已锁定上半部分 · 再按 / 再松 - 解锁"
+                } else if locked_halves[1] {
+                    "已锁定下半部分 · 再按 / 再松 + 解锁"
+                } else {
+                    "当前未锁定任何地址"
+                };
+                shapes.push(target_header_line(
+                    11.2,
+                    18.0,
+                    text,
+                    if locked_halves[0] || locked_halves[1] {
+                        0xFFFF5C6C
+                    } else {
+                        0xFF5BD6C4
+                    },
+                ));
+            }
             let freeze_error = freeze_error
                 .as_ref()
                 .and_then(|error| error.lock().ok()?.clone());
@@ -6807,157 +6981,92 @@ impl Editor {
     }
 
     fn poll_target_preview_keys(&mut self, cx: &mut Context<Self>) {
-        let Some(preview_cancel) = self
+        let Some(cancel) = self
             .target_calibration
             .as_ref()
             .map(|state| Arc::clone(&state.cancel))
         else {
             return;
         };
-        let consume_initial_divide_release = self
-            .target_calibration
-            .as_mut()
-            .is_some_and(|state| std::mem::replace(&mut state.consume_divide_release, false));
-        let mut plus_down = target_finder_add_down();
-        let mut minus_down = target_finder_subtract_down();
-        let mut divide_down = target_finder_divide_down();
-        let mut multiply_down = target_finder_multiply_down();
-        let mut suppress_divide_release = consume_initial_divide_release && divide_down;
-        let mut suppress_multiply_release = false;
+        if let Some(state) = self.target_calibration.as_mut() {
+            state.consume_divide_release = false;
+        }
+        let mut keys = FinderActionKeys::current();
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             loop {
                 executor.timer(std::time::Duration::from_millis(16)).await;
-                let keep_polling = this
+                let keep = this
                     .update(cx, |this, cx| {
-                        if preview_cancel.load(Ordering::Acquire)
-                            || !this
-                                .target_calibration
-                                .as_ref()
-                                .is_some_and(|state| Arc::ptr_eq(&state.cancel, &preview_cancel))
-                        {
-                            return false;
-                        }
-                        let previewing = this
+                        let Some(phase) = this
                             .target_calibration
                             .as_ref()
-                            .is_some_and(|state| state.preview_ready);
-                        if !previewing {
+                            .filter(|state| {
+                                !cancel.load(Ordering::Acquire)
+                                    && Arc::ptr_eq(&state.cancel, &cancel)
+                                    && state.preview_ready
+                            })
+                            .map(|state| state.phase)
+                        else {
                             return false;
-                        }
-                        let plus = target_finder_add_down();
-                        let minus = target_finder_subtract_down();
-                        let divide = target_finder_divide_down();
-                        let multiply = target_finder_multiply_down();
-                        let plus_released = plus_down && !plus;
-                        let minus_released = minus_down && !minus;
-                        let divide_released = divide_down && !divide;
-                        let multiply_released = multiply_down && !multiply;
-
-                        if finder_keys_blocked() {
-                            plus_down = plus;
-                            minus_down = minus;
-                            divide_down = divide;
-                            multiply_down = multiply;
-                            suppress_divide_release = false;
-                            suppress_multiply_release = false;
+                        };
+                        let Some(action) = keys.poll() else {
+                            return true;
+                        };
+                        if this.target_job.is_some() {
                             return true;
                         }
-
-                        if this.target_job.is_some() {
-                            if divide_released && suppress_divide_release {
-                                suppress_divide_release = false;
-                            }
-                            if multiply_released && suppress_multiply_release {
-                                suppress_multiply_release = false;
-                            }
-                        } else {
-                            let phase = this.target_calibration.as_ref().map(|state| state.phase);
-
-                            if divide && multiply_released {
-                                suppress_divide_release = true;
+                        let bulk = matches!(
+                            phase,
+                            TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+                        );
+                        match action {
+                            FinderAction::Next => {
                                 voice::key_feedback();
                                 this.advance_target_finder_flow(cx);
-                            } else if multiply && divide_released {
-                                suppress_multiply_release = true;
+                            }
+                            FinderAction::Previous => {
                                 voice::key_feedback();
                                 this.previous_target_finder_flow(cx);
-                            } else if divide && minus_released {
-                                suppress_divide_release = true;
-                                voice::key_feedback();
-                                this.remove_target_candidate_half(TargetCandidateHalf::Upper, cx);
-                            } else if divide && plus_released {
-                                suppress_divide_release = true;
-                                voice::key_feedback();
-                                this.remove_target_candidate_half(TargetCandidateHalf::Lower, cx);
-                            } else if phase == Some(TargetFinderPhase::RecordTrail)
-                                && !divide
-                                && !multiply
-                                && plus_released
-                            {
-                                voice::key_feedback();
-                                this.edit_target_trail_point(true, cx);
-                            } else if phase == Some(TargetFinderPhase::RecordTrail)
-                                && !divide
-                                && !multiply
-                                && minus_released
-                            {
-                                voice::key_feedback();
-                                this.edit_target_trail_point(false, cx);
-                            } else if matches!(
-                                phase,
-                                Some(TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection)
-                            ) && !divide
-                                && !multiply
-                                && plus_released
-                            {
-                                voice::key_feedback();
-                                this.select_target_preview(true, cx);
-                            } else if matches!(
-                                phase,
-                                Some(TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection)
-                            ) && !divide
-                                && !multiply
-                                && minus_released
-                            {
-                                voice::key_feedback();
-                                this.select_target_preview(false, cx);
-                            } else if divide_released {
-                                if suppress_divide_release {
-                                    suppress_divide_release = false;
-                                } else if matches!(
-                                    phase,
-                                    Some(
-                                        TargetFinderPhase::BulkFilter
-                                            | TargetFinderPhase::Selection
-                                    )
-                                ) {
-                                    voice::key_feedback();
-                                    this.lock_target_candidate_half(TargetCandidateHalf::Upper, cx);
-                                }
-                            } else if multiply_released {
-                                if suppress_multiply_release {
-                                    suppress_multiply_release = false;
-                                } else if matches!(
-                                    phase,
-                                    Some(
-                                        TargetFinderPhase::BulkFilter
-                                            | TargetFinderPhase::Selection
-                                    )
-                                ) {
-                                    voice::key_feedback();
-                                    this.lock_target_candidate_half(TargetCandidateHalf::Lower, cx);
-                                }
                             }
+                            FinderAction::Plus | FinderAction::Minus
+                                if phase == TargetFinderPhase::RecordTrail =>
+                            {
+                                voice::key_feedback();
+                                this.edit_target_trail_point(action == FinderAction::Plus, cx);
+                            }
+                            FinderAction::Plus | FinderAction::Minus if bulk => {
+                                voice::key_feedback();
+                                this.select_target_preview(action == FinderAction::Plus, cx);
+                            }
+                            FinderAction::LockUpper | FinderAction::LockLower if bulk => {
+                                voice::key_feedback();
+                                this.lock_target_candidate_half(
+                                    if action == FinderAction::LockUpper {
+                                        TargetCandidateHalf::Upper
+                                    } else {
+                                        TargetCandidateHalf::Lower
+                                    },
+                                    cx,
+                                );
+                            }
+                            FinderAction::RemoveUpper | FinderAction::RemoveLower if bulk => {
+                                voice::key_feedback();
+                                this.remove_target_candidate_half(
+                                    if action == FinderAction::RemoveUpper {
+                                        TargetCandidateHalf::Upper
+                                    } else {
+                                        TargetCandidateHalf::Lower
+                                    },
+                                    cx,
+                                );
+                            }
+                            _ => {}
                         }
-                        plus_down = plus;
-                        minus_down = minus;
-                        divide_down = divide;
-                        multiply_down = multiply;
                         true
                     })
                     .unwrap_or(false);
-                if !keep_polling {
+                if !keep {
                     break;
                 }
             }
@@ -7008,8 +7117,11 @@ impl Editor {
             cx.notify();
             return;
         }
-        if self.matrix_job.is_some() || self.matrix_calibration.is_some() {
-            self.status = "请先停止相机矩阵查找".to_owned();
+        if self.matrix_job.is_some()
+            || self.matrix_calibration.is_some()
+            || self.self_calibration.is_some()
+        {
+            self.status = "请先停止其他坐标或矩阵查找工具".to_owned();
             cx.notify();
             return;
         }
@@ -7327,8 +7439,11 @@ impl Editor {
     }
 
     fn start_matrix_lookup(&mut self, finder_node: u64, cx: &mut Context<Self>) {
-        if self.target_job.is_some() || self.target_calibration.is_some() {
-            self.status = "请先停止找目标坐标工具".to_owned();
+        if self.target_job.is_some()
+            || self.target_calibration.is_some()
+            || self.self_calibration.is_some()
+        {
+            self.status = "请先停止其他坐标查找工具".to_owned();
             cx.notify();
             return;
         }
@@ -9209,6 +9324,15 @@ impl Editor {
                     mode: TargetFinderMode::Trail,
                     radius: 500.0,
                     center_range: 50.0,
+                },
+            ),
+            (
+                "工具类",
+                "self_finder",
+                "找自身坐标",
+                NodeKind::SelfFinder {
+                    address: 0,
+                    offsets: String::new(),
                 },
             ),
             (
@@ -11368,6 +11492,82 @@ mod tests {
     use super::{Editor, parse_color, resolve_value_source, set_f32_field, shift_address_value};
     use crate::model::{Edge, Graph, NodeKind, ValueType};
     use std::collections::HashSet;
+
+    #[test]
+    fn half_locks_switch_exclusively_and_repeat_unlocks() {
+        use super::exclusive_half_state;
+        let mut state = [false; 2];
+        for (half, expected) in [
+            (0, [true, false]),
+            (1, [false, true]),
+            (1, [false, false]),
+            (0, [true, false]),
+            (0, [false, false]),
+        ] {
+            state = exclusive_half_state(state, half);
+            assert_eq!(state, expected);
+            assert!(!state.into_iter().all(|locked| locked));
+        }
+    }
+
+    #[test]
+    fn finder_half_chords_do_not_leak_into_single_float_filters() {
+        use super::{FinderAction, FinderActionKeys};
+        for (modifier, value_key, expected) in [
+            (0, 2, FinderAction::LockUpper),
+            (0, 3, FinderAction::LockLower),
+            (1, 2, FinderAction::RemoveUpper),
+            (1, 3, FinderAction::RemoveLower),
+        ] {
+            let mut keys = FinderActionKeys {
+                down: [false; 4],
+                suppress_divide: false,
+                suppress_multiply: false,
+            };
+            let mut state = [false; 4];
+            state[modifier] = true;
+            assert_eq!(keys.update(state, false), None);
+            state[value_key] = true;
+            assert_eq!(keys.update(state, false), None);
+            state[value_key] = false;
+            assert_eq!(keys.update(state, false), Some(expected));
+            assert_eq!(keys.update([false; 4], false), None);
+        }
+    }
+
+    #[test]
+    fn finder_chord_simultaneous_release_does_not_trigger_value_filters() {
+        use super::FinderActionKeys;
+        for pressed in [
+            [true, true, false, false],
+            [true, false, true, false],
+            [false, true, false, true],
+        ] {
+            let mut keys = FinderActionKeys {
+                down: [false; 4],
+                suppress_divide: false,
+                suppress_multiply: false,
+            };
+            assert_eq!(keys.update(pressed, false), None);
+            assert_eq!(keys.update([false; 4], false), None);
+        }
+    }
+
+    #[test]
+    fn scalar_z_freeze_snapshot_does_not_include_neighboring_xy() {
+        let xyz = [11.0f32, 22.0, 33.0];
+        let address = xyz.as_ptr() as usize + 8;
+        let ranges = super::snapshot_frozen_target_ranges(
+            unsafe { windows::Win32::System::Threading::GetCurrentProcess() },
+            &[address],
+            4,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].address, address);
+        assert_eq!(ranges[0].bytes, 33.0f32.to_le_bytes());
+    }
 
     #[test]
     fn finder_restart_requires_all_four_keys_and_fires_once_until_release() {

@@ -638,6 +638,40 @@ pub struct UnknownFloatScan {
     cancel: std::sync::Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatComparison {
+    Increased,
+    Decreased,
+    Unchanged,
+    Changed,
+}
+
+impl FloatComparison {
+    fn matches(self, before: u32, current: u32) -> bool {
+        match self {
+            Self::Changed => before != current,
+            Self::Unchanged => before == current,
+            Self::Increased | Self::Decreased => {
+                let before = f32::from_bits(before);
+                let current = f32::from_bits(current);
+                before.is_finite()
+                    && current.is_finite()
+                    && if self == Self::Increased {
+                        current > before
+                    } else {
+                        current < before
+                    }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FloatCandidate {
+    pub address: usize,
+    pub value: f32,
+}
+
 impl Drop for UnknownFloatScan {
     fn drop(&mut self) {
         self.snapshot.take();
@@ -852,7 +886,7 @@ fn refresh_sparse_values(
     region: &mut UnknownFloatRegion,
     buffer: &mut [u8],
     cancel: &AtomicBool,
-    retain_changed: Option<bool>,
+    comparison: Option<FloatComparison>,
 ) -> Result<usize, String> {
     let samples = region.sparse_values.as_mut().unwrap();
     let active = region.active.as_mut().unwrap();
@@ -883,7 +917,7 @@ fn refresh_sparse_values(
                     }
                     let offset = byte_offset - relative;
                     let bits = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-                    if retain_changed.is_none_or(|changed| (bits != sample.bits) == changed) {
+                    if comparison.is_none_or(|comparison| comparison.matches(sample.bits, bits)) {
                         samples[kept] = FloatSample {
                             index: sample.index,
                             bits,
@@ -1208,6 +1242,20 @@ impl UnknownFloatScan {
     }
 
     fn update_values(&mut self, retain_changed: Option<bool>) -> Result<usize, String> {
+        self.update_comparison(retain_changed.map(|changed| {
+            if changed {
+                FloatComparison::Changed
+            } else {
+                FloatComparison::Unchanged
+            }
+        }))
+    }
+
+    pub fn filter_comparison(&mut self, comparison: FloatComparison) -> Result<usize, String> {
+        self.update_comparison(Some(comparison))
+    }
+
+    fn update_comparison(&mut self, comparison: Option<FloatComparison>) -> Result<usize, String> {
         if self.is_cancelled() {
             return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
         }
@@ -1238,7 +1286,7 @@ impl UnknownFloatScan {
                     region,
                     &mut current,
                     &self.cancel,
-                    retain_changed,
+                    comparison,
                 )?;
                 cached_bytes += region.sparse_values.as_ref().unwrap().capacity()
                     * std::mem::size_of::<FloatSample>();
@@ -1251,7 +1299,7 @@ impl UnknownFloatScan {
             if !float_mask_range_has_values(active, 0, float_count) {
                 continue;
             }
-            if retain_changed.is_some() {
+            if comparison.is_some() {
                 snapshot
                     .seek(SeekFrom::Start(region.snapshot_offset))
                     .and_then(|_| snapshot.read_exact(&mut before[..region.length]))
@@ -1267,8 +1315,12 @@ impl UnknownFloatScan {
                     visit_active_floats(active, relative / 4, bytes.len() / 4, |index| {
                         let offset = index * 4;
                         let local = offset - relative;
-                        let changed = before[offset..offset + 4] != bytes[local..local + 4];
-                        if retain_changed.is_none_or(|retain| changed == retain) {
+                        let previous =
+                            u32::from_le_bytes(before[offset..offset + 4].try_into().unwrap());
+                        let current =
+                            u32::from_le_bytes(bytes[local..local + 4].try_into().unwrap());
+                        if comparison.is_none_or(|comparison| comparison.matches(previous, current))
+                        {
                             float_mask_set(&mut next_active, index);
                         }
                     });
@@ -1303,14 +1355,54 @@ impl UnknownFloatScan {
         }
         self.candidate_count = active_count;
         if active_count == 0 {
-            return Err(match retain_changed {
-                Some(true) => "转动视角后没有浮点地址发生变化",
-                Some(false) => "停止转动后没有保持不变的浮点地址",
+            return Err(match comparison {
+                Some(FloatComparison::Increased) => "没有数值增加的浮点地址，请重新开始",
+                Some(FloatComparison::Decreased) => "没有数值减少的浮点地址，请重新开始",
+                Some(FloatComparison::Changed) => "没有发生变化的浮点地址，请重新开始",
+                Some(FloatComparison::Unchanged) => "没有保持不变的浮点地址，请重新开始",
                 None => "没有可继续筛选的浮点地址",
             }
             .to_owned());
         }
         Ok(active_count)
+    }
+
+    pub fn active_float_candidates(&mut self) -> Result<Vec<FloatCandidate>, String> {
+        self.refresh_active_snapshot()?;
+        let mut candidates = Vec::new();
+        candidates
+            .try_reserve_exact(self.candidate_count)
+            .map_err(|error| format!("保存浮点候选失败：{error}"))?;
+        let snapshot = self.snapshot.as_mut().ok_or("浮点快照已关闭")?;
+        let mut buffer = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK];
+        for region in &self.regions {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
+            if let Some(samples) = &region.sparse_values {
+                candidates.extend(samples.iter().map(|sample| FloatCandidate {
+                    address: region.base + sample.index as usize * 4,
+                    value: f32::from_bits(sample.bits),
+                }));
+            } else {
+                snapshot
+                    .seek(SeekFrom::Start(region.snapshot_offset))
+                    .and_then(|_| snapshot.read_exact(&mut buffer[..region.length]))
+                    .map_err(|error| format!("读取浮点快照失败：{error}"))?;
+                if let Some(mask) = &region.active {
+                    visit_active_floats(mask, 0, region.length / 4, |index| {
+                        candidates.push(FloatCandidate {
+                            address: region.base + index * 4,
+                            value: f32::from_le_bytes(
+                                buffer[index * 4..index * 4 + 4].try_into().unwrap(),
+                            ),
+                        });
+                    });
+                }
+            }
+        }
+        candidates.sort_unstable_by_key(|candidate| candidate.address);
+        Ok(candidates)
     }
 
     pub fn filter_changed_values(&mut self, sample_ms: u64) -> Result<usize, String> {
@@ -2387,6 +2479,56 @@ mod tests {
                     .map(|index| region.snapshot_offset as usize / 4 + index)
             })
             .collect()
+    }
+
+    #[test]
+    fn self_finder_float_filters_compare_numeric_values_and_refresh_each_round() {
+        use super::FloatComparison;
+        for comparison in [
+            FloatComparison::Increased,
+            FloatComparison::Decreased,
+            FloatComparison::Changed,
+            FloatComparison::Unchanged,
+        ] {
+            let mut values = vec![(-10.0f32).to_bits(); 64];
+            let mut scan = scan_fixture(&values);
+            values[1] = (-9.0f32).to_bits();
+            values[2] = (-11.0f32).to_bits();
+            values[4] = f32::NAN.to_bits();
+            values[5] = f32::INFINITY.to_bits();
+            scan.filter_comparison(comparison).unwrap();
+            let expected = match comparison {
+                FloatComparison::Increased => vec![1],
+                FloatComparison::Decreased => vec![2],
+                FloatComparison::Changed => vec![1, 2, 4, 5],
+                FloatComparison::Unchanged => (0..64)
+                    .filter(|index| ![1, 2, 4, 5].contains(index))
+                    .collect(),
+            };
+            assert_eq!(active_indices(&scan), expected);
+            let exported = scan.active_float_candidates().unwrap();
+            assert_eq!(exported.len(), expected.len());
+            for (candidate, index) in exported.iter().zip(expected) {
+                assert_eq!(candidate.address, values.as_ptr() as usize + index * 4);
+                assert_eq!(candidate.value.to_bits(), values[index]);
+            }
+            if comparison == FloatComparison::Increased {
+                values[1] = (-8.0f32).to_bits();
+                assert_eq!(
+                    scan.filter_comparison(FloatComparison::Increased).unwrap(),
+                    1
+                );
+                assert_eq!(
+                    scan.filter_comparison(FloatComparison::Unchanged).unwrap(),
+                    1
+                );
+                values[1] = (-9.0f32).to_bits();
+                assert_eq!(
+                    scan.filter_comparison(FloatComparison::Decreased).unwrap(),
+                    1
+                );
+            }
+        }
     }
 
     // Keep the old algorithm as a reference for bit-exact results and opt-in timings.
