@@ -33,7 +33,50 @@ enum RuntimeValue {
 
 struct RuntimeCache {
     processes: HashMap<String, (u32, usize)>,
-    modules: HashMap<(u32, String), usize>,
+    modules: HashMap<(u32, String), hack::ModuleInfo>,
+}
+
+impl RuntimeCache {
+    fn module(&mut self, pid: u32, name: &str) -> Result<&hack::ModuleInfo, String> {
+        use std::collections::hash_map::Entry;
+        Ok(match self.modules.entry((pid, name.to_owned())) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                hack::get_module_info(pid, name)
+                    .ok_or_else(|| format!("进程 {pid} 中未找到模块 {name}"))?,
+            ),
+        })
+    }
+
+    fn discard_exited(&mut self) -> bool {
+        let mut changed = false;
+        self.processes.retain(|_, (pid, handle)| {
+            let mut code = 0;
+            let raw = HANDLE(*handle as *mut _);
+            if unsafe { windows::Win32::System::Threading::GetExitCodeProcess(raw, &mut code) }
+                .is_ok()
+                && code == 259
+            {
+                return true;
+            }
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(raw) };
+            self.modules.retain(|(owner, _), _| owner != pid);
+            changed = true;
+            false
+        });
+        changed
+    }
+}
+
+fn reconnect_locators(graph: &Graph) -> bool {
+    graph
+        .nodes
+        .iter()
+        .any(|n| matches!(n.kind, NodeKind::BaseFinder { .. }))
+        && !graph
+            .nodes
+            .iter()
+            .any(|n| matches!(n.kind, NodeKind::WriteMemory { .. }))
 }
 
 impl Drop for RuntimeCache {
@@ -106,6 +149,8 @@ impl RuntimeHandle {
             let mut executed_nodes = HashSet::new();
             let mut node_errors = HashMap::new();
             let mut first_pass = true;
+            let mut reconnect = reconnect_locators(&graph);
+            let mut last_check = std::time::Instant::now();
             let mut final_status = "已停止".to_owned();
             while running_worker.load(Ordering::Acquire) {
                 let mut latest_graph = None;
@@ -114,6 +159,7 @@ impl RuntimeHandle {
                 }
                 if let Some(next_graph) = latest_graph {
                     graph = next_graph;
+                    reconnect = reconnect_locators(&graph);
                     plan = execution_plan(&graph);
                     validation = graph.validate();
                     // 参数滑动只更新图，保留仍在使用的进程句柄与模块缓存。
@@ -148,6 +194,16 @@ impl RuntimeHandle {
                     executed_nodes.clear();
                     node_errors.clear();
                     first_pass = true;
+                }
+                if reconnect && last_check.elapsed() >= Duration::from_millis(500) {
+                    last_check = std::time::Instant::now();
+                    if cache.discard_exited() {
+                        first_pass = true;
+                        prefix_shapes.clear();
+                        prefix_reads.clear();
+                        executed_nodes.clear();
+                        node_errors.clear();
+                    }
                 }
                 let mut evaluator = RuntimeEvaluator {
                     graph: &graph,
@@ -233,6 +289,15 @@ impl RuntimeHandle {
                         }
                     }
                     Err(error) => {
+                        if reconnect {
+                            overlay.set_shapes(Vec::new());
+                            if let Ok(mut reads) = reads_worker.lock()
+                                && !reads.is_empty()
+                            {
+                                reads.clear();
+                                read_revision_worker.fetch_add(1, Ordering::Release);
+                            }
+                        }
                         if plan.has_loop {
                             if let Ok(mut status) = status_worker.lock() {
                                 *status = format!("等待重试：{error}");
@@ -464,6 +529,7 @@ impl RuntimeEvaluator<'_> {
                     | NodeKind::ResultDispatch { .. }
                     | NodeKind::HandleDispatch { .. }
                     | NodeKind::Module { .. }
+                    | NodeKind::BaseFinder { .. }
                     | NodeKind::GameWindow
                     | NodeKind::ReadMemory { .. }
                     | NodeKind::MatrixFinder { .. }
@@ -568,16 +634,21 @@ impl RuntimeEvaluator<'_> {
                 let Some(RuntimeValue::Process { pid, .. }) = self.eval(process_id)? else {
                     return Err(format!("节点 {id} 的进程输入无效"));
                 };
-                let key = (pid, module.clone());
-                let base = if let Some(base) = self.cache.modules.get(&key) {
-                    *base
-                } else {
-                    let base = hack::get_module_base_address(pid, &module)
-                        .ok_or_else(|| format!("进程 {pid} 中未找到模块 {module}"))?;
-                    self.cache.modules.insert(key, base);
-                    base
+                Some(RuntimeValue::Base(self.cache.module(pid, &module)?.base))
+            }
+            NodeKind::BaseFinder { settings } => {
+                let name = self.graph.process_name(id).ok_or("找基址未连接进程")?;
+                let path = settings.applied_path(name)?;
+                let RuntimeValue::Process { pid, handle } = self.process_for_base(id)? else {
+                    return Err("找基址进程输入无效".into());
                 };
-                Some(RuntimeValue::Base(base))
+                let module = self.cache.module(pid, &path.module)?;
+                if path.rva >= module.size {
+                    return Err("模块偏移已超出范围，请重新查找".into());
+                }
+                let address = path.resolve(HANDLE(handle as *mut _), module.base)?;
+                self.reads.insert(id, address.to_le_bytes().to_vec());
+                Some(RuntimeValue::Base(address))
             }
             NodeKind::GameWindow => {
                 let process_id = self.input_source(id, "process")?;
@@ -681,45 +752,13 @@ impl RuntimeEvaluator<'_> {
                 ))
             }
             NodeKind::MatrixFinder { address, offsets } => {
-                if address == 0 {
-                    return Err(format!("节点 {id} 尚未查找相机矩阵"));
-                }
-                let handle_id = self.input_source(id, "handle")?;
-                let Some(RuntimeValue::Process { handle, .. }) = self.eval(handle_id)? else {
-                    return Err(format!("节点 {id} 的句柄输入无效"));
-                };
-                let address = usize::try_from(address).map_err(|_| "矩阵地址超出当前架构范围")?;
-                let offsets = parse_offsets(&offsets)?;
-                let (_, bytes) = hack::read_memory_chain_bytes(
-                    HANDLE(handle as *mut _),
-                    0,
-                    &combine_offsets(address, &offsets),
-                    Some(64),
-                )?;
-                self.reads.insert(id, bytes.clone());
-                Some(RuntimeValue::Bytes(bytes))
+                Some(self.read_finder(id, address, &offsets, 64)?)
             }
             NodeKind::TargetFinder {
                 address, offsets, ..
             }
             | NodeKind::SelfFinder { address, offsets } => {
-                if address == 0 {
-                    return Err(format!("节点 {id} 尚未选择坐标地址"));
-                }
-                let handle_id = self.input_source(id, "handle")?;
-                let Some(RuntimeValue::Process { handle, .. }) = self.eval(handle_id)? else {
-                    return Err(format!("节点 {id} 的句柄输入无效"));
-                };
-                let address = usize::try_from(address).map_err(|_| "坐标地址超出当前架构范围")?;
-                let offsets = parse_offsets(&offsets)?;
-                let (_, bytes) = hack::read_memory_chain_bytes(
-                    HANDLE(handle as *mut _),
-                    0,
-                    &combine_offsets(address, &offsets),
-                    Some(12),
-                )?;
-                self.reads.insert(id, bytes.clone());
-                Some(RuntimeValue::Bytes(bytes))
+                Some(self.read_finder(id, address, &offsets, 12)?)
             }
             NodeKind::WriteMemory {
                 address,
@@ -904,8 +943,35 @@ impl RuntimeEvaluator<'_> {
             .ok_or_else(|| format!("基址节点 {base_node} 的进程输入无效"))
     }
 
+    fn read_finder(
+        &mut self,
+        id: u64,
+        address: u64,
+        offsets: &str,
+        size: usize,
+    ) -> Result<RuntimeValue, String> {
+        let (handle, base) = self.memory_context(id)?;
+        let chain = if self.graph.locator_for(id).is_some() {
+            vec![0]
+        } else {
+            if address == 0 {
+                return Err(format!("节点 {id} 尚未选择地址"));
+            }
+            combine_offsets(
+                usize::try_from(address).map_err(|_| "地址超出范围")?,
+                &parse_offsets(offsets)?,
+            )
+        };
+        let (_, bytes) =
+            hack::read_memory_chain_bytes(HANDLE(handle as *mut _), base, &chain, Some(size))?;
+        self.reads.insert(id, bytes.clone());
+        Ok(RuntimeValue::Bytes(bytes))
+    }
+
     fn memory_context(&mut self, node_id: u64) -> Result<(usize, usize), String> {
-        if let Some(handle_id) = self.incoming(node_id, "handle") {
+        if self.graph.locator_for(node_id).is_none()
+            && let Some(handle_id) = self.incoming(node_id, "handle")
+        {
             return match self.eval(handle_id)? {
                 Some(RuntimeValue::Process { handle, .. }) => Ok((handle, 0)),
                 _ => Err(format!("节点 {node_id} 的句柄输入无效")),
@@ -1696,6 +1762,94 @@ mod tests {
             reads: HashMap::new(),
             executed: HashSet::new(),
             errors: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn saved_locator_follows_new_objects_without_reusing_the_absolute_address() {
+        use crate::model::{BaseFinderSettings, BasePath, Edge};
+        use std::sync::atomic::AtomicUsize;
+        static ROOT: AtomicUsize = AtomicUsize::new(0);
+        let pid = std::process::id();
+        let slot = &ROOT as *const _ as usize;
+        let module = hack::enumerate_modules(pid)
+            .into_iter()
+            .find(|m| (m.base..m.base + m.size).contains(&slot))
+            .unwrap();
+        let path = BasePath {
+            module: module.name,
+            rva: slot - module.base,
+            offsets: vec![4],
+        };
+        let mut graph = Graph::new();
+        let process = graph.add_node(
+            NodeKind::Process {
+                name: "fixture.exe".into(),
+                handle_outputs: 1,
+            },
+            0.,
+            0.,
+        );
+        let locator = graph.add_node(
+            NodeKind::BaseFinder {
+                settings: BaseFinderSettings {
+                    address: 0xdead,
+                    process: "fixture.exe".into(),
+                    paths: vec![path].into(),
+                    applied: Some(0),
+                    ..Default::default()
+                },
+            },
+            0.,
+            0.,
+        );
+        let xyz = graph.add_node(
+            NodeKind::SelfFinder {
+                address: 0xdead,
+                offsets: "0x123".into(),
+            },
+            0.,
+            0.,
+        );
+        for (from, to, port) in [(process, locator, "process"), (locator, xyz, "base")] {
+            graph.edges.push(Edge {
+                from,
+                output: port.into(),
+                to,
+                input: port.into(),
+            });
+        }
+        let graph: Graph = serde_json::from_str(&serde_json::to_string(&graph).unwrap()).unwrap();
+        graph.validate().unwrap();
+        let mut cache = RuntimeCache {
+            processes: HashMap::new(),
+            modules: HashMap::new(),
+        };
+        let objects = [[0., 1., 2., 3.], [0., 4., 5., 6.]];
+        for object in objects.iter().chain(std::iter::once(&[0f32; 4])) {
+            let null = object[1] == 0.;
+            ROOT.store(
+                if null { 0 } else { object.as_ptr() as usize },
+                Ordering::SeqCst,
+            );
+            let mut evaluator = evaluator_for(&graph, &mut cache);
+            evaluator.values.insert(
+                process,
+                RuntimeValue::Process {
+                    pid,
+                    handle: unsafe { windows::Win32::System::Threading::GetCurrentProcess() }.0
+                        as usize,
+                },
+            );
+            let result = evaluator.eval(xyz);
+            if null {
+                assert!(result.is_err());
+            } else {
+                let Some(RuntimeValue::Bytes(bytes)) = result.unwrap() else {
+                    panic!("missing coordinates")
+                };
+                assert_eq!(read_f32_values(&bytes, 3).unwrap(), &object[1..]);
+            }
         }
     }
 

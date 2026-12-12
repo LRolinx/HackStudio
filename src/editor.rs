@@ -9,6 +9,7 @@ use crate::overlay::{OverlayShape, SharedOverlay};
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
 use crate::shell::SIDEBAR_WIDTH;
 use crate::voice;
+mod base_finder;
 mod self_finder;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -108,6 +109,9 @@ enum DragMode {
 enum NodeField {
     ProcessName,
     ModuleName,
+    BaseAddress,
+    BaseDepth,
+    BaseOffset,
     ReadAddress,
     ReadOffsets,
     ReadCount,
@@ -1570,6 +1574,7 @@ pub struct Editor {
     target_job: Option<TargetLookupJob>,
     target_calibration: Option<TargetCalibrationState>,
     self_calibration: Option<SelfCalibrationState>,
+    base_job: Option<base_finder::BaseJob>,
     finder_hotkey_watch: bool,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
@@ -1710,6 +1715,7 @@ impl Editor {
             target_job: None,
             target_calibration: None,
             self_calibration: None,
+            base_job: None,
             finder_hotkey_watch: false,
             process_picker_open: false,
             process_picker_node: None,
@@ -1762,6 +1768,33 @@ impl Editor {
             (NodeKind::Module { module }, NodeField::ModuleName) => {
                 *module = text.trim().to_owned();
                 true
+            }
+            (NodeKind::BaseFinder { settings }, NodeField::BaseOffset) => {
+                if let Some(value @ 0..=0x10000) = parse_u64(&text) {
+                    settings.max_offset = value as u32;
+                    true
+                } else {
+                    false
+                }
+            }
+            (NodeKind::BaseFinder { settings }, NodeField::BaseDepth) => {
+                if let Ok(value @ 1..=6) = text.trim().parse() {
+                    settings.max_depth = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            (NodeKind::BaseFinder { settings }, NodeField::BaseAddress) => {
+                let raw = text.trim();
+                settings.address = u64::from_str_radix(
+                    raw.strip_prefix("0x")
+                        .or_else(|| raw.strip_prefix("0X"))
+                        .unwrap_or(raw),
+                    16,
+                )
+                .unwrap_or(0);
+                settings.address != 0
             }
             (NodeKind::ReadMemory { address, .. }, NodeField::ReadAddress) => {
                 if let Some(value) = parse_u64(&text) {
@@ -1991,6 +2024,15 @@ impl Editor {
         match (&node.kind, field) {
             (NodeKind::Process { name, .. }, NodeField::ProcessName) => name.clone(),
             (NodeKind::Module { module }, NodeField::ModuleName) => module.clone(),
+            (NodeKind::BaseFinder { settings }, NodeField::BaseAddress) => {
+                format!("0x{:X}", settings.address)
+            }
+            (NodeKind::BaseFinder { settings }, NodeField::BaseOffset) => {
+                format!("0x{:X}", settings.max_offset)
+            }
+            (NodeKind::BaseFinder { settings }, NodeField::BaseDepth) => {
+                settings.max_depth.to_string()
+            }
             (NodeKind::ReadMemory { address, .. }, NodeField::ReadAddress) => {
                 format!("0x{address:X}")
             }
@@ -2384,7 +2426,7 @@ impl Editor {
         let mut best_distance = PORT_HIT_RADIUS * PORT_HIT_RADIUS;
         for node in &self.graph.nodes {
             for (index, port) in node.kind.inputs().into_iter().enumerate() {
-                if port.kind != output_kind {
+                if !port.kind.accepts(output_kind) {
                     continue;
                 }
                 let (x, y) = self.port_screen_position(node, index, false);
@@ -4399,6 +4441,9 @@ impl Editor {
                             ),
                     );
             }
+            NodeKind::BaseFinder { settings } => {
+                detail = detail.child(self.base_finder_controls(node.id, settings, cx));
+            }
             NodeKind::Module { module } => {
                 detail = detail
                     .child(self.text_field_row(
@@ -5158,7 +5203,15 @@ impl Editor {
                     .flex_none()
                     .text_size(px(10.0))
                     .text_color(rgb(COLOR_MUTED))
-                    .child("地址"),
+                    .child(if self.graph.locator_for(id).is_some() {
+                        if matches!(field, NodeField::ReadAddress | NodeField::WriteAddress) {
+                            "相对偏移"
+                        } else {
+                            "原地址"
+                        }
+                    } else {
+                        "地址"
+                    }),
             )
             .child(self.address_step_button(id, -1, "◀", cx))
             .child(value_element)
@@ -5812,7 +5865,10 @@ impl Editor {
                 ..
             } => (*address, offsets, *value_type, *count),
             NodeKind::MatrixFinder { address, offsets } => (*address, offsets, ValueType::F32, 16),
-            NodeKind::SelfFinder { address, offsets } => (*address, offsets, ValueType::F32, 3),
+            NodeKind::SelfFinder { address, offsets }
+            | NodeKind::TargetFinder {
+                address, offsets, ..
+            } => (*address, offsets, ValueType::F32, 3),
             _ => {
                 return Err("数据源必须是内存读取或坐标、矩阵查找工具，可经过结果分发".to_owned());
             }
@@ -5821,6 +5877,24 @@ impl Editor {
             return Err(format!(
                 "数据源必须使用 f32，数量至少为 {minimum_f32_count}"
             ));
+        }
+        if let Some(settings) = self.graph.locator_for(source_node) {
+            let name = self
+                .graph
+                .process_name(source_node)
+                .ok_or("找基址未连接进程")?;
+            if crate::hack::find_pid_by_name(name) != Some(pid) {
+                return Err("定位地址与当前工具的进程不一致".into());
+            }
+            let (mut root, mut chain) = settings.applied_path(name)?.read_spec(pid)?;
+            if matches!(node.kind, NodeKind::ReadMemory { .. }) {
+                let tail = chain.last_mut().unwrap_or(&mut root);
+                *tail = tail
+                    .checked_add(usize::try_from(address).map_err(|_| "地址超出范围")?)
+                    .ok_or("地址溢出")?;
+                chain.extend(parse_memory_offsets(offsets)?);
+            }
+            return Ok((root, chain));
         }
         let base = if self.input_node(source_node, "handle").is_some() {
             0
@@ -6009,7 +6083,7 @@ impl Editor {
             .as_ref()
             .and_then(|runtime| runtime.read_bytes(node.id));
         let direct_result = if active && runtime_bytes.is_none() {
-            Some(self.read_matrix_finder_bytes(node))
+            Some(self.read_finder_bytes(node, 16))
         } else {
             None
         };
@@ -6080,7 +6154,7 @@ impl Editor {
             .as_ref()
             .and_then(|runtime| runtime.read_bytes(node.id));
         let direct_result = if active && runtime_bytes.is_none() {
-            Some(self.read_target_finder_bytes(node))
+            Some(self.read_finder_bytes(node, 3))
         } else {
             None
         };
@@ -6148,92 +6222,19 @@ impl Editor {
         view.into_any_element()
     }
 
-    fn read_target_finder_bytes(&self, node: &Node) -> Result<Vec<u8>, String> {
-        let (address, offsets) = match &node.kind {
-            NodeKind::TargetFinder {
-                address, offsets, ..
-            }
-            | NodeKind::SelfFinder { address, offsets } => (address, offsets),
-            _ => return Err("节点不是坐标查找工具".to_owned()),
-        };
-        if *address == 0 {
-            return Err("尚未选择坐标地址".to_owned());
-        }
-        let process_node = self
-            .upstream_process_node(node.id)
-            .ok_or_else(|| "未连接进程句柄".to_owned())?;
-        let Some(NodeKind::Process { name, .. }) =
-            self.graph.node(process_node).map(|node| node.kind.clone())
-        else {
-            return Err("进程输入无效".to_owned());
-        };
+    fn read_finder_bytes(&self, node: &Node, count: u32) -> Result<Vec<u8>, String> {
+        let name = self.graph.process_name(node.id).ok_or("未连接进程句柄")?;
         let pid =
-            crate::hack::find_pid_by_name(&name).ok_or_else(|| format!("未找到进程 {name}"))?;
-        let handle =
-            crate::hack::get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {name}"))?;
-        let address = usize::try_from(*address).map_err(|_| "目标地址超出当前架构范围")?;
-        let offsets = parse_memory_offsets(offsets)?;
-        let mut chain = Vec::with_capacity(offsets.len() + 1);
-        chain.push(address);
+            crate::hack::find_pid_by_name(name).ok_or_else(|| format!("未找到进程 {name}"))?;
+        let (address, offsets) = self.memory_read_spec(node.id, pid, count)?;
+        if address == 0 {
+            return Err("尚未选择地址".into());
+        }
+        let handle = open_owned_process_handle(pid)?;
+        let mut chain = vec![address];
         chain.extend(offsets);
-        let result = crate::hack::read_memory_chain_bytes(
-            windows::Win32::Foundation::HANDLE(handle as *mut _),
-            0,
-            &chain,
-            Some(12),
-        );
-        let _ = unsafe {
-            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-                handle as *mut _,
-            ))
-        };
-        let (_, bytes) = result?;
-        if bytes.len() < 12 {
-            return Err(format!("目标坐标读取不完整：{}/12 字节", bytes.len()));
-        }
-        Ok(bytes)
-    }
-
-    fn read_matrix_finder_bytes(&self, node: &Node) -> Result<Vec<u8>, String> {
-        let NodeKind::MatrixFinder { address, offsets } = &node.kind else {
-            return Err("节点不是相机矩阵查找".to_owned());
-        };
-        if *address == 0 {
-            return Err("尚未设置矩阵地址".to_owned());
-        }
-        let process_node = self
-            .upstream_process_node(node.id)
-            .ok_or_else(|| "未连接进程句柄".to_owned())?;
-        let Some(NodeKind::Process { name, .. }) =
-            self.graph.node(process_node).map(|node| node.kind.clone())
-        else {
-            return Err("进程输入无效".to_owned());
-        };
-        let pid =
-            crate::hack::find_pid_by_name(&name).ok_or_else(|| format!("未找到进程 {name}"))?;
-        let handle =
-            crate::hack::get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {name}"))?;
-        let address = usize::try_from(*address).map_err(|_| "矩阵地址超出当前架构范围")?;
-        let offsets = parse_memory_offsets(offsets)?;
-        let mut chain = Vec::with_capacity(offsets.len() + 1);
-        chain.push(address);
-        chain.extend(offsets);
-        let result = crate::hack::read_memory_chain_bytes(
-            windows::Win32::Foundation::HANDLE(handle as *mut _),
-            0,
-            &chain,
-            Some(64),
-        );
-        let _ = unsafe {
-            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-                handle as *mut _,
-            ))
-        };
-        let (_, bytes) = result?;
-        if bytes.len() < 64 {
-            return Err(format!("矩阵读取不完整：{}/64 字节", bytes.len()));
-        }
-        Ok(bytes)
+        crate::hack::read_memory_chain_bytes(handle.0, 0, &chain, Some(count as usize * 4))
+            .map(|(_, bytes)| bytes)
     }
 
     fn watch_finder_restart_keys(&mut self, cx: &mut Context<Self>) {
@@ -6293,6 +6294,7 @@ impl Editor {
     }
 
     fn stop_finder_sessions(&mut self, cx: &mut Context<Self>) {
+        self.base_job = None;
         if self.self_calibration.is_some() {
             self.stop_self_finder(cx);
         }
@@ -7075,31 +7077,7 @@ impl Editor {
     }
 
     fn upstream_process_node(&self, node_id: u64) -> Option<u64> {
-        let mut pending = vec![node_id];
-        let mut visited = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            if self
-                .graph
-                .node(id)
-                .is_some_and(|node| matches!(node.kind, NodeKind::Process { .. }))
-            {
-                return Some(id);
-            }
-            pending.extend(
-                self.graph
-                    .edges
-                    .iter()
-                    .filter(|edge| {
-                        edge.to == id
-                            && matches!(edge.input.as_str(), "handle" | "process" | "base")
-                    })
-                    .map(|edge| edge.from),
-            );
-        }
-        None
+        self.graph.process_source(node_id)
     }
 
     fn start_target_finder(&mut self, node_id: u64, cx: &mut Context<Self>) {
@@ -9307,6 +9285,14 @@ impl Editor {
             ),
             (
                 "工具类",
+                "base_finder",
+                "找基址",
+                NodeKind::BaseFinder {
+                    settings: Default::default(),
+                },
+            ),
+            (
+                "工具类",
                 "matrix_finder",
                 "相机矩阵查找",
                 NodeKind::MatrixFinder {
@@ -9541,6 +9527,7 @@ impl Editor {
                 .filter(|(category, id, label, _)| {
                     label.to_lowercase().contains(&query)
                         || id.contains(&query)
+                        || (*id == "base_finder" && "找基本地址".contains(&query))
                         || category.contains(&query)
                 })
                 .collect();

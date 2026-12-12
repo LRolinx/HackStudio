@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub const GRAPH_FORMAT_VERSION: u32 = 1;
 pub const NODE_WIDTH: f32 = 260.0;
@@ -39,12 +40,13 @@ pub enum PortKind {
     Process,
     Window,
     Base,
+    Location,
     Value,
 }
 
 impl PortKind {
     pub fn accepts(self, output: Self) -> bool {
-        self == output || (self == Self::Base && output == Self::Process)
+        self == output || (self == Self::Base && matches!(output, Self::Process | Self::Location))
     }
 }
 
@@ -170,6 +172,11 @@ const BASE_OUT: Port = Port {
     label: "模块地址",
     kind: PortKind::Base,
 };
+const LOCATION: Port = Port {
+    name: Cow::Borrowed("base"),
+    label: "定位地址",
+    kind: PortKind::Location,
+};
 const WINDOW_IN: Port = Port {
     name: Cow::Borrowed("window"),
     label: "窗口",
@@ -224,6 +231,55 @@ pub enum TargetFinderMode {
     Trail,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasePath {
+    pub module: String,
+    pub rva: usize,
+    pub offsets: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BaseFinderSettings {
+    pub address: u64,
+    pub max_depth: u8,
+    pub max_offset: u32,
+    pub process: String,
+    pub paths: Arc<Vec<BasePath>>,
+    pub cursor: usize,
+    pub applied: Option<usize>,
+}
+
+impl Default for BaseFinderSettings {
+    fn default() -> Self {
+        Self {
+            address: 0,
+            max_depth: 3,
+            max_offset: 0x400,
+            process: String::new(),
+            paths: Arc::default(),
+            cursor: 0,
+            applied: None,
+        }
+    }
+}
+
+impl BaseFinderSettings {
+    pub fn applied_path(&self, process: &str) -> Result<&BasePath, String> {
+        let path = self
+            .applied
+            .and_then(|index| self.paths.get(index))
+            .ok_or("请先在找基址节点中采用一条路径")?;
+        if !self.process.eq_ignore_ascii_case(process) {
+            return Err(format!(
+                "基址路径来自 {}，当前进程为 {process}",
+                self.process
+            ));
+        }
+        Ok(path)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeKind {
@@ -258,6 +314,10 @@ pub enum NodeKind {
     },
     Module {
         module: String,
+    },
+    BaseFinder {
+        #[serde(flatten)]
+        settings: BaseFinderSettings,
     },
     GameWindow,
     ReadMemory {
@@ -557,6 +617,7 @@ impl NodeKind {
             Self::Process { .. } => "查找进程",
             Self::HandleDispatch { .. } => "句柄分发",
             Self::Module { .. } => "获取模块",
+            Self::BaseFinder { .. } => "找基址",
             Self::GameWindow => "获取游戏窗口",
             Self::ReadMemory { .. } => "读取内存链",
             Self::WorldToScreen { .. } => "世界坐标转屏幕",
@@ -590,6 +651,7 @@ impl NodeKind {
             Self::WorldToScreen { .. } => 0x5BD6C4,
             Self::MatrixFinder { .. } => 0xC084FC,
             Self::SelfFinder { .. } => 0x52D6A3,
+            Self::BaseFinder { .. } => 0x34D4E5,
             Self::TargetFinder { .. } => 0xF6A65D,
             Self::WriteMemory { .. } => 0xE08EB5,
             Self::BoxOverlay { .. } | Self::FillRect { .. } => 0xE8C46A,
@@ -613,16 +675,16 @@ impl NodeKind {
             Self::ResultDispatch { .. } => vec![RESULT_IN],
             Self::Process { .. } => vec![FLOW_IN],
             Self::HandleDispatch { .. } => vec![HANDLE_IN],
-            Self::Module { .. } => vec![FLOW_IN, PROCESS_IN],
+            Self::Module { .. } | Self::BaseFinder { .. } => vec![FLOW_IN, PROCESS_IN],
             Self::GameWindow => vec![FLOW_IN, PROCESS_IN],
             Self::ReadMemory { .. } | Self::WriteMemory { .. } => {
                 vec![FLOW_IN, HANDLE_IN, BASE_IN]
             }
             Self::WorldToScreen { .. } => vec![FLOW_IN, WORLD_IN, MATRIX_IN, WINDOW_IN],
-            Self::MatrixFinder { .. } => vec![FLOW_IN, HANDLE_IN, CAMERA_IN],
-            Self::SelfFinder { .. } => vec![FLOW_IN, HANDLE_IN],
+            Self::MatrixFinder { .. } => vec![FLOW_IN, HANDLE_IN, CAMERA_IN, LOCATION],
+            Self::SelfFinder { .. } => vec![FLOW_IN, HANDLE_IN, LOCATION],
             Self::TargetFinder { .. } => {
-                vec![FLOW_IN, HANDLE_IN, CAMERA_IN, MATRIX_IN]
+                vec![FLOW_IN, HANDLE_IN, CAMERA_IN, MATRIX_IN, LOCATION]
             }
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
@@ -650,6 +712,7 @@ impl NodeKind {
             }
             Self::HandleDispatch { outputs } => generated_handle_outputs(*outputs),
             Self::Module { .. } => vec![FLOW_OUT, BASE_OUT],
+            Self::BaseFinder { .. } => vec![FLOW_OUT, LOCATION],
             Self::GameWindow => vec![FLOW_OUT, WINDOW_OUT],
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WorldToScreen { .. } => vec![FLOW_OUT, VALUE_OUT],
@@ -700,6 +763,10 @@ impl NodeKind {
             } => Some(format!("{} ; {count} ; {value}", value_type.label())),
             Self::Process { name, .. } => Some(name.clone()),
             Self::Module { module } => Some(module.clone()),
+            Self::BaseFinder { settings } => Some(format!(
+                "0x{:X} ; {} ; 0x{:X}",
+                settings.address, settings.max_depth, settings.max_offset
+            )),
             Self::ReadMemory {
                 address,
                 offsets,
@@ -823,6 +890,7 @@ impl NodeKind {
             Self::Process { .. } => "进程名，例如 cstrike_win64.exe",
             Self::HandleDispatch { .. } => "把输入句柄分发到多个输出",
             Self::Module { .. } => "模块名，例如 server.dll",
+            Self::BaseFinder { .. } => "当前地址 ; 最大层数 ; 每层最大偏移",
             Self::GameWindow => "读取进程客户区在桌面上的位置和尺寸",
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
@@ -858,6 +926,9 @@ impl NodeKind {
             Self::Process { name, .. } => name.clone(),
             Self::HandleDispatch { outputs } => format!("句柄分发 · {outputs} 个输出"),
             Self::Module { module } => module.clone(),
+            Self::BaseFinder { settings } => {
+                format!("0x{:X} · {} 条路径", settings.address, settings.paths.len())
+            }
             Self::GameWindow => "游戏客户区".to_owned(),
             Self::ReadMemory {
                 address,
@@ -998,6 +1069,22 @@ impl NodeKind {
             }
             Self::Module { module } => {
                 *module = text.trim().to_owned();
+                true
+            }
+            Self::BaseFinder { settings } => {
+                let Some(parts) = split_property(text, 3) else {
+                    return false;
+                };
+                let (Some(address), Ok(depth @ 1..=6), Some(offset @ 0..=0x10000)) = (
+                    parse_address(parts[0]),
+                    parts[1].trim().parse::<u8>(),
+                    parse_address(parts[2]),
+                ) else {
+                    return false;
+                };
+                settings.address = address;
+                settings.max_depth = depth;
+                settings.max_offset = offset as u32;
                 true
             }
             Self::ReadMemory {
@@ -1596,6 +1683,51 @@ impl Graph {
         true
     }
 
+    pub fn locator_for(&self, id: u64) -> Option<&BaseFinderSettings> {
+        let edge = self
+            .edges
+            .iter()
+            .find(|edge| edge.to == id && edge.input == "base")?;
+        match &self.node(edge.from)?.kind {
+            NodeKind::BaseFinder { settings } => Some(settings),
+            _ => None,
+        }
+    }
+
+    pub fn process_name(&self, id: u64) -> Option<&str> {
+        match &self.node(self.process_source(id)?)?.kind {
+            NodeKind::Process { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+
+    pub fn process_source(&self, mut id: u64) -> Option<u64> {
+        for _ in 0..self.nodes.len() {
+            if matches!(self.node(id)?.kind, NodeKind::Process { .. }) {
+                return Some(id);
+            }
+            id = self
+                .edges
+                .iter()
+                .filter(|e| e.to == id)
+                .filter(|e| matches!(e.input.as_str(), "process" | "handle" | "base"))
+                .max_by_key(|e| match e.input.as_str() {
+                    "base"
+                        if matches!(
+                            self.node(e.from).map(|n| &n.kind),
+                            Some(NodeKind::BaseFinder { .. })
+                        ) =>
+                    {
+                        2
+                    }
+                    "handle" => 1,
+                    _ => 0,
+                })?
+                .from;
+        }
+        None
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut ids = HashSet::with_capacity(self.nodes.len());
         for node in &self.nodes {
@@ -1672,6 +1804,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         NodeKind::WorldToScreen { .. } => 230.0,
         NodeKind::MatrixFinder { .. } => 440.0,
         NodeKind::SelfFinder { .. } => 420.0,
+        NodeKind::BaseFinder { .. } => 432.0,
         NodeKind::TargetFinder { .. } => 420.0,
         NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
@@ -1691,7 +1824,7 @@ pub fn port_color(kind: PortKind) -> u32 {
         PortKind::Flow => 0x4C9AFF,
         PortKind::Process => 0xFF8A3D,
         PortKind::Window => 0x4FD1A5,
-        PortKind::Base => 0x34D4E5,
+        PortKind::Base | PortKind::Location => 0x34D4E5,
         PortKind::Value => 0xA970FF,
     }
 }
@@ -1710,7 +1843,7 @@ mod tests {
                 .iter()
                 .map(|port| port.name.as_ref())
                 .collect::<Vec<_>>(),
-            vec!["flow", "handle"]
+            vec!["flow", "handle", "base"]
         );
         assert_eq!(node.outputs()[0].name.as_ref(), "value");
         let saved = serde_json::to_string(&node).unwrap();
@@ -1761,6 +1894,8 @@ mod tests {
         assert_eq!(read.inputs()[2].kind, PortKind::Base);
         assert_eq!(read.outputs()[1].kind, PortKind::Value);
         assert!(PortKind::Base.accepts(PortKind::Process));
+        assert!(PortKind::Base.accepts(PortKind::Location));
+        assert!(!PortKind::Location.accepts(PortKind::Process));
         assert!(!PortKind::Process.accepts(PortKind::Base));
     }
 

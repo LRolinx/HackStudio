@@ -684,7 +684,22 @@ pub fn build_system_prompt(settings: &AiSettings, graph: &Graph, selected: Optio
 - 只有用户明确要求运行/自动化时才输出 run，否则不要自动运行。\n\
 - 若用户只是提问，commands 可以为空数组。\n\n",
     );
-    let graph_json = serde_json::to_string(graph).unwrap_or_else(|_| "{}".to_owned());
+    // Large candidate lists are local search data. The assistant only needs the applied path.
+    let mut snapshot = graph.clone();
+    for node in &mut snapshot.nodes {
+        if let NodeKind::BaseFinder { settings } = &mut node.kind {
+            settings.paths = std::sync::Arc::new(
+                settings
+                    .applied
+                    .and_then(|i| settings.paths.get(i).cloned())
+                    .into_iter()
+                    .collect(),
+            );
+            settings.applied = (!settings.paths.is_empty()).then_some(0);
+            settings.cursor = 0;
+        }
+    }
+    let graph_json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_owned());
     prompt.push_str("当前流程快照（JSON）：\n");
     prompt.push_str(&graph_json);
     prompt.push('\n');
@@ -710,6 +725,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
 - game_window：获取游戏窗口，无 props。输入 flow、process；输出 next、window。window 包含客户端位置、宽高和桌面尺寸。\n\
 - handle_dispatch：句柄分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
+- base_finder：找基址 {\"address\":\"0x0\",\"max_depth\":3,\"max_offset\":\"0x400\"}。输入 flow、process，输出 next、base。先手动查找并核对采用，切换对局后可用新地址复筛。base 可接坐标或矩阵查找节点的 base，替代原绝对地址和偏移，或接 read_memory 的 base（地址 0，偏移留空）。\n\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
@@ -1242,6 +1258,14 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
         "handle_dispatch" | "句柄分发" => NodeKind::HandleDispatch {
             outputs: prop_u32(props, "outputs", 2).max(1),
         },
+        "base_finder" | "找基址" | "找基本地址" => NodeKind::BaseFinder {
+            settings: crate::model::BaseFinderSettings {
+                address: prop_u64(props, "address", 0),
+                max_depth: prop_u32(props, "max_depth", 3).clamp(1, 6) as u8,
+                max_offset: prop_u64(props, "max_offset", 0x400).min(0x10000) as u32,
+                ..Default::default()
+            },
+        },
         "module" | "模块" | "获取模块" => NodeKind::Module {
             module: prop_string(props, "module", "server.dll"),
         },
@@ -1401,6 +1425,14 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             if props.get("handle_outputs").is_some() {
                 *handle_outputs = prop_u32(props, "handle_outputs", *handle_outputs).clamp(1, 8);
             }
+            Ok(())
+        }
+        NodeKind::BaseFinder { settings } => {
+            settings.address = prop_u64(props, "address", settings.address);
+            settings.max_depth =
+                prop_u32(props, "max_depth", settings.max_depth as u32).clamp(1, 6) as u8;
+            settings.max_offset =
+                prop_u64(props, "max_offset", settings.max_offset as u64).min(0x10000) as u32;
             Ok(())
         }
         NodeKind::Module { module } => {

@@ -368,7 +368,7 @@ pub struct ModuleInfo {
     pub size: usize,
 }
 
-fn enumerate_modules(pid: u32) -> Vec<ModuleInfo> {
+pub(crate) fn enumerate_modules(pid: u32) -> Vec<ModuleInfo> {
     let mut modules = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
@@ -452,7 +452,7 @@ pub fn read_memory(process_handle: HANDLE, address: usize, size: Option<usize>) 
     }
 }
 
-fn resolve_memory_chain_address(
+pub(crate) fn resolve_memory_chain_address(
     process_handle: HANDLE,
     base_address: usize,
     offsets: &[usize],
@@ -721,7 +721,7 @@ fn read_process_into(handle: HANDLE, address: usize, buffer: &mut [u8]) -> bool 
 
 // A region can become partly unreadable after VirtualQueryEx. Recover readable pages
 // rather than discarding an entire megabyte because one page changed protection.
-fn visit_readable_memory(
+pub(crate) fn visit_readable_memory(
     handle: HANDLE,
     address: usize,
     buffer: &mut [u8],
@@ -1627,7 +1627,7 @@ fn candidate_is_better(
         || ((candidate_error - best_error).abs() <= 0.0001 && candidate.score < best.score)
 }
 
-fn readable_protection(protection: u32) -> bool {
+pub(crate) fn readable_protection(protection: u32) -> bool {
     let page_noaccess = PAGE_NOACCESS.0;
     let page_guard = PAGE_GUARD.0;
     if protection & (page_noaccess | page_guard) != 0 {
