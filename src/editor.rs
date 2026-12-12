@@ -27,11 +27,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ADD, VK_SUBTRACT};
+use std::thread::JoinHandle;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ADD, VK_DIVIDE, VK_MULTIPLY, VK_SUBTRACT,
+};
 
 const HEADER_HEIGHT: f32 = 52.0;
 const AI_PANEL_WIDTH: f32 = 344.0;
@@ -410,11 +413,19 @@ fn wait_for_fresh_key_press(virtual_key: i32, cancel: &AtomicBool) -> bool {
 }
 
 fn target_finder_add_down() -> bool {
-    (unsafe { GetAsyncKeyState(VK_ADD as i32) | GetAsyncKeyState(0xBB) }) as u16 & 0x8000 != 0
+    (unsafe { GetAsyncKeyState(VK_ADD as i32) }) as u16 & 0x8000 != 0
 }
 
 fn target_finder_subtract_down() -> bool {
-    (unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) | GetAsyncKeyState(0xBD) }) as u16 & 0x8000 != 0
+    (unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) }) as u16 & 0x8000 != 0
+}
+
+fn target_finder_divide_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_DIVIDE as i32) }) as u16 & 0x8000 != 0
+}
+
+fn target_finder_multiply_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_MULTIPLY as i32) }) as u16 & 0x8000 != 0
 }
 
 fn read_chain_f32_values(
@@ -488,7 +499,7 @@ fn target_finder_count_text(
         "已扫描 {scanned_float_count} 个浮点地址 · 剩余候选地址：{remaining_address_count} 个"
     );
     OverlayShape::OutlinedCenteredText {
-        y: 4.3,
+        y: 6.2,
         size: 15.0,
         text: candidate
             .map(|candidate| format!("{counts} · 当前 0x{:X}", candidate.address))
@@ -497,22 +508,52 @@ fn target_finder_count_text(
     }
 }
 
-fn target_finder_keyboard_help() -> OverlayShape {
-    OverlayShape::OutlinedCenteredText {
-        y: 10.7,
-        size: 13.0,
-        text: "操作：初筛完成后 + 记录、- 撤销；同时按 +/- 围圈搜索；预览 +/- 切换".to_owned(),
-        color: 0xFFF6A65D,
-    }
+fn target_finder_keyboard_help(phase: TargetFinderPhase) -> [OverlayShape; 2] {
+    let (first, second) = match phase {
+        TargetFinderPhase::RecordTrail => (
+            "小键盘：松开 + 记录 · 松开 - 撤销",
+            "按住 / 再松开 * 筛选 / 下一流程 · 按住 * 再松开 / 上一步",
+        ),
+        TargetFinderPhase::BulkFilter => (
+            "小键盘：松 -/+ 切换 · 松 / 锁上半 · 松 * 锁下半",
+            "按住 / 再松 -/+ 移除半区 · /后松* 下一流程 · *后松/ 上一步",
+        ),
+        TargetFinderPhase::Selection => (
+            "小键盘：松 -/+ 切换 · 松 / 锁上半 · 松 * 锁下半",
+            "按住 / 再松 * 完成 · 按住 * 再松 / 返回批量筛选",
+        ),
+    };
+    [
+        OverlayShape::OutlinedCenteredText {
+            y: 12.4,
+            size: 13.0,
+            text: first.to_owned(),
+            color: 0xFFF6A65D,
+        },
+        OverlayShape::OutlinedCenteredText {
+            y: 14.2,
+            size: 13.0,
+            text: second.to_owned(),
+            color: 0xFFF6A65D,
+        },
+    ]
 }
 
-fn target_finder_scan_keyboard_help() -> OverlayShape {
-    OverlayShape::OutlinedCenteredText {
-        y: 10.7,
-        size: 13.0,
-        text: "初筛中请等待；完成后 + 记录、- 撤销；同时按 +/- 围圈搜索".to_owned(),
-        color: 0xFFF6A65D,
-    }
+fn target_finder_scan_keyboard_help() -> [OverlayShape; 2] {
+    [
+        OverlayShape::OutlinedCenteredText {
+            y: 12.4,
+            size: 13.0,
+            text: "初筛中请等待 · 小键盘松开 + 记录 · 松开 - 撤销".to_owned(),
+            color: 0xFFF6A65D,
+        },
+        OverlayShape::OutlinedCenteredText {
+            y: 14.2,
+            size: 13.0,
+            text: "按住 / 再松开 * 筛选 / 下一流程 · 按住 * 再松开 / 上一步".to_owned(),
+            color: 0xFFF6A65D,
+        },
+    ]
 }
 
 fn target_finder_notice_shapes(
@@ -528,12 +569,13 @@ fn target_finder_notice_shapes(
             color: 0xFFFF5C6C,
         },
         target_finder_count_text(scanned_float_count, remaining, None),
-        target_finder_keyboard_help(),
+        target_finder_keyboard_help(TargetFinderPhase::RecordTrail)[0].clone(),
     ]
 }
 
 fn target_world_shapes(
     status: &str,
+    process_file: &str,
     scanned_float_count: usize,
     remaining_address_count: usize,
     player_position: Option<[f32; 3]>,
@@ -551,9 +593,15 @@ fn target_world_shapes(
             text: status.to_owned(),
             color: 0xFFF6A65D,
         },
+        OverlayShape::OutlinedCenteredText {
+            y: 4.3,
+            size: 15.0,
+            text: format!("进程文件：{process_file}"),
+            color: 0xFFF6A65D,
+        },
         target_finder_count_text(scanned_float_count, remaining_address_count, candidate),
         OverlayShape::OutlinedCenteredText {
-            y: 6.5,
+            y: 8.5,
             size: 15.0,
             text: match player_position {
                 Some([x, y, z]) => {
@@ -571,10 +619,16 @@ fn target_world_shapes(
             },
         },
     ];
-    shapes.push(if status.contains("初筛中") {
-        target_finder_scan_keyboard_help()
+    shapes.extend(if status.contains("初筛中") {
+        target_finder_scan_keyboard_help().to_vec()
+    } else if status.contains("批量筛选") {
+        target_finder_keyboard_help(TargetFinderPhase::BulkFilter).to_vec()
+    } else if status.contains("选择流程") {
+        target_finder_keyboard_help(TargetFinderPhase::Selection).to_vec()
+    } else if status.contains("坐标预览") {
+        target_finder_keyboard_help(TargetFinderPhase::Selection).to_vec()
     } else {
-        target_finder_keyboard_help()
+        target_finder_keyboard_help(TargetFinderPhase::RecordTrail).to_vec()
     });
     let matrix = read_chain_f32_values(handle, matrix_address, matrix_offsets, 16)
         .ok()
@@ -706,6 +760,226 @@ struct TargetLookupOutput {
     candidates: Vec<crate::hack::TargetCoordinateCandidate>,
     points: Vec<[f32; 3]>,
     scanned_float_count: usize,
+    scan: Arc<crate::target_scan::TargetCoordinateScan>,
+    search_error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum TargetCandidateHalf {
+    Upper,
+    Lower,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetFinderPhase {
+    RecordTrail,
+    BulkFilter,
+    Selection,
+}
+
+#[derive(Clone)]
+struct FrozenTargetRange {
+    address: usize,
+    bytes: Vec<u8>,
+}
+
+enum TargetFreezeCommand {
+    Add(Vec<usize>),
+    Stop,
+}
+
+struct TargetFreezeWorker {
+    sender: mpsc::Sender<TargetFreezeCommand>,
+    cancel: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl TargetFreezeWorker {
+    fn start(pid: u32, addresses: Vec<usize>) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_error = Arc::clone(&error);
+        let join = std::thread::spawn(move || {
+            let handle = match open_owned_process_handle(pid) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    set_target_freeze_error(&worker_error, error);
+                    return;
+                }
+            };
+            let mut ranges = Vec::<FrozenTargetRange>::new();
+            let mut next_command = Some(TargetFreezeCommand::Add(addresses));
+            loop {
+                if worker_cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let command = match next_command.take() {
+                    Some(command) => Ok(command),
+                    None => receiver.recv_timeout(std::time::Duration::from_millis(50)),
+                };
+                match command {
+                    Ok(TargetFreezeCommand::Add(addresses)) => {
+                        match snapshot_frozen_target_ranges(handle.0, &addresses, &worker_cancel) {
+                            Ok(mut added) => {
+                                preserve_existing_frozen_values(&ranges, &mut added);
+                                ranges.extend(added);
+                                if let Ok(mut error) = worker_error.lock() {
+                                    *error = None;
+                                }
+                            }
+                            Err(error) => set_target_freeze_error(&worker_error, error),
+                        }
+                    }
+                    Ok(TargetFreezeCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if worker_cancel.load(Ordering::Acquire) || ranges.is_empty() {
+                    continue;
+                }
+                for range in &ranges {
+                    for (offset, bytes) in range.bytes.chunks(64 * 1024).enumerate() {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let address = range.address + offset * 64 * 1024;
+                        if let Err(error) =
+                            crate::hack::write_memory_bytes(handle.0, address, bytes)
+                        {
+                            set_target_freeze_error(
+                                &worker_error,
+                                format!("锁定地址 0x{address:X} 写回失败：{error}"),
+                            );
+                            worker_cancel.store(true, Ordering::Release);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            sender,
+            cancel,
+            error,
+            join: Some(join),
+        }
+    }
+
+    fn add(&self, addresses: Vec<usize>) -> Result<(), Vec<usize>> {
+        self.sender
+            .send(TargetFreezeCommand::Add(addresses))
+            .map_err(|error| match error.0 {
+                TargetFreezeCommand::Add(addresses) => addresses,
+                TargetFreezeCommand::Stop => Vec::new(),
+            })
+    }
+}
+
+impl Drop for TargetFreezeWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.sender.send(TargetFreezeCommand::Stop);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn set_target_freeze_error(error: &Mutex<Option<String>>, message: String) {
+    if let Ok(mut error) = error.lock() {
+        *error = Some(message);
+    }
+}
+
+fn read_frozen_target_bytes(
+    handle: windows::Win32::Foundation::HANDLE,
+    address: usize,
+    length: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("目标坐标锁定已停止".to_owned());
+    }
+    match crate::hack::read_memory_chain_bytes(handle, 0, &[address], Some(length)) {
+        Ok((_, bytes)) => Ok(bytes),
+        Err(error) if length > 4 => {
+            let split = (length / 2) & !3;
+            if split == 0 {
+                return Err(format!("读取锁定地址 0x{address:X} 失败：{error}"));
+            }
+            let mut bytes = read_frozen_target_bytes(handle, address, split, cancel)?;
+            bytes.extend(read_frozen_target_bytes(
+                handle,
+                address + split,
+                length - split,
+                cancel,
+            )?);
+            Ok(bytes)
+        }
+        Err(error) => Err(format!("读取锁定地址 0x{address:X} 失败：{error}")),
+    }
+}
+
+fn snapshot_frozen_target_ranges(
+    handle: windows::Win32::Foundation::HANDLE,
+    addresses: &[usize],
+    cancel: &AtomicBool,
+) -> Result<Vec<FrozenTargetRange>, String> {
+    let mut addresses = addresses.to_vec();
+    addresses.sort_unstable();
+    addresses.dedup();
+    let mut spans = Vec::<(usize, usize)>::new();
+    for address in addresses {
+        if cancel.load(Ordering::Acquire) {
+            return Err("目标坐标锁定已停止".to_owned());
+        }
+        let end = address
+            .checked_add(12)
+            .ok_or_else(|| format!("锁定地址 0x{address:X} 超出当前架构范围"))?;
+        match spans.last_mut() {
+            Some((_, previous_end)) if address <= *previous_end => {
+                *previous_end = (*previous_end).max(end);
+            }
+            _ => spans.push((address, end)),
+        }
+    }
+    let mut ranges = Vec::with_capacity(spans.len());
+    for (address, end) in spans {
+        let mut bytes = Vec::with_capacity(end - address);
+        let mut cursor = address;
+        while cursor < end {
+            let length = (end - cursor).min(64 * 1024);
+            bytes.extend(read_frozen_target_bytes(handle, cursor, length, cancel)?);
+            cursor += length;
+        }
+        ranges.push(FrozenTargetRange { address, bytes });
+    }
+    Ok(ranges)
+}
+
+fn preserve_existing_frozen_values(
+    existing: &[FrozenTargetRange],
+    added: &mut [FrozenTargetRange],
+) {
+    for range in added {
+        let range_end = range.address + range.bytes.len();
+        for old in existing {
+            let old_end = old.address + old.bytes.len();
+            let overlap_start = range.address.max(old.address);
+            let overlap_end = range_end.min(old_end);
+            if overlap_start < overlap_end {
+                let range_offset = overlap_start - range.address;
+                let old_offset = overlap_start - old.address;
+                let overlap_length = overlap_end - overlap_start;
+                range.bytes[range_offset..range_offset + overlap_length]
+                    .copy_from_slice(&old.bytes[old_offset..old_offset + overlap_length]);
+            }
+        }
+    }
 }
 
 struct TargetCalibrationState {
@@ -713,9 +987,15 @@ struct TargetCalibrationState {
     camera_node: u64,
     matrix_node: u64,
     pid: u32,
+    process_file: String,
     points: Vec<[f32; 3]>,
     candidates: Vec<crate::hack::TargetCoordinateCandidate>,
     scanned_float_count: usize,
+    scan: Option<Arc<crate::target_scan::TargetCoordinateScan>>,
+    phase: TargetFinderPhase,
+    message: Option<String>,
+    locked_halves: [bool; 2],
+    freeze_worker: Option<TargetFreezeWorker>,
     preview_index: usize,
     preview_ready: bool,
     cancel: Arc<AtomicBool>,
@@ -5473,50 +5753,65 @@ impl Editor {
                             .unwrap_or_default();
                         this.target_job = None;
                         match result {
-                            Ok(output) if !output.candidates.is_empty() => {
+                            Ok(output) => {
                                 let candidate_count = output.candidates.len();
+                                let scanned_float_count = output.scanned_float_count;
+                                let search_error = output.search_error.clone();
+                                let mut start_preview = false;
                                 if let Some(state) = this.target_calibration.as_mut() {
+                                    start_preview = !state.preview_ready;
+                                    drop(state.freeze_worker.take());
                                     state.points = output.points;
                                     state.candidates = output.candidates;
-                                    state.scanned_float_count = output.scanned_float_count;
+                                    state.scanned_float_count = scanned_float_count;
+                                    state.scan = Some(output.scan);
+                                    state.locked_halves = [false; 2];
                                     state.preview_index = 0;
+                                    state.message = search_error.clone();
+                                    state.phase = if search_error.is_some() {
+                                        TargetFinderPhase::RecordTrail
+                                    } else {
+                                        TargetFinderPhase::BulkFilter
+                                    };
                                     state.preview_ready = true;
-                                    if let Some(candidate) = state.candidates.first().cloned() {
-                                        let target = state.target_node;
-                                        let _ = this.apply_target_candidate(target, candidate);
-                                    }
                                 }
-                                this.status = format!(
-                                    "目标坐标查找完成 · 已扫描 {} 个浮点地址 · 剩余候选地址：{} 个 · 按 +/- 切换",
-                                    output.scanned_float_count, candidate_count
-                                );
-                                this.start_target_preview(cx);
-                            }
-                            Ok(_) => {
-                                this.target_calibration = None;
-                                this.status = "目标坐标查找失败：没有候选地址".to_owned();
-                                this.overlay.set_shapes(target_finder_notice_shapes(
-                                    "没有找到目标坐标候选",
-                                    scanned_float_count,
-                                    0,
-                                ));
-                                this.overlay.set_enabled(true);
+                                this.status = if let Some(error) = search_error {
+                                    format!("轨迹围圈筛选失败：{error}")
+                                } else {
+                                    format!(
+                                        "轨迹筛选完成 · 剩余候选地址：{candidate_count} 个 · 按住 / 再松开 * 进入选择"
+                                    )
+                                };
+                                if start_preview {
+                                    this.start_target_preview(cx);
+                                } else {
+                                    this.update_target_preview(cx);
+                                }
                             }
                             Err(error) => {
-                                this.target_calibration = None;
                                 let message = format!("目标坐标查找失败：{error}");
-                                this.status = message.clone();
-                                let remaining = if error.contains("轨迹圈内") {
-                                    0
+                                let can_retry = this
+                                    .target_calibration
+                                    .as_ref()
+                                    .is_some_and(|state| state.scan.is_some());
+                                if can_retry {
+                                    if let Some(state) = this.target_calibration.as_mut() {
+                                        state.phase = TargetFinderPhase::RecordTrail;
+                                        state.message = Some(message.clone());
+                                        state.preview_ready = true;
+                                    }
+                                    this.status = message;
+                                    this.update_target_preview(cx);
                                 } else {
-                                    remaining_address_count
-                                };
-                                this.overlay.set_shapes(target_finder_notice_shapes(
-                                    message,
-                                    scanned_float_count,
-                                    remaining,
-                                ));
-                                this.overlay.set_enabled(true);
+                                    this.target_calibration = None;
+                                    this.status = message.clone();
+                                    this.overlay.set_shapes(target_finder_notice_shapes(
+                                        message,
+                                        scanned_float_count,
+                                        remaining_address_count,
+                                    ));
+                                    this.overlay.set_enabled(true);
+                                }
                             }
                         }
                         cx.notify();
@@ -5536,11 +5831,89 @@ impl Editor {
         self.poll_target_preview_keys(cx);
     }
 
+    fn start_target_polygon_filter(&mut self, cx: &mut Context<Self>) {
+        if self.target_job.is_some() {
+            return;
+        }
+        let Some((scan, points, pid)) = self.target_calibration.as_ref().and_then(|state| {
+            state
+                .scan
+                .as_ref()
+                .map(|scan| (Arc::clone(scan), state.points.clone(), state.pid))
+        }) else {
+            self.show_target_finder_notice("目标地址初筛数据已失效，请重新查找", cx);
+            return;
+        };
+        if let Err(error) = crate::target_scan::validate_trail(&points) {
+            if let Some(state) = self.target_calibration.as_mut() {
+                state.phase = TargetFinderPhase::RecordTrail;
+                state.message = Some(error.clone());
+            }
+            self.status = error;
+            self.update_target_preview(cx);
+            cx.notify();
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let scanned_progress = Arc::new(AtomicUsize::new(scan.scanned_float_count()));
+        let candidate_progress = Arc::new(AtomicUsize::new(scan.candidate_count()));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_scan = Arc::clone(&scan);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let handle = match open_owned_process_handle(pid) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            };
+            let (candidates, search_error) =
+                match worker_scan.search_polygon(handle.0, &points, &worker_cancel) {
+                    Ok(candidates) => (candidates, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = sender.send(Ok(TargetLookupOutput {
+                candidates,
+                points,
+                scanned_float_count: worker_scan.scanned_float_count(),
+                scan: worker_scan,
+                search_error,
+            }));
+        });
+
+        self.target_job = Some(TargetLookupJob {
+            receiver,
+            cancel,
+            scanned_float_count: scanned_progress,
+            candidate_count: candidate_progress,
+        });
+        if let Some(state) = self.target_calibration.as_mut() {
+            state.phase = TargetFinderPhase::RecordTrail;
+            state.message = Some("正在按轨迹围圈筛选候选地址".to_owned());
+        }
+        self.status = "正在按轨迹围圈筛选候选地址".to_owned();
+        self.update_target_preview(cx);
+        self.poll_target_lookup(cx);
+        cx.notify();
+    }
+
     fn select_target_preview(&mut self, next: bool, cx: &mut Context<Self>) {
-        let Some((target_node, candidate, index, count)) = self
+        let Some((target_node, candidate, index, count, phase)) = self
             .target_calibration
             .as_mut()
-            .filter(|state| state.preview_ready && !state.candidates.is_empty())
+            .filter(|state| {
+                state.preview_ready
+                    && matches!(
+                        state.phase,
+                        TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+                    )
+            })
+            .filter(|state| !state.candidates.is_empty())
             .map(|state| {
                 if next {
                     state.preview_index = (state.preview_index + 1) % state.candidates.len();
@@ -5553,12 +5926,15 @@ impl Editor {
                     state.candidates[state.preview_index].clone(),
                     state.preview_index,
                     state.candidates.len(),
+                    state.phase,
                 )
             })
         else {
             return;
         };
-        let _ = self.apply_target_candidate(target_node, candidate.clone());
+        if phase == TargetFinderPhase::Selection {
+            let _ = self.apply_target_candidate(target_node, candidate.clone());
+        }
         self.status = format!(
             "目标候选 {}/{} · 0x{:X} · X {:.2} Y {:.2} Z {:.2}",
             index + 1,
@@ -5568,6 +5944,271 @@ impl Editor {
             candidate.coordinate[1],
             candidate.coordinate[2]
         );
+        self.update_target_preview(cx);
+        cx.notify();
+    }
+
+    fn lock_target_candidate_half(&mut self, half: TargetCandidateHalf, cx: &mut Context<Self>) {
+        let Some((pid, new_addresses, all_locked_addresses, existing_worker)) =
+            self.target_calibration.as_mut().and_then(|state| {
+                if !state.preview_ready
+                    || !matches!(
+                        state.phase,
+                        TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+                    )
+                    || state.candidates.len() < 2
+                {
+                    return None;
+                }
+                let index = match half {
+                    TargetCandidateHalf::Upper => 0,
+                    TargetCandidateHalf::Lower => 1,
+                };
+                if state.locked_halves[index] {
+                    return None;
+                }
+                let split = state.candidates.len().div_ceil(2);
+                let addresses = match half {
+                    TargetCandidateHalf::Upper => &state.candidates[..split],
+                    TargetCandidateHalf::Lower => &state.candidates[split..],
+                }
+                .iter()
+                .map(|candidate| candidate.address)
+                .collect::<Vec<_>>();
+                if addresses.is_empty() {
+                    return None;
+                }
+                state.locked_halves[index] = true;
+                state.message = None;
+                let mut all_locked_addresses = Vec::new();
+                if state.locked_halves[0] {
+                    all_locked_addresses.extend(
+                        state.candidates[..split]
+                            .iter()
+                            .map(|candidate| candidate.address),
+                    );
+                }
+                if state.locked_halves[1] {
+                    all_locked_addresses.extend(
+                        state.candidates[split..]
+                            .iter()
+                            .map(|candidate| candidate.address),
+                    );
+                }
+                Some((
+                    state.pid,
+                    addresses,
+                    all_locked_addresses,
+                    state.freeze_worker.take(),
+                ))
+            })
+        else {
+            return;
+        };
+        let worker = if let Some(worker) = existing_worker {
+            match worker.add(new_addresses) {
+                Ok(()) => worker,
+                Err(_) => {
+                    drop(worker);
+                    TargetFreezeWorker::start(pid, all_locked_addresses)
+                }
+            }
+        } else {
+            TargetFreezeWorker::start(pid, all_locked_addresses)
+        };
+        if let Some(state) = self.target_calibration.as_mut() {
+            state.freeze_worker = Some(worker);
+        }
+        self.status = match half {
+            TargetCandidateHalf::Upper => "正在锁定候选列表上半地址".to_owned(),
+            TargetCandidateHalf::Lower => "正在锁定候选列表下半地址".to_owned(),
+        };
+        self.update_target_preview(cx);
+        cx.notify();
+    }
+
+    fn remove_target_candidate_half(&mut self, half: TargetCandidateHalf, cx: &mut Context<Self>) {
+        let Some((target_node, candidate, remaining, phase)) =
+            self.target_calibration.as_mut().and_then(|state| {
+                if !state.preview_ready
+                    || !matches!(
+                        state.phase,
+                        TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+                    )
+                    || state.candidates.len() < 2
+                {
+                    return None;
+                }
+                let split = state.candidates.len().div_ceil(2);
+                drop(state.freeze_worker.take());
+                state.locked_halves = [false; 2];
+                state.message = None;
+                match half {
+                    TargetCandidateHalf::Upper => {
+                        state.candidates = state.candidates.split_off(split);
+                    }
+                    TargetCandidateHalf::Lower => state.candidates.truncate(split),
+                }
+                state.preview_index = 0;
+                let candidate = (state.phase == TargetFinderPhase::Selection)
+                    .then(|| state.candidates.first().cloned())
+                    .flatten();
+                Some((
+                    state.target_node,
+                    candidate,
+                    state.candidates.len(),
+                    state.phase,
+                ))
+            })
+        else {
+            return;
+        };
+        if phase == TargetFinderPhase::Selection
+            && let Some(candidate) = candidate
+        {
+            let _ = self.apply_target_candidate(target_node, candidate);
+        }
+        self.status = if remaining == 0 {
+            "已解锁所有地址并移除半区 · 当前没有候选地址".to_owned()
+        } else {
+            format!("已解锁所有地址并移除半区 · 剩余 {remaining} 条")
+        };
+        self.update_target_preview(cx);
+        cx.notify();
+    }
+
+    fn edit_target_trail_point(&mut self, add: bool, cx: &mut Context<Self>) {
+        let position = if add {
+            self.target_calibration
+                .as_ref()
+                .map(|state| self.read_camera_position(state.camera_node, state.pid))
+        } else {
+            None
+        };
+        let Some(state) = self.target_calibration.as_mut() else {
+            return;
+        };
+        if add {
+            match position {
+                Some(Ok(position)) => {
+                    state.points.push(position);
+                    state.message = None;
+                    self.status = format!("轨迹记录 · 已记录 {} 点", state.points.len());
+                }
+                Some(Err(error)) => {
+                    state.message = Some(format!("读取自身坐标失败：{error}"));
+                    self.status = state.message.clone().unwrap_or_default();
+                }
+                None => return,
+            }
+        } else if state.points.pop().is_some() {
+            state.message = None;
+            self.status = format!("轨迹记录 · 已记录 {} 点", state.points.len());
+        } else {
+            state.message = Some("轨迹中没有可撤销的坐标点".to_owned());
+            self.status = state.message.clone().unwrap_or_default();
+        }
+        self.update_target_preview(cx);
+        cx.notify();
+    }
+
+    fn advance_target_finder_flow(&mut self, cx: &mut Context<Self>) {
+        let Some(phase) = self.target_calibration.as_ref().map(|state| state.phase) else {
+            return;
+        };
+        match phase {
+            TargetFinderPhase::RecordTrail => self.start_target_polygon_filter(cx),
+            TargetFinderPhase::BulkFilter => {
+                let Some((target_node, candidate, count)) =
+                    self.target_calibration.as_mut().map(|state| {
+                        state.message = None;
+                        state.phase = TargetFinderPhase::Selection;
+                        let candidate = state.candidates.get(state.preview_index).cloned();
+                        (state.target_node, candidate, state.candidates.len())
+                    })
+                else {
+                    return;
+                };
+                if count == 0 {
+                    if let Some(state) = self.target_calibration.as_mut() {
+                        state.phase = TargetFinderPhase::BulkFilter;
+                        state.message =
+                            Some("批量筛选 · 当前没有候选地址，返回轨迹阶段重新围圈".to_owned());
+                    }
+                    self.status = "当前没有候选地址，返回轨迹阶段重新围圈".to_owned();
+                } else if let Some(candidate) = candidate {
+                    if let Err(error) = self.apply_target_candidate(target_node, candidate) {
+                        if let Some(state) = self.target_calibration.as_mut() {
+                            state.message = Some(error.clone());
+                        }
+                        self.status = error;
+                    } else {
+                        self.status = format!("已进入选择流程 · {count} 个候选地址");
+                    }
+                }
+                self.update_target_preview(cx);
+                cx.notify();
+            }
+            TargetFinderPhase::Selection => {
+                let Some((target_node, candidate)) =
+                    self.target_calibration.as_ref().and_then(|state| {
+                        state
+                            .candidates
+                            .get(state.preview_index)
+                            .cloned()
+                            .map(|candidate| (state.target_node, candidate))
+                    })
+                else {
+                    if let Some(state) = self.target_calibration.as_mut() {
+                        state.message = Some("选择流程 · 当前没有候选地址".to_owned());
+                    }
+                    self.status = "当前没有候选地址，返回上一步重新筛选".to_owned();
+                    self.update_target_preview(cx);
+                    cx.notify();
+                    return;
+                };
+                let address = candidate.address;
+                if let Err(error) = self.apply_target_candidate(target_node, candidate) {
+                    self.status = error;
+                    self.update_target_preview(cx);
+                    cx.notify();
+                    return;
+                }
+                if let Some(state) = self.target_calibration.take() {
+                    state.cancel.store(true, Ordering::Release);
+                    drop(state);
+                }
+                self.target_job = None;
+                self.overlay.set_shapes(Vec::new());
+                self.overlay.set_enabled(false);
+                self.status = format!("已确认目标坐标地址 0x{address:X}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn previous_target_finder_flow(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.target_calibration.as_mut() else {
+            return;
+        };
+        match state.phase {
+            TargetFinderPhase::RecordTrail => {
+                state.message = Some("已经是第一流程".to_owned());
+                self.status = "已经是第一流程".to_owned();
+            }
+            TargetFinderPhase::BulkFilter => {
+                drop(state.freeze_worker.take());
+                state.locked_halves = [false; 2];
+                state.phase = TargetFinderPhase::RecordTrail;
+                state.message = None;
+                self.status = format!("轨迹记录 · 已记录 {} 点", state.points.len());
+            }
+            TargetFinderPhase::Selection => {
+                state.phase = TargetFinderPhase::BulkFilter;
+                state.message = None;
+                self.status = format!("已返回批量筛选 · {} 个候选地址", state.candidates.len());
+            }
+        }
         self.update_target_preview(cx);
         cx.notify();
     }
@@ -5587,22 +6228,37 @@ impl Editor {
             camera_node,
             matrix_node,
             pid,
+            process_file,
             scanned_float_count,
             points,
+            phase,
+            message,
             candidate,
             index,
             count,
+            locked_halves,
+            freeze_error,
         )) = self.target_calibration.as_ref().and_then(|state| {
             state.preview_ready.then_some((
                 state.target_node,
                 state.camera_node,
                 state.matrix_node,
                 state.pid,
+                state.process_file.clone(),
                 state.scanned_float_count,
                 state.points.clone(),
-                state.candidates.get(state.preview_index).cloned(),
+                state.phase,
+                state.message.clone(),
+                (state.phase != TargetFinderPhase::RecordTrail)
+                    .then(|| state.candidates.get(state.preview_index).cloned())
+                    .flatten(),
                 state.preview_index,
                 state.candidates.len(),
+                state.locked_halves,
+                state
+                    .freeze_worker
+                    .as_ref()
+                    .and_then(|worker| worker.error.lock().ok()?.clone()),
             ))
         })
         else {
@@ -5670,13 +6326,52 @@ impl Editor {
         {
             saved.coordinate = candidate.coordinate;
         }
-        let status = format!(
-            "目标坐标预览（高度由低到高）· 当前 {}/{} · 按 +/- 切换",
-            index.saturating_add(1),
-            count
-        );
+        let status = match phase {
+            TargetFinderPhase::RecordTrail => {
+                message.unwrap_or_else(|| format!("轨迹记录 · 已记录 {} 点", points.len()))
+            }
+            TargetFinderPhase::BulkFilter => {
+                if let Some(message) = message {
+                    message
+                } else if count == 0 {
+                    "批量筛选 · 当前没有候选地址".to_owned()
+                } else {
+                    let locked = match locked_halves {
+                        [true, false] => " · 已锁定上半",
+                        [false, true] => " · 已锁定下半",
+                        [true, true] => " · 已锁定两半",
+                        [false, false] => "",
+                    };
+                    format!(
+                        "批量筛选 · 当前 {}/{} · Z {:.2}{locked}",
+                        index + 1,
+                        count,
+                        candidate
+                            .as_ref()
+                            .map_or(0.0, |candidate| candidate.coordinate[2]),
+                    )
+                }
+            }
+            TargetFinderPhase::Selection => {
+                if let Some(message) = message {
+                    message
+                } else if count == 0 {
+                    "选择流程 · 当前没有候选地址".to_owned()
+                } else {
+                    format!(
+                        "选择流程 · 当前 {}/{} · Z {:.2}",
+                        index + 1,
+                        count,
+                        candidate
+                            .as_ref()
+                            .map_or(0.0, |candidate| candidate.coordinate[2]),
+                    )
+                }
+            }
+        };
         let mut shapes = target_world_shapes(
             &status,
+            &process_file,
             scanned_float_count,
             count,
             player,
@@ -5689,7 +6384,15 @@ impl Editor {
         );
         if let Some(error) = target_error {
             shapes.push(OverlayShape::OutlinedCenteredText {
-                y: 8.7,
+                y: 10.2,
+                size: 13.0,
+                text: error,
+                color: 0xFFFF5C6C,
+            });
+        }
+        if let Some(error) = freeze_error {
+            shapes.push(OverlayShape::OutlinedCenteredText {
+                y: 11.2,
                 size: 13.0,
                 text: error,
                 color: 0xFFFF5C6C,
@@ -5704,6 +6407,10 @@ impl Editor {
             let executor = cx.background_executor().clone();
             let mut plus_down = target_finder_add_down();
             let mut minus_down = target_finder_subtract_down();
+            let mut divide_down = target_finder_divide_down();
+            let mut multiply_down = target_finder_multiply_down();
+            let mut suppress_divide_release = false;
+            let mut suppress_multiply_release = false;
             loop {
                 executor.timer(std::time::Duration::from_millis(16)).await;
                 let keep_polling = this
@@ -5715,17 +6422,111 @@ impl Editor {
                         if !previewing {
                             return false;
                         }
-                        this.update_target_preview(cx);
                         let plus = target_finder_add_down();
                         let minus = target_finder_subtract_down();
-                        if plus && !minus && !plus_down {
-                            this.select_target_preview(true, cx);
-                        }
-                        if minus && !plus && !minus_down {
-                            this.select_target_preview(false, cx);
+                        let divide = target_finder_divide_down();
+                        let multiply = target_finder_multiply_down();
+                        let plus_released = plus_down && !plus;
+                        let minus_released = minus_down && !minus;
+                        let divide_released = divide_down && !divide;
+                        let multiply_released = multiply_down && !multiply;
+
+                        if this.target_job.is_some() {
+                            if divide_released && suppress_divide_release {
+                                suppress_divide_release = false;
+                            }
+                            if multiply_released && suppress_multiply_release {
+                                suppress_multiply_release = false;
+                            }
+                            this.update_target_preview(cx);
+                        } else {
+                            let phase = this.target_calibration.as_ref().map(|state| state.phase);
+                            let mut handled = false;
+
+                            if divide && multiply_released {
+                                suppress_divide_release = true;
+                                this.advance_target_finder_flow(cx);
+                                handled = true;
+                            } else if multiply && divide_released {
+                                suppress_multiply_release = true;
+                                this.previous_target_finder_flow(cx);
+                                handled = true;
+                            } else if divide && minus_released {
+                                suppress_divide_release = true;
+                                this.remove_target_candidate_half(TargetCandidateHalf::Upper, cx);
+                                handled = true;
+                            } else if divide && plus_released {
+                                suppress_divide_release = true;
+                                this.remove_target_candidate_half(TargetCandidateHalf::Lower, cx);
+                                handled = true;
+                            } else if phase == Some(TargetFinderPhase::RecordTrail)
+                                && !divide
+                                && !multiply
+                                && plus_released
+                            {
+                                this.edit_target_trail_point(true, cx);
+                                handled = true;
+                            } else if phase == Some(TargetFinderPhase::RecordTrail)
+                                && !divide
+                                && !multiply
+                                && minus_released
+                            {
+                                this.edit_target_trail_point(false, cx);
+                                handled = true;
+                            } else if matches!(
+                                phase,
+                                Some(TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection)
+                            ) && !divide
+                                && !multiply
+                                && plus_released
+                            {
+                                this.select_target_preview(true, cx);
+                                handled = true;
+                            } else if matches!(
+                                phase,
+                                Some(TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection)
+                            ) && !divide
+                                && !multiply
+                                && minus_released
+                            {
+                                this.select_target_preview(false, cx);
+                                handled = true;
+                            } else if divide_released {
+                                if suppress_divide_release {
+                                    suppress_divide_release = false;
+                                } else if matches!(
+                                    phase,
+                                    Some(
+                                        TargetFinderPhase::BulkFilter
+                                            | TargetFinderPhase::Selection
+                                    )
+                                ) {
+                                    this.lock_target_candidate_half(TargetCandidateHalf::Upper, cx);
+                                }
+                                handled = true;
+                            } else if multiply_released {
+                                if suppress_multiply_release {
+                                    suppress_multiply_release = false;
+                                } else if matches!(
+                                    phase,
+                                    Some(
+                                        TargetFinderPhase::BulkFilter
+                                            | TargetFinderPhase::Selection
+                                    )
+                                ) {
+                                    this.lock_target_candidate_half(TargetCandidateHalf::Lower, cx);
+                                }
+                                handled = true;
+                            }
+
+                            if !handled {
+                                this.update_target_preview(cx);
+                            }
                         }
                         plus_down = plus;
                         minus_down = minus;
+                        divide_down = divide;
+                        multiply_down = multiply;
                         true
                     })
                     .unwrap_or(false);
@@ -5830,18 +6631,27 @@ impl Editor {
             self.stop_target_finder(cx);
         }
 
-        self.overlay.set_shapes(vec![
+        let mut initial_shapes = vec![
             OverlayShape::OutlinedCenteredText {
                 y: 2.0,
                 size: 16.0,
                 text: format!("准备自身 XYZ ±{radius:.1} 范围初筛"),
                 color: 0xFFF6A65D,
             },
+            OverlayShape::OutlinedCenteredText {
+                y: 4.3,
+                size: 15.0,
+                text: format!("进程文件：{name}"),
+                color: 0xFFF6A65D,
+            },
             target_finder_count_text(0, 0, None),
-            target_finder_scan_keyboard_help(),
-        ]);
+        ];
+        initial_shapes.extend(target_finder_scan_keyboard_help());
+        self.overlay.set_shapes(initial_shapes);
         self.overlay.set_enabled(true);
 
+        let process_file = name.clone();
+        let overlay_process_file = process_file.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let overlay = Arc::clone(&self.overlay);
@@ -5876,6 +6686,7 @@ impl Editor {
                     worker_candidate_progress.store(candidate_count, Ordering::Release);
                     overlay.set_shapes(target_world_shapes(
                         &format!("自身 XYZ ±{radius:.1} 初筛中"),
+                        &overlay_process_file,
                         scanned_count,
                         candidate_count,
                         Some(initial_position),
@@ -5904,9 +6715,11 @@ impl Editor {
             worker_scanned_progress.store(scanned_float_count, Ordering::Release);
             worker_candidate_progress.store(candidate_count, Ordering::Release);
             let mut points = Vec::<[f32; 3]>::new();
-            let record_status = "初筛完成 · 沿目标周围移动并按 + 记录坐标".to_owned();
-            let mut plus_was_down = false;
-            let mut minus_was_down = false;
+            let record_status =
+                "轨迹记录 · 松开 + 记录 · 松开 - 撤销 · 按住 / 再松开 * 筛选".to_owned();
+            let mut plus_was_down = target_finder_add_down();
+            let mut minus_was_down = target_finder_subtract_down();
+            let mut multiply_was_down = target_finder_multiply_down();
             let player = loop {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
@@ -5917,25 +6730,28 @@ impl Editor {
                     .filter(|position| position.iter().all(|value| value.is_finite()));
                 let plus = target_finder_add_down();
                 let minus = target_finder_subtract_down();
+                let divide = target_finder_divide_down();
+                let multiply = target_finder_multiply_down();
+                let plus_released = plus_was_down && !plus;
+                let minus_released = minus_was_down && !minus;
+                let multiply_released = multiply_was_down && !multiply;
                 let mut status = record_status.clone();
-                if plus && minus {
+                if divide && multiply_released {
                     match crate::target_scan::validate_trail(&points) {
                         Ok(()) => break player,
                         Err(error) => status = error,
                     }
-                } else {
-                    if plus
-                        && !plus_was_down
-                        && let Some(player) = player
-                    {
+                } else if !divide && !multiply {
+                    if plus_released && let Some(player) = player {
                         points.push(player);
                     }
-                    if minus && !minus_was_down {
+                    if minus_released {
                         points.pop();
                     }
                 }
                 overlay.set_shapes(target_world_shapes(
                     &status,
+                    &overlay_process_file,
                     scanned_float_count,
                     candidate_count,
                     player,
@@ -5948,11 +6764,14 @@ impl Editor {
                 ));
                 plus_was_down = plus;
                 minus_was_down = minus;
-                std::thread::sleep(std::time::Duration::from_millis(12));
+                multiply_was_down = multiply;
+                std::thread::sleep(std::time::Duration::from_millis(8));
             };
 
+            let scan = Arc::new(scan);
             overlay.set_shapes(target_world_shapes(
                 "正在按轨迹围圈筛选候选地址",
+                &overlay_process_file,
                 scanned_float_count,
                 candidate_count,
                 player,
@@ -5963,19 +6782,17 @@ impl Editor {
                 matrix_spec.0,
                 &matrix_spec.1,
             ));
-            let candidates = match scan.search_polygon(handle.0, &points, &worker_cancel) {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    if !worker_cancel.load(Ordering::Acquire) {
-                        let _ = sender.send(Err(error));
-                    }
-                    return;
-                }
-            };
+            let (candidates, search_error) =
+                match scan.search_polygon(handle.0, &points, &worker_cancel) {
+                    Ok(candidates) => (candidates, None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
             let _ = sender.send(Ok(TargetLookupOutput {
                 candidates,
                 points,
                 scanned_float_count,
+                scan,
+                search_error,
             }));
         });
 
@@ -5990,9 +6807,15 @@ impl Editor {
             camera_node,
             matrix_node,
             pid,
+            process_file,
             points: Vec::new(),
             candidates: Vec::new(),
             scanned_float_count: 0,
+            scan: None,
+            phase: TargetFinderPhase::RecordTrail,
+            message: None,
+            locked_halves: [false; 2],
+            freeze_worker: None,
             preview_index: 0,
             preview_ready: false,
             cancel,
