@@ -71,7 +71,9 @@ impl RuntimeHandle {
         let tracks_reads = graph.nodes.iter().any(|node| {
             matches!(
                 node.kind,
-                NodeKind::ReadMemory { .. } | NodeKind::MatrixFinder { .. }
+                NodeKind::ReadMemory { .. }
+                    | NodeKind::MatrixFinder { .. }
+                    | NodeKind::TargetFinder { .. }
             )
         });
         let running = Arc::new(AtomicBool::new(true));
@@ -422,6 +424,7 @@ impl RuntimeEvaluator<'_> {
                     | NodeKind::GameWindow
                     | NodeKind::ReadMemory { .. }
                     | NodeKind::MatrixFinder { .. }
+                    | NodeKind::TargetFinder { .. }
                     | NodeKind::WorldToScreen { .. }
                     | NodeKind::WriteMemory { .. }
             );
@@ -648,6 +651,27 @@ impl RuntimeEvaluator<'_> {
                     0,
                     &combine_offsets(address, &offsets),
                     Some(64),
+                )?;
+                self.reads.insert(id, bytes.clone());
+                Some(RuntimeValue::Bytes(bytes))
+            }
+            NodeKind::TargetFinder {
+                address, offsets, ..
+            } => {
+                if address == 0 {
+                    return Err(format!("节点 {id} 尚未选择目标坐标地址"));
+                }
+                let handle_id = self.input_source(id, "handle")?;
+                let Some(RuntimeValue::Process { handle, .. }) = self.eval(handle_id)? else {
+                    return Err(format!("节点 {id} 的句柄输入无效"));
+                };
+                let address = usize::try_from(address).map_err(|_| "目标地址超出当前架构范围")?;
+                let offsets = parse_offsets(&offsets)?;
+                let (_, bytes) = hack::read_memory_chain_bytes(
+                    HANDLE(handle as *mut _),
+                    0,
+                    &combine_offsets(address, &offsets),
+                    Some(12),
                 )?;
                 self.reads.insert(id, bytes.clone());
                 Some(RuntimeValue::Bytes(bytes))

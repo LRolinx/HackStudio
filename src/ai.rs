@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use crate::model::{Graph, NODE_WIDTH, NodeKind, ValueType, node_height};
+use crate::model::{Graph, NODE_WIDTH, NodeKind, TargetFinderMode, ValueType, node_height};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -714,6 +714,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\
 - matrix_finder：相机矩阵查找 {\"address\":\"0x0\",\"offsets\":\"\"}。输入 flow、handle、camera；输出 matrix。地址和偏移链可直接编辑，节点底部显示当前 4×4 个 f32，运行时随节点读取刷新。同时按小键盘 -/+ 启动初始单浮点扫描，之后由用户手动按 + 筛选变化值、按 - 筛选未变化值；候选生成不设一万数量限制，用户觉得足够时随时同时按 -/+ 生成矩阵候选。界面提供“停止查找”，可取消扫描、手动筛选、移动等待和四角验证。移动后等坐标稳定，同时按小键盘 +/- 开始四角验证。十字分割线仅覆盖游戏客户区，每个象限不播放倒计时，用户准备好后直接按 + 确认；验证会同时保留横竖两种矩阵投影方向，评分和摄像机误差不提前删除候选。预览显示客户区中心十字线、到投影点的连线和圆圈，并随玩家移动、视角及地址切换实时更新。\n\
+- target_finder：找目标坐标 {\"address\":\"0x0\",\"offsets\":\"\",\"mode\":\"radius\",\"radius\":20}。输入 flow、handle、camera、matrix；输出 value。点击开始后自动执行全量单浮点扫描。radius 模式扫描完成后直接搜索自身水平范围内的连续 XYZ；trail 模式扫描完成后 + 记录自身位置、- 删除上一点，同时 -/+ 按围成的多边形搜索。结果可用小键盘 +/- 预览并写入目标地址。\n\
 - world_to_screen：世界坐标转屏幕 {\"width\":50,\"height\":100}。输入 flow、world、matrix、window；输出 next、value。\
 value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_overlay 的 value。\n\
 - write_memory：写入内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164\",\"value_type\":\"u32\",\"value\":\"100\"}。\
@@ -1263,6 +1264,18 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
             address: prop_u64(props, "address", 0),
             offsets: prop_string(props, "offsets", ""),
         },
+        "target_finder" | "找目标坐标" => NodeKind::TargetFinder {
+            address: prop_u64(props, "address", 0),
+            offsets: prop_string(props, "offsets", ""),
+            mode: match prop_string(props, "mode", "radius")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "trail" | "轨迹围圈" => TargetFinderMode::Trail,
+                _ => TargetFinderMode::Radius,
+            },
+            radius: prop_f32(props, "radius", 20.0).clamp(0.5, 10_000.0),
+        },
         "write_memory" | "write" | "写入内存链" => NodeKind::WriteMemory {
             address: prop_u64(props, "address", 0),
             offsets: prop_string(props, "offsets", "0x0"),
@@ -1439,6 +1452,29 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             }
             if props.get("offsets").is_some() {
                 *offsets = prop_string(props, "offsets", offsets);
+            }
+            Ok(())
+        }
+        NodeKind::TargetFinder {
+            address,
+            offsets,
+            mode,
+            radius,
+        } => {
+            if props.get("address").is_some() {
+                *address = prop_u64(props, "address", *address);
+            }
+            if props.get("offsets").is_some() {
+                *offsets = prop_string(props, "offsets", offsets);
+            }
+            if let Some(next) = props.get("mode").and_then(Value::as_str) {
+                *mode = match next.to_ascii_lowercase().as_str() {
+                    "trail" | "轨迹围圈" => TargetFinderMode::Trail,
+                    _ => TargetFinderMode::Radius,
+                };
+            }
+            if props.get("radius").is_some() {
+                *radius = prop_f32(props, "radius", *radius).clamp(0.5, 10_000.0);
             }
             Ok(())
         }

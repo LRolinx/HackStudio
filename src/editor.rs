@@ -3,7 +3,7 @@ use crate::canvas_core::{self, CanvasViewport, PaintEdge as CorePaintEdge};
 use crate::hack::ProcessIcon;
 use crate::model::{
     Edge, Graph, NODE_DIVIDER_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
-    NodeKind, ValueType, node_height, node_width, port_color,
+    NodeKind, TargetFinderMode, ValueType, node_height, node_width, port_color,
 };
 use crate::overlay::{OverlayShape, SharedOverlay};
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
@@ -109,6 +109,9 @@ enum NodeField {
     ReadCount,
     MatrixAddress,
     MatrixOffsets,
+    TargetAddress,
+    TargetOffsets,
+    TargetRadius,
     ConstantCount,
     ConstantValue,
     WriteAddress,
@@ -404,6 +407,178 @@ fn wait_for_fresh_key_press(virtual_key: i32, cancel: &AtomicBool) -> bool {
     }
 }
 
+fn read_chain_f32_values(
+    handle: windows::Win32::Foundation::HANDLE,
+    address: usize,
+    offsets: &[usize],
+    count: usize,
+) -> Result<Vec<f32>, String> {
+    let mut chain = Vec::with_capacity(offsets.len() + 1);
+    chain.push(address);
+    chain.extend_from_slice(offsets);
+    let (_, bytes) = crate::hack::read_memory_chain_bytes(handle, 0, &chain, Some(count * 4))?;
+    if bytes.len() < count * 4 {
+        return Err("坐标读取不完整".to_owned());
+    }
+    Ok((0..count)
+        .map(|index| {
+            let start = index * 4;
+            f32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ])
+        })
+        .collect())
+}
+
+struct OwnedProcessHandle(windows::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+fn open_owned_process_handle(pid: u32) -> Result<OwnedProcessHandle, String> {
+    crate::hack::get_process_handle(pid)
+        .map(|handle| OwnedProcessHandle(windows::Win32::Foundation::HANDLE(handle as *mut _)))
+        .ok_or_else(|| format!("无法打开进程 {pid}"))
+}
+
+fn target_world_shapes(
+    status: &str,
+    player_position: Option<[f32; 3]>,
+    points: &[[f32; 3]],
+    candidate: Option<&crate::hack::TargetCoordinateCandidate>,
+    pid: u32,
+    handle: windows::Win32::Foundation::HANDLE,
+    matrix_address: usize,
+    matrix_offsets: &[usize],
+) -> Vec<OverlayShape> {
+    let mut shapes = vec![
+        OverlayShape::CenteredText {
+            y: 2.0,
+            size: 16.0,
+            text: status.to_owned(),
+            color: 0xFFF6A65D,
+        },
+        OverlayShape::CenteredText {
+            y: 4.3,
+            size: 14.0,
+            text: match player_position {
+                Some([x, y, z]) => {
+                    format!(
+                        "自身坐标：X {x:.2}  Y {y:.2}  Z {z:.2} · 记录 {} 点",
+                        points.len()
+                    )
+                }
+                None => "自身坐标读取失败".to_owned(),
+            },
+            color: if player_position.is_some() {
+                0xFFF6A65D
+            } else {
+                0xFFFF5C6C
+            },
+        },
+    ];
+    let matrix = read_chain_f32_values(handle, matrix_address, matrix_offsets, 16)
+        .ok()
+        .and_then(|values| <[f32; 16]>::try_from(values).ok());
+    let window = crate::hack::find_winhwnd_by_pid(pid)
+        .and_then(|hwnd| crate::hack::get_window_info(Some(hwnd)))
+        .zip(crate::hack::get_screen_size());
+    let project = |world: [f32; 3]| -> Option<(f32, f32)> {
+        let (matrix, (info, (screen_width, screen_height))) = (matrix.as_ref()?, window.as_ref()?);
+        let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
+        let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
+        let [screen_x, screen_y] =
+            crate::hack::world_to_screen_auto(world, *matrix, width, height)?;
+        Some((
+            (info.rcClient.left as f32 + screen_x) / *screen_width as f32 * 100.0,
+            (info.rcClient.top as f32 + screen_y) / *screen_height as f32 * 100.0,
+        ))
+    };
+    let projected = points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| project(*point).map(|position| (index, position)))
+        .collect::<Vec<_>>();
+    for pair in projected.windows(2) {
+        shapes.push(OverlayShape::Line {
+            x1: pair[0].1.0,
+            y1: pair[0].1.1,
+            x2: pair[1].1.0,
+            y2: pair[1].1.1,
+            thickness: 1.5,
+            color: 0xCCF6A65D,
+        });
+    }
+    if projected.len() >= 3 {
+        let first = projected[0].1;
+        let last = projected[projected.len() - 1].1;
+        shapes.push(OverlayShape::Line {
+            x1: last.0,
+            y1: last.1,
+            x2: first.0,
+            y2: first.1,
+            thickness: 1.5,
+            color: 0x88F6A65D,
+        });
+    }
+    for (index, (x, y)) in projected {
+        shapes.push(OverlayShape::Circle {
+            x,
+            y,
+            radius: 0.55,
+            filled: true,
+            color: 0xFFF6A65D,
+        });
+        shapes.push(OverlayShape::Text {
+            x: (x + 0.8).clamp(0.0, 97.0),
+            y: (y - 1.0).clamp(0.0, 97.0),
+            size: 11.0,
+            text: (index + 1).to_string(),
+            color: 0xFFF6A65D,
+        });
+    }
+    if let Some(candidate) = candidate {
+        if let Some((x, y)) = project(candidate.coordinate)
+            .filter(|(x, y)| (0.0..=100.0).contains(x) && (0.0..=100.0).contains(y))
+        {
+            shapes.push(OverlayShape::Circle {
+                x,
+                y,
+                radius: 0.8,
+                filled: false,
+                color: 0xFF5BD6C4,
+            });
+            shapes.push(OverlayShape::Text {
+                x: (x + 1.0).clamp(0.0, 96.0),
+                y: (y - 1.0).clamp(0.0, 96.0),
+                size: 12.0,
+                text: format!(
+                    "0x{:X}  {:.2},{:.2},{:.2}",
+                    candidate.address,
+                    candidate.coordinate[0],
+                    candidate.coordinate[1],
+                    candidate.coordinate[2]
+                ),
+                color: 0xFF5BD6C4,
+            });
+        } else {
+            shapes.push(OverlayShape::CenteredText {
+                y: 6.8,
+                size: 13.0,
+                text: format!("0x{:X} 不在当前视野内", candidate.address),
+                color: 0xFFFFA94D,
+            });
+        }
+    }
+    shapes
+}
+
 struct MatrixCalibrationState {
     target_node: u64,
     camera_node: u64,
@@ -414,6 +589,28 @@ struct MatrixCalibrationState {
     preview_index: usize,
     preview_ready: bool,
     quad_validation_started: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+struct TargetLookupJob {
+    receiver: Receiver<Result<TargetLookupOutput, String>>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct TargetLookupOutput {
+    candidates: Vec<crate::hack::TargetCoordinateCandidate>,
+    points: Vec<[f32; 3]>,
+}
+
+struct TargetCalibrationState {
+    target_node: u64,
+    camera_node: u64,
+    matrix_node: u64,
+    pid: u32,
+    points: Vec<[f32; 3]>,
+    candidates: Vec<crate::hack::TargetCoordinateCandidate>,
+    preview_index: usize,
+    preview_ready: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -453,6 +650,8 @@ pub struct Editor {
     node_errors: HashMap<u64, String>,
     matrix_job: Option<MatrixLookupJob>,
     matrix_calibration: Option<MatrixCalibrationState>,
+    target_job: Option<TargetLookupJob>,
+    target_calibration: Option<TargetCalibrationState>,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
@@ -588,6 +787,8 @@ impl Editor {
             node_errors: HashMap::new(),
             matrix_job: None,
             matrix_calibration: None,
+            target_job: None,
+            target_calibration: None,
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
@@ -670,6 +871,21 @@ impl Editor {
             (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => {
                 *offsets = text.trim().to_owned();
                 true
+            }
+            (NodeKind::TargetFinder { address, .. }, NodeField::TargetAddress) => {
+                if let Some(value) = parse_u64(&text) {
+                    *address = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            (NodeKind::TargetFinder { offsets, .. }, NodeField::TargetOffsets) => {
+                *offsets = text.trim().to_owned();
+                true
+            }
+            (NodeKind::TargetFinder { radius, .. }, NodeField::TargetRadius) => {
+                set_f32_field(&text, 0.5, 10_000.0, radius)
             }
             (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => {
                 if let Ok(value) = text.trim().parse::<u32>() {
@@ -856,6 +1072,13 @@ impl Editor {
                 format!("0x{address:X}")
             }
             (NodeKind::MatrixFinder { offsets, .. }, NodeField::MatrixOffsets) => offsets.clone(),
+            (NodeKind::TargetFinder { address, .. }, NodeField::TargetAddress) => {
+                format!("0x{address:X}")
+            }
+            (NodeKind::TargetFinder { offsets, .. }, NodeField::TargetOffsets) => offsets.clone(),
+            (NodeKind::TargetFinder { radius, .. }, NodeField::TargetRadius) => {
+                format!("{radius:.1}")
+            }
             (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => count.to_string(),
             (NodeKind::Constant { value, .. }, NodeField::ConstantValue) => value.clone(),
             (NodeKind::WriteMemory { address, .. }, NodeField::WriteAddress) => {
@@ -3362,6 +3585,88 @@ impl Editor {
                     .child(self.matrix_finder_controls(node, cx))
                     .child(self.matrix_finder_result_view(node, active));
             }
+            NodeKind::TargetFinder {
+                address,
+                offsets,
+                mode,
+                radius,
+            } => {
+                let mode_id = node.id;
+                detail = detail
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(5.0 * zoom))
+                            .child(
+                                button(
+                                    format!("target-mode-radius-{}", node.id),
+                                    if *mode == TargetFinderMode::Radius {
+                                        "自身范围 ✓"
+                                    } else {
+                                        "自身范围"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.set_target_finder_mode(
+                                            mode_id,
+                                            TargetFinderMode::Radius,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(
+                                    format!("target-mode-trail-{}", node.id),
+                                    if *mode == TargetFinderMode::Trail {
+                                        "轨迹围圈 ✓"
+                                    } else {
+                                        "轨迹围圈"
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.set_target_finder_mode(
+                                            mode_id,
+                                            TargetFinderMode::Trail,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(self.address_field_row(
+                        node.id,
+                        NodeField::TargetAddress,
+                        &format!("0x{address:X}"),
+                        cx,
+                    ))
+                    .child(self.text_field_row(
+                        node.id,
+                        NodeField::TargetOffsets,
+                        "偏移",
+                        offsets,
+                        cx,
+                    ));
+                if *mode == TargetFinderMode::Radius {
+                    detail = detail.child(self.slider_field_row(
+                        node,
+                        NodeField::TargetRadius,
+                        "范围",
+                        *radius,
+                        0.5,
+                        500.0,
+                        &format!("{radius:.1}"),
+                        cx,
+                    ));
+                }
+                detail = detail
+                    .child(self.target_finder_controls(node, cx))
+                    .child(self.target_finder_result_view(node, active));
+            }
             NodeKind::WriteMemory {
                 address,
                 offsets,
@@ -4562,6 +4867,48 @@ impl Editor {
         Ok([position[0], position[1], position[2]])
     }
 
+    fn memory_read_spec(
+        &self,
+        source_node: u64,
+        pid: u32,
+        minimum_f32_count: u32,
+    ) -> Result<(usize, Vec<usize>), String> {
+        let Some(node) = self.graph.node(source_node) else {
+            return Err("数据源节点不存在".to_owned());
+        };
+        let (address, offsets, value_type, count) = match &node.kind {
+            NodeKind::ReadMemory {
+                address,
+                offsets,
+                value_type,
+                count,
+                ..
+            } => (*address, offsets, *value_type, *count),
+            NodeKind::MatrixFinder { address, offsets } => (*address, offsets, ValueType::F32, 16),
+            _ => return Err("数据源必须是读取内存链或相机矩阵查找".to_owned()),
+        };
+        if value_type != ValueType::F32 || count < minimum_f32_count {
+            return Err(format!(
+                "数据源必须使用 f32，数量至少为 {minimum_f32_count}"
+            ));
+        }
+        let base = if self.input_node(source_node, "handle").is_some() {
+            0
+        } else if let Some(base_node) = self.input_node(source_node, "base") {
+            match self.graph.node(base_node).map(|node| &node.kind) {
+                Some(NodeKind::Module { module }) => {
+                    crate::hack::get_module_base_address(pid, module)
+                        .ok_or_else(|| format!("进程 {pid} 中未找到模块 {module}"))?
+                }
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let address = usize::try_from(address).map_err(|_| "地址超出当前架构范围")?;
+        Ok((base.saturating_add(address), parse_memory_offsets(offsets)?))
+    }
+
     fn matrix_finder_controls(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
         let node_id = node.id;
         let mut controls = div().flex().flex_col().gap(px(5.0)).child(
@@ -4659,6 +5006,94 @@ impl Editor {
             .into_any_element()
     }
 
+    fn set_target_finder_mode(&mut self, id: u64, mode: TargetFinderMode, cx: &mut Context<Self>) {
+        let Some(node) = self.graph.node_mut(id) else {
+            return;
+        };
+        let NodeKind::TargetFinder {
+            mode: current_mode, ..
+        } = &mut node.kind
+        else {
+            return;
+        };
+        *current_mode = mode;
+        self.status = match mode {
+            TargetFinderMode::Radius => "目标坐标查找模式：自身范围",
+            TargetFinderMode::Trail => "目标坐标查找模式：轨迹围圈",
+        }
+        .to_owned();
+        self.sync_runtime_graph();
+        cx.notify();
+    }
+
+    fn target_finder_controls(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
+        let node_id = node.id;
+        let mut controls = div().flex().flex_col().gap(px(5.0)).child(
+            button(
+                format!("target-finder-start-{}", node.id),
+                if self.target_job.is_some() {
+                    "正在查找目标…"
+                } else if self
+                    .target_calibration
+                    .as_ref()
+                    .is_some_and(|state| state.preview_ready)
+                {
+                    "重新查找"
+                } else {
+                    "开始找目标"
+                },
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.start_target_finder(node_id, cx);
+                cx.stop_propagation();
+            })),
+        );
+        if self.target_job.is_some()
+            || self
+                .target_calibration
+                .as_ref()
+                .is_some_and(|state| !state.preview_ready)
+        {
+            controls = controls.child(
+                button(format!("target-finder-stop-{}", node.id), "停止查找").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.stop_target_finder(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        }
+        if self
+            .target_calibration
+            .as_ref()
+            .is_some_and(|state| state.preview_ready)
+        {
+            controls = controls.child(
+                button(format!("target-preview-stop-{}", node.id), "结束目标预览").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.stop_target_finder(cx);
+                        cx.stop_propagation();
+                    }),
+                ),
+            );
+        }
+        controls
+            .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
+                match self.graph.node(node.id).map(|node| &node.kind) {
+                    Some(NodeKind::TargetFinder {
+                        mode: TargetFinderMode::Radius,
+                        ..
+                    }) => "全量浮点扫描后，搜索自身范围内的连续 XYZ",
+                    Some(NodeKind::TargetFinder {
+                        mode: TargetFinderMode::Trail,
+                        ..
+                    }) => "全量扫描后：+记录，-删除上一点，同时-/+搜索圈内坐标",
+                    _ => "",
+                },
+            ))
+            .into_any_element()
+    }
+
     fn matrix_finder_result_view(&self, node: &Node, active: bool) -> AnyElement {
         let runtime_bytes = self
             .runtime
@@ -4730,6 +5165,121 @@ impl Editor {
         view.into_any_element()
     }
 
+    fn target_finder_result_view(&self, node: &Node, active: bool) -> AnyElement {
+        let runtime_bytes = self
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.read_bytes(node.id));
+        let direct_result = if active && runtime_bytes.is_none() {
+            Some(self.read_target_finder_bytes(node))
+        } else {
+            None
+        };
+        let bytes = runtime_bytes.or_else(|| direct_result.clone().and_then(Result::ok));
+        let mut view = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0 * self.zoom))
+            .rounded(px(4.0 * self.zoom))
+            .bg(rgb(COLOR_BG))
+            .px(px(5.0 * self.zoom))
+            .py(px(3.0 * self.zoom))
+            .child(
+                div()
+                    .text_size(px((9.0 * self.zoom).clamp(7.0, 9.0)))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child("目标坐标"),
+            );
+        if let Some(bytes) = bytes.filter(|bytes| bytes.len() >= 12) {
+            let values = (0..3)
+                .map(|index| {
+                    let start = index * 4;
+                    f32::from_le_bytes([
+                        bytes[start],
+                        bytes[start + 1],
+                        bytes[start + 2],
+                        bytes[start + 3],
+                    ])
+                })
+                .collect::<Vec<_>>();
+            view = view.child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
+                    .text_color(rgb(0xD8E1EE))
+                    .child(format!(
+                        "X {:.2}  Y {:.2}  Z {:.2}",
+                        values[0], values[1], values[2]
+                    )),
+            );
+        } else if let Some(Err(error)) = direct_result {
+            view = view.child(
+                div()
+                    .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
+                    .text_color(rgb(COLOR_ERROR))
+                    .child(error),
+            );
+        } else {
+            view = view.child(
+                div()
+                    .text_size(px((8.5 * self.zoom).clamp(7.0, 8.5)))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child(if active {
+                        "尚未选择目标地址"
+                    } else {
+                        "运行或选中节点后显示"
+                    }),
+            );
+        }
+        view.into_any_element()
+    }
+
+    fn read_target_finder_bytes(&self, node: &Node) -> Result<Vec<u8>, String> {
+        let NodeKind::TargetFinder {
+            address, offsets, ..
+        } = &node.kind
+        else {
+            return Err("节点不是找目标坐标".to_owned());
+        };
+        if *address == 0 {
+            return Err("尚未选择目标地址".to_owned());
+        }
+        let process_node = self
+            .upstream_process_node(node.id)
+            .ok_or_else(|| "未连接进程句柄".to_owned())?;
+        let Some(NodeKind::Process { name, .. }) =
+            self.graph.node(process_node).map(|node| node.kind.clone())
+        else {
+            return Err("进程输入无效".to_owned());
+        };
+        let pid =
+            crate::hack::find_pid_by_name(&name).ok_or_else(|| format!("未找到进程 {name}"))?;
+        let handle =
+            crate::hack::get_process_handle(pid).ok_or_else(|| format!("无法打开进程 {name}"))?;
+        let address = usize::try_from(*address).map_err(|_| "目标地址超出当前架构范围")?;
+        let offsets = parse_memory_offsets(offsets)?;
+        let mut chain = Vec::with_capacity(offsets.len() + 1);
+        chain.push(address);
+        chain.extend(offsets);
+        let result = crate::hack::read_memory_chain_bytes(
+            windows::Win32::Foundation::HANDLE(handle as *mut _),
+            0,
+            &chain,
+            Some(12),
+        );
+        let _ = unsafe {
+            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                handle as *mut _,
+            ))
+        };
+        let (_, bytes) = result?;
+        if bytes.len() < 12 {
+            return Err(format!("目标坐标读取不完整：{}/12 字节", bytes.len()));
+        }
+        Ok(bytes)
+    }
+
     fn read_matrix_finder_bytes(&self, node: &Node) -> Result<Vec<u8>, String> {
         let NodeKind::MatrixFinder { address, offsets } = &node.kind else {
             return Err("节点不是相机矩阵查找".to_owned());
@@ -4787,6 +5337,303 @@ impl Editor {
         cx.notify();
     }
 
+    fn stop_target_finder(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.target_job.as_ref() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        if let Some(state) = self.target_calibration.as_ref() {
+            state.cancel.store(true, Ordering::Release);
+        }
+        self.target_job = None;
+        self.target_calibration = None;
+        self.overlay.set_shapes(Vec::new());
+        self.overlay.set_enabled(false);
+        self.status = "目标坐标查找已停止".to_owned();
+        cx.notify();
+    }
+
+    fn apply_target_candidate(
+        &mut self,
+        target_node: u64,
+        candidate: crate::hack::TargetCoordinateCandidate,
+    ) -> Result<(), String> {
+        let Some(node) = self.graph.node_mut(target_node) else {
+            return Err("找目标坐标节点不存在".to_owned());
+        };
+        let NodeKind::TargetFinder {
+            address, offsets, ..
+        } = &mut node.kind
+        else {
+            return Err("目标节点不是找目标坐标".to_owned());
+        };
+        *address = candidate.address as u64;
+        offsets.clear();
+        self.sync_runtime_graph();
+        Ok(())
+    }
+
+    fn poll_target_lookup(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            loop {
+                executor.timer(std::time::Duration::from_millis(150)).await;
+                let keep_polling = this
+                    .update(cx, |this, cx| {
+                        let Some(result) = this.target_job.as_ref().and_then(|job| {
+                            match job.receiver.try_recv() {
+                                Ok(result) => Some(result),
+                                Err(TryRecvError::Empty) => None,
+                                Err(TryRecvError::Disconnected) => {
+                                    Some(Err("目标坐标查找线程异常结束".to_owned()))
+                                }
+                            }
+                        }) else {
+                            return this.target_job.is_some();
+                        };
+                        this.target_job = None;
+                        match result {
+                            Ok(output) if !output.candidates.is_empty() => {
+                                if let Some(state) = this.target_calibration.as_mut() {
+                                    state.points = output.points;
+                                    state.candidates = output.candidates;
+                                    state.preview_index = 0;
+                                    state.preview_ready = true;
+                                    if let Some(candidate) = state.candidates.first().cloned() {
+                                        let target = state.target_node;
+                                        let _ = this.apply_target_candidate(target, candidate);
+                                    }
+                                }
+                                this.status = "目标坐标查找完成，小键盘 +/- 切换候选".to_owned();
+                                this.start_target_preview(cx);
+                            }
+                            Ok(_) => {
+                                this.target_calibration = None;
+                                this.status = "目标坐标查找失败：没有候选地址".to_owned();
+                                this.overlay.set_shapes(vec![OverlayShape::CenteredText {
+                                    y: 2.0,
+                                    size: 16.0,
+                                    text: "没有找到目标坐标候选".to_owned(),
+                                    color: 0xFFFF5C6C,
+                                }]);
+                                this.overlay.set_enabled(true);
+                            }
+                            Err(error) => {
+                                this.target_calibration = None;
+                                this.status = format!("目标坐标查找失败：{error}");
+                                this.overlay.set_shapes(vec![OverlayShape::CenteredText {
+                                    y: 2.0,
+                                    size: 16.0,
+                                    text: "目标坐标查找失败".to_owned(),
+                                    color: 0xFFFF5C6C,
+                                }]);
+                                this.overlay.set_enabled(true);
+                            }
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_target_preview(&mut self, cx: &mut Context<Self>) {
+        self.update_target_preview(cx);
+        self.poll_target_preview_keys(cx);
+    }
+
+    fn select_target_preview(&mut self, next: bool, cx: &mut Context<Self>) {
+        let Some((target_node, candidate, index, count)) = self
+            .target_calibration
+            .as_mut()
+            .filter(|state| state.preview_ready && !state.candidates.is_empty())
+            .map(|state| {
+                if next {
+                    state.preview_index = (state.preview_index + 1) % state.candidates.len();
+                } else {
+                    state.preview_index =
+                        (state.preview_index + state.candidates.len() - 1) % state.candidates.len();
+                }
+                (
+                    state.target_node,
+                    state.candidates[state.preview_index].clone(),
+                    state.preview_index,
+                    state.candidates.len(),
+                )
+            })
+        else {
+            return;
+        };
+        let _ = self.apply_target_candidate(target_node, candidate.clone());
+        self.status = format!(
+            "目标候选 {}/{} · 0x{:X} · X {:.2} Y {:.2} Z {:.2}",
+            index + 1,
+            count,
+            candidate.address,
+            candidate.coordinate[0],
+            candidate.coordinate[1],
+            candidate.coordinate[2]
+        );
+        self.update_target_preview(cx);
+        cx.notify();
+    }
+
+    fn update_target_preview(&mut self, _cx: &mut Context<Self>) {
+        let Some((target_node, camera_node, matrix_node, pid, points, candidate, index, count)) =
+            self.target_calibration.as_ref().and_then(|state| {
+                state.preview_ready.then_some((
+                    state.target_node,
+                    state.camera_node,
+                    state.matrix_node,
+                    state.pid,
+                    state.points.clone(),
+                    state.candidates.get(state.preview_index).cloned(),
+                    state.preview_index,
+                    state.candidates.len(),
+                ))
+            })
+        else {
+            self.overlay.set_shapes(Vec::new());
+            self.overlay.set_enabled(false);
+            return;
+        };
+        let _ = target_node;
+        let handle = match open_owned_process_handle(pid) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.overlay.set_shapes(vec![OverlayShape::CenteredText {
+                    y: 2.0,
+                    size: 16.0,
+                    text: format!("目标坐标预览失败：{error}"),
+                    color: 0xFFFF5C6C,
+                }]);
+                self.overlay.set_enabled(true);
+                return;
+            }
+        };
+        let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.overlay.set_shapes(vec![OverlayShape::CenteredText {
+                    y: 2.0,
+                    size: 16.0,
+                    text: format!("目标坐标预览失败：{error}"),
+                    color: 0xFFFF5C6C,
+                }]);
+                self.overlay.set_enabled(true);
+                return;
+            }
+        };
+        let matrix_spec = match self.memory_read_spec(matrix_node, pid, 16) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.overlay.set_shapes(vec![OverlayShape::CenteredText {
+                    y: 2.0,
+                    size: 16.0,
+                    text: format!("目标坐标预览失败：{error}"),
+                    color: 0xFFFF5C6C,
+                }]);
+                self.overlay.set_enabled(true);
+                return;
+            }
+        };
+        let player = read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
+            .ok()
+            .and_then(|values| <[f32; 3]>::try_from(values).ok());
+        let mut candidate = candidate;
+        let target_error = candidate.as_mut().and_then(|candidate| {
+            let live = read_chain_f32_values(handle.0, candidate.address, &[], 3)
+                .ok()
+                .and_then(|values| <[f32; 3]>::try_from(values).ok())
+                .filter(|coordinate| coordinate.iter().all(|value| value.is_finite()));
+            match live {
+                Some(coordinate) => {
+                    candidate.coordinate = coordinate;
+                    None
+                }
+                None => Some(format!("目标地址 0x{:X} 实时读取失败", candidate.address)),
+            }
+        });
+        if let (Some(candidate), Some(state)) =
+            (candidate.as_ref(), self.target_calibration.as_mut())
+            && let Some(saved) = state.candidates.get_mut(index)
+        {
+            saved.coordinate = candidate.coordinate;
+        }
+        let status = format!(
+            "目标候选 {}/{} · 0x{} · 小键盘 +/- 切换",
+            index.saturating_add(1),
+            count,
+            candidate
+                .as_ref()
+                .map(|candidate| format!("{:X}", candidate.address))
+                .unwrap_or_else(|| "--".to_owned())
+        );
+        let mut shapes = target_world_shapes(
+            &status,
+            player,
+            &points,
+            candidate.as_ref(),
+            pid,
+            handle.0,
+            matrix_spec.0,
+            &matrix_spec.1,
+        );
+        if let Some(error) = target_error {
+            shapes.push(OverlayShape::CenteredText {
+                y: 6.8,
+                size: 13.0,
+                text: error,
+                color: 0xFFFF5C6C,
+            });
+        }
+        self.overlay.set_shapes(shapes);
+        self.overlay.set_enabled(true);
+    }
+
+    fn poll_target_preview_keys(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let mut plus_down = false;
+            let mut minus_down = false;
+            loop {
+                executor.timer(std::time::Duration::from_millis(40)).await;
+                let keep_polling = this
+                    .update(cx, |this, cx| {
+                        let previewing = this
+                            .target_calibration
+                            .as_ref()
+                            .is_some_and(|state| state.preview_ready);
+                        if !previewing {
+                            return false;
+                        }
+                        this.update_target_preview(cx);
+                        let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
+                        let minus =
+                            unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+                        if plus && !plus_down {
+                            this.select_target_preview(true, cx);
+                        }
+                        if minus && !minus_down {
+                            this.select_target_preview(false, cx);
+                        }
+                        plus_down = plus;
+                        minus_down = minus;
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn upstream_process_node(&self, node_id: u64) -> Option<u64> {
         let mut pending = vec![node_id];
         let mut visited = HashSet::new();
@@ -4815,7 +5662,270 @@ impl Editor {
         None
     }
 
+    fn start_target_finder(&mut self, node_id: u64, cx: &mut Context<Self>) {
+        if self.target_job.is_some() {
+            self.status = "目标坐标查找正在进行".to_owned();
+            cx.notify();
+            return;
+        }
+        if self.matrix_job.is_some() || self.matrix_calibration.is_some() {
+            self.status = "请先停止相机矩阵查找".to_owned();
+            cx.notify();
+            return;
+        }
+        let Some((mode, radius)) = self.graph.node(node_id).and_then(|node| match node.kind {
+            NodeKind::TargetFinder { mode, radius, .. } => Some((mode, radius)),
+            _ => None,
+        }) else {
+            self.status = "找目标坐标节点不存在".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(process_node) = self.upstream_process_node(node_id) else {
+            self.status = "请先把进程句柄连接到找目标坐标节点".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(NodeKind::Process { name, .. }) =
+            self.graph.node(process_node).map(|node| node.kind.clone())
+        else {
+            self.status = "进程句柄输入无效".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(pid) = crate::hack::find_pid_by_name(&name) else {
+            self.status = format!("未找到进程 {name}");
+            cx.notify();
+            return;
+        };
+        let Some(camera_node) = self.input_node(node_id, "camera") else {
+            self.status = "请连接自身坐标读取节点".to_owned();
+            cx.notify();
+            return;
+        };
+        let Some(matrix_node) = self.input_node(node_id, "matrix") else {
+            self.status = "请连接相机矩阵查找节点".to_owned();
+            cx.notify();
+            return;
+        };
+        let initial_position = match self.read_camera_position(camera_node, pid) {
+            Ok(position) => position,
+            Err(error) => {
+                self.status = format!("读取自身坐标失败：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.status = format!("自身坐标输入无效：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        let matrix_spec = match self.memory_read_spec(matrix_node, pid, 16) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.status = format!("相机矩阵输入无效：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        if self.target_calibration.is_some() {
+            self.stop_target_finder(cx);
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let overlay = Arc::clone(&self.overlay);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let handle = match open_owned_process_handle(pid) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            };
+            let speech_cancel = Arc::clone(&worker_cancel);
+            std::thread::spawn(move || {
+                if !speech_cancel.load(Ordering::Acquire) {
+                    voice::announce_blocking("开始找目标坐标，正在扫描全部单浮点地址，请稍候");
+                }
+            });
+            let mut scan = match crate::hack::UnknownFloatScan::scan(
+                pid,
+                Arc::clone(&worker_cancel),
+                |count| {
+                    overlay.set_shapes(vec![
+                        OverlayShape::CenteredText {
+                            y: 2.0,
+                            size: 16.0,
+                            text: format!("全部单浮点扫描中：{count}"),
+                            color: 0xFFF6A65D,
+                        },
+                        OverlayShape::CenteredText {
+                            y: 4.3,
+                            size: 14.0,
+                            text: format!(
+                                "自身坐标：X {:.2}  Y {:.2}  Z {:.2}",
+                                initial_position[0], initial_position[1], initial_position[2]
+                            ),
+                            color: 0xFFF6A65D,
+                        },
+                    ]);
+                },
+            ) {
+                Ok(scan) => scan,
+                Err(error) => {
+                    if !worker_cancel.load(Ordering::Acquire) {
+                        let _ = sender.send(Err(error));
+                    }
+                    return;
+                }
+            };
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let scanned_float_count = scan.candidate_count();
+
+            let (points, region, status) = match mode {
+                TargetFinderMode::Radius => {
+                    let region = crate::hack::TargetCoordinateRegion::Radius {
+                        center: [initial_position[0], initial_position[1]],
+                        radius,
+                    };
+                    (
+                        vec![initial_position],
+                        region,
+                        "正在搜索自身范围内的目标坐标",
+                    )
+                }
+                TargetFinderMode::Trail => {
+                    let mut points = Vec::<[f32; 3]>::new();
+                    let record_status = format!(
+                        "扫描完成 · {scanned_float_count} 个浮点地址 · +记录 · -删除上一点 · 同时-/+搜索"
+                    );
+                    let mut plus_was_down =
+                        unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
+                    let mut minus_was_down =
+                        unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+                    loop {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let player =
+                            read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
+                                .ok()
+                                .and_then(|values| <[f32; 3]>::try_from(values).ok());
+                        let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
+                        let minus =
+                            unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+                        if plus && minus {
+                            if points.len() >= 3 {
+                                let polygon =
+                                    points.iter().map(|point| [point[0], point[1]]).collect();
+                                break (
+                                    points,
+                                    crate::hack::TargetCoordinateRegion::Polygon {
+                                        points: polygon,
+                                    },
+                                    "正在按轨迹围圈搜索目标坐标",
+                                );
+                            }
+                            overlay.set_shapes(target_world_shapes(
+                                "至少记录 3 个点后才能搜索",
+                                player,
+                                &points,
+                                None,
+                                pid,
+                                handle.0,
+                                matrix_spec.0,
+                                &matrix_spec.1,
+                            ));
+                        } else {
+                            if plus
+                                && !plus_was_down
+                                && let Some(player) = player
+                                && points.len() < 128
+                            {
+                                points.push(player);
+                            }
+                            if minus && !minus_was_down {
+                                points.pop();
+                            }
+                            overlay.set_shapes(target_world_shapes(
+                                &record_status,
+                                player,
+                                &points,
+                                None,
+                                pid,
+                                handle.0,
+                                matrix_spec.0,
+                                &matrix_spec.1,
+                            ));
+                        }
+                        plus_was_down = plus;
+                        minus_was_down = minus;
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                    }
+                }
+            };
+
+            let status = if matches!(mode, TargetFinderMode::Radius) {
+                format!("扫描完成 · {scanned_float_count} 个浮点地址 · {status}")
+            } else {
+                status.to_owned()
+            };
+            overlay.set_shapes(target_world_shapes(
+                &status,
+                Some(initial_position),
+                &points,
+                None,
+                pid,
+                handle.0,
+                matrix_spec.0,
+                &matrix_spec.1,
+            ));
+            let candidates = match scan.search_target_coordinates(&region) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    if !worker_cancel.load(Ordering::Acquire) {
+                        let _ = sender.send(Err(error));
+                    }
+                    return;
+                }
+            };
+            let _ = sender.send(Ok(TargetLookupOutput { candidates, points }));
+        });
+
+        self.target_job = Some(TargetLookupJob {
+            receiver,
+            cancel: Arc::clone(&cancel),
+        });
+        self.target_calibration = Some(TargetCalibrationState {
+            target_node: node_id,
+            camera_node,
+            matrix_node,
+            pid,
+            points: Vec::new(),
+            candidates: Vec::new(),
+            preview_index: 0,
+            preview_ready: false,
+            cancel,
+        });
+        self.status = "目标坐标查找已启动：正在执行全量单浮点扫描".to_owned();
+        self.poll_target_lookup(cx);
+        cx.notify();
+    }
+
     fn start_matrix_lookup(&mut self, finder_node: u64, cx: &mut Context<Self>) {
+        if self.target_job.is_some() || self.target_calibration.is_some() {
+            self.status = "请先停止找目标坐标工具".to_owned();
+            cx.notify();
+            return;
+        }
         if self.matrix_job.is_some() {
             self.status = "矩阵扫描正在进行".to_owned();
             cx.notify();
@@ -6581,6 +7691,17 @@ impl Editor {
                 NodeKind::MatrixFinder {
                     address: 0,
                     offsets: String::new(),
+                },
+            ),
+            (
+                "工具类",
+                "target_finder",
+                "找目标坐标",
+                NodeKind::TargetFinder {
+                    address: 0,
+                    offsets: String::new(),
+                    mode: TargetFinderMode::Radius,
+                    radius: 20.0,
                 },
             ),
             (

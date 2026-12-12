@@ -216,6 +216,14 @@ const MATRIX_OUT: Port = Port {
     kind: PortKind::Value,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetFinderMode {
+    #[default]
+    Radius,
+    Trail,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeKind {
@@ -267,6 +275,13 @@ pub enum NodeKind {
     MatrixFinder {
         address: u64,
         offsets: String,
+    },
+    TargetFinder {
+        address: u64,
+        offsets: String,
+        #[serde(default)]
+        mode: TargetFinderMode,
+        radius: f32,
     },
     WriteMemory {
         address: u64,
@@ -536,6 +551,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => "读取内存链",
             Self::WorldToScreen { .. } => "世界坐标转屏幕",
             Self::MatrixFinder { .. } => "相机矩阵查找",
+            Self::TargetFinder { .. } => "找目标坐标",
             Self::WriteMemory { .. } => "写入内存链",
             Self::BoxOverlay { .. } => "绘制方框",
             Self::Crosshair { .. } => "绘制准星",
@@ -562,6 +578,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => 0x34D4E5,
             Self::WorldToScreen { .. } => 0x5BD6C4,
             Self::MatrixFinder { .. } => 0xC084FC,
+            Self::TargetFinder { .. } => 0xF6A65D,
             Self::WriteMemory { .. } => 0xE08EB5,
             Self::BoxOverlay { .. } | Self::FillRect { .. } => 0xE8C46A,
             Self::Crosshair { .. } => 0xE8D06A,
@@ -591,6 +608,9 @@ impl NodeKind {
             }
             Self::WorldToScreen { .. } => vec![FLOW_IN, WORLD_IN, MATRIX_IN, WINDOW_IN],
             Self::MatrixFinder { .. } => vec![FLOW_IN, HANDLE_IN, CAMERA_IN],
+            Self::TargetFinder { .. } => {
+                vec![FLOW_IN, HANDLE_IN, CAMERA_IN, MATRIX_IN]
+            }
             Self::BoxOverlay { .. } => vec![FLOW_IN, VALUE_IN],
             Self::Crosshair { .. } => vec![FLOW_IN],
             Self::FillRect { .. }
@@ -621,6 +641,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::WorldToScreen { .. } => vec![FLOW_OUT, VALUE_OUT],
             Self::MatrixFinder { .. } => vec![MATRIX_OUT],
+            Self::TargetFinder { .. } => vec![VALUE_OUT],
             Self::WriteMemory { .. } => vec![FLOW_OUT],
             Self::BoxOverlay { .. }
             | Self::Crosshair { .. }
@@ -677,6 +698,18 @@ impl NodeKind {
             )),
             Self::WorldToScreen { width, height } => Some(format!("{width:.0}, {height:.0}")),
             Self::MatrixFinder { address, offsets } => Some(format!("0x{address:X} ; {offsets}")),
+            Self::TargetFinder {
+                address,
+                offsets,
+                mode,
+                radius,
+            } => Some(format!(
+                "0x{address:X} ; {offsets} ; {} ; {radius:.1}",
+                match mode {
+                    TargetFinderMode::Radius => "radius",
+                    TargetFinderMode::Trail => "trail",
+                }
+            )),
             Self::WriteMemory {
                 address,
                 offsets,
@@ -778,6 +811,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
             Self::MatrixFinder { .. } => "可编辑的矩阵地址、偏移链和读取结果",
+            Self::TargetFinder { .. } => "自身范围或轨迹围圈搜索目标 XYZ",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
             Self::Crosshair { .. } => "尺寸, 颜色",
@@ -826,6 +860,18 @@ impl NodeKind {
                     format!("0x{address:X} [{offsets}]")
                 }
             }
+            Self::TargetFinder {
+                address,
+                offsets,
+                mode,
+                radius,
+            } => format!(
+                "{} · {radius:.1} · 0x{address:X} [{offsets}]",
+                match mode {
+                    TargetFinderMode::Radius => "自身范围",
+                    TargetFinderMode::Trail => "轨迹围圈",
+                }
+            ),
             Self::WriteMemory {
                 address,
                 offsets,
@@ -988,6 +1034,31 @@ impl NodeKind {
                 };
                 *address = next_address;
                 *offsets = parts[1].to_owned();
+                true
+            }
+            Self::TargetFinder {
+                address,
+                offsets,
+                mode,
+                radius,
+            } => {
+                let parts = text.split(';').map(str::trim).collect::<Vec<_>>();
+                if parts.len() != 4 {
+                    return false;
+                }
+                let Some(next_address) = parse_address(parts[0]) else {
+                    return false;
+                };
+                let Ok(next_radius) = parts[3].parse::<f32>() else {
+                    return false;
+                };
+                *address = next_address;
+                *offsets = parts[1].to_owned();
+                *mode = match parts[2] {
+                    "trail" => TargetFinderMode::Trail,
+                    _ => TargetFinderMode::Radius,
+                };
+                *radius = next_radius.clamp(0.5, 10_000.0);
                 true
             }
             Self::WriteMemory {
@@ -1570,6 +1641,7 @@ fn node_base_height(kind: &NodeKind) -> f32 {
         }
         NodeKind::WorldToScreen { .. } => 230.0,
         NodeKind::MatrixFinder { .. } => 440.0,
+        NodeKind::TargetFinder { .. } => 420.0,
         NodeKind::WriteMemory { .. } => 280.0,
         NodeKind::BoxOverlay { .. } => 300.0,
         NodeKind::Crosshair { .. } => 230.0,
@@ -1643,6 +1715,17 @@ mod tests {
         assert_eq!(finder.inputs()[1].kind, PortKind::Process);
         assert_eq!(finder.inputs()[2].name, "camera");
         assert_eq!(finder.outputs()[0].name, "matrix");
+
+        let target = NodeKind::TargetFinder {
+            address: 0,
+            offsets: String::new(),
+            mode: TargetFinderMode::Trail,
+            radius: 20.0,
+        };
+        assert_eq!(target.inputs()[1].kind, PortKind::Process);
+        assert_eq!(target.inputs()[2].name, "camera");
+        assert_eq!(target.inputs()[3].name, "matrix");
+        assert_eq!(target.outputs()[0].name, "value");
     }
 
     #[test]

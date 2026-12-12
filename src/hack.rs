@@ -591,6 +591,19 @@ pub enum ScreenQuadrant {
     LeftBottom,
 }
 
+#[derive(Clone, Debug)]
+pub struct TargetCoordinateCandidate {
+    pub address: usize,
+    pub coordinate: [f32; 3],
+    pub distance: f32,
+}
+
+#[derive(Clone, Debug)]
+pub enum TargetCoordinateRegion {
+    Radius { center: [f32; 2], radius: f32 },
+    Polygon { points: Vec<[f32; 2]> },
+}
+
 const MATRIX_BYTES: usize = std::mem::size_of::<f32>() * 16;
 pub const MATRIX_LOOKUP_CANCELLED: &str = "矩阵查找已停止";
 const MATRIX_SCAN_CHUNK: usize = 64 * 1024;
@@ -710,6 +723,27 @@ fn float_mask_range_has_values(mask: &[u64], start: usize, count: usize) -> bool
 
 fn float_mask_count(mask: &[u64]) -> usize {
     mask.iter().map(|word| word.count_ones() as usize).sum()
+}
+
+fn point_in_polygon(point: [f32; 2], polygon: &[[f32; 2]]) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = polygon[polygon.len() - 1];
+    for &current in polygon {
+        let crosses_y = (current[1] > point[1]) != (previous[1] > point[1]);
+        if crosses_y {
+            let intersection_x = (previous[0] - current[0]) * (point[1] - current[1])
+                / (previous[1] - current[1])
+                + current[0];
+            if point[0] < intersection_x {
+                inside = !inside;
+            }
+        }
+        previous = current;
+    }
+    inside
 }
 
 impl UnknownFloatScan {
@@ -844,6 +878,119 @@ impl UnknownFloatScan {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn search_target_coordinates(
+        &mut self,
+        region: &TargetCoordinateRegion,
+    ) -> Result<Vec<TargetCoordinateCandidate>, String> {
+        const TARGET_CANDIDATE_LIMIT: usize = 20_000;
+        if self.is_cancelled() {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
+        let centroid = match region {
+            TargetCoordinateRegion::Radius { center, .. } => *center,
+            TargetCoordinateRegion::Polygon { points } if points.len() >= 3 => {
+                let count = points.len() as f32;
+                [
+                    points.iter().map(|point| point[0]).sum::<f32>() / count,
+                    points.iter().map(|point| point[1]).sum::<f32>() / count,
+                ]
+            }
+            TargetCoordinateRegion::Polygon { .. } => {
+                return Err("轨迹围圈至少需要 3 个点".to_owned());
+            }
+        };
+
+        let handle = self.handle;
+        let mut candidates = Vec::new();
+        for region_data in &self.regions {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
+            for chunk_start in (0..region_data.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+                }
+                let prefix_len = (region_data.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK);
+                let read_len = (prefix_len + 8).min(region_data.length - chunk_start);
+                let Ok(bytes) =
+                    read_process_bytes(handle, region_data.base + chunk_start, read_len)
+                else {
+                    continue;
+                };
+                for offset in (0..prefix_len).step_by(4) {
+                    if offset + 12 > bytes.len() {
+                        break;
+                    }
+                    let float_index = (chunk_start + offset) / 4;
+                    if region_data
+                        .active
+                        .as_ref()
+                        .is_some_and(|mask| !float_mask_contains(mask, float_index))
+                    {
+                        continue;
+                    }
+                    let coordinate = [
+                        f32::from_le_bytes([
+                            bytes[offset],
+                            bytes[offset + 1],
+                            bytes[offset + 2],
+                            bytes[offset + 3],
+                        ]),
+                        f32::from_le_bytes([
+                            bytes[offset + 4],
+                            bytes[offset + 5],
+                            bytes[offset + 6],
+                            bytes[offset + 7],
+                        ]),
+                        f32::from_le_bytes([
+                            bytes[offset + 8],
+                            bytes[offset + 9],
+                            bytes[offset + 10],
+                            bytes[offset + 11],
+                        ]),
+                    ];
+                    if coordinate
+                        .iter()
+                        .any(|value| !value.is_finite() || value.abs() > 100_000_000.0)
+                    {
+                        continue;
+                    }
+                    let point = [coordinate[0], coordinate[1]];
+                    let matches = match region {
+                        TargetCoordinateRegion::Radius { center, radius } => {
+                            (point[0] - center[0]).hypot(point[1] - center[1]) <= *radius
+                        }
+                        TargetCoordinateRegion::Polygon { points } => {
+                            point_in_polygon(point, points)
+                        }
+                    };
+                    if matches {
+                        candidates.push(TargetCoordinateCandidate {
+                            address: region_data.base + chunk_start + offset,
+                            coordinate,
+                            distance: (point[0] - centroid[0]).hypot(point[1] - centroid[1]),
+                        });
+                        if candidates.len() >= TARGET_CANDIDATE_LIMIT {
+                            break;
+                        }
+                    }
+                }
+                if candidates.len() >= TARGET_CANDIDATE_LIMIT {
+                    break;
+                }
+            }
+            if candidates.len() >= TARGET_CANDIDATE_LIMIT {
+                break;
+            }
+        }
+        candidates.sort_by(|left, right| left.distance.total_cmp(&right.distance));
+        candidates.dedup_by_key(|candidate| candidate.address);
+        if candidates.is_empty() {
+            return Err("没有找到位于指定区域内的坐标地址".to_owned());
+        }
+        Ok(candidates)
     }
 
     pub fn snapshot_current_values(&mut self) -> Result<usize, String> {
@@ -1950,6 +2097,22 @@ pub fn world_to_screen_for_layout(
     Some([screen_x, screen_y])
 }
 
+pub fn world_to_screen_auto(
+    world_position: [f32; 3],
+    view_matrix: [f32; 16],
+    window_width: f32,
+    window_height: f32,
+) -> Option<[f32; 2]> {
+    let (layout, _) = preferred_matrix_layout(&view_matrix)?;
+    world_to_screen_for_layout(
+        world_position,
+        view_matrix,
+        window_width,
+        window_height,
+        layout,
+    )
+}
+
 // 计算物体到摄像机的世界空间距离，并返回一个与该距离反比的大小值（距离越近，size越大）
 pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition: [f32; 3]) -> f32 {
     // 计算物体与摄像机之间的距离（欧几里得距离）
@@ -1974,9 +2137,9 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 mod tests {
     use super::{
         MatrixLayout, ScreenQuadrant, list_processes, matching_layouts_in_quadrant,
-        matrix_camera_error, read_memory_chain_bytes, resolve_memory_chain_address,
-        screen_in_quadrant, view_matrix_score, world_to_screen, world_to_screen_for_layout,
-        write_memory_bytes, write_memory_chain,
+        matrix_camera_error, point_in_polygon, read_memory_chain_bytes,
+        resolve_memory_chain_address, screen_in_quadrant, view_matrix_score, world_to_screen,
+        world_to_screen_for_layout, write_memory_bytes, write_memory_chain,
     };
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -2067,6 +2230,16 @@ mod tests {
             1080.0,
             ScreenQuadrant::LeftTop
         ));
+    }
+
+    #[test]
+    fn target_trail_polygon_contains_only_the_enclosed_ground_area() {
+        let polygon = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        assert!(point_in_polygon([0.0, 0.0], &polygon));
+        assert!(point_in_polygon([9.9, -9.9], &polygon));
+        assert!(!point_in_polygon([20.0, 0.0], &polygon));
+        assert!(!point_in_polygon([0.0, -20.0], &polygon));
+        assert!(!point_in_polygon([0.0, 0.0], &polygon[..2]));
     }
 
     #[test]
