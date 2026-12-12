@@ -610,13 +610,22 @@ const MATRIX_SCAN_CHUNK: usize = 64 * 1024;
 const MATRIX_SCAN_OVERLAP: usize = MATRIX_BYTES - 4;
 const MATRIX_SCAN_LIMIT: usize = 256 * 1024 * 1024;
 const UNKNOWN_FLOAT_SCAN_CHUNK: usize = 1024 * 1024;
+const SCAN_PAGE_BYTES: usize = 4096;
+const SPARSE_SNAPSHOT_BUDGET: usize = 64 * 1024 * 1024;
 static UNKNOWN_FLOAT_SCAN_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct FloatSample {
+    index: u32,
+    bits: u32,
+}
 
 struct UnknownFloatRegion {
     base: usize,
     length: usize,
     snapshot_offset: u64,
     active: Option<Vec<u64>>,
+    sparse_values: Option<Vec<FloatSample>>,
 }
 
 pub struct UnknownFloatScan {
@@ -659,6 +668,115 @@ fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Result<Vec
         return Err(format!("读取不完整: {bytes_read}/{size} 字节"));
     }
     Ok(buffer)
+}
+
+fn read_process_into(handle: HANDLE, address: usize, buffer: &mut [u8]) -> bool {
+    let mut bytes_read = 0;
+    unsafe {
+        ReadProcessMemory(
+            handle,
+            address as *const _,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            Some(&mut bytes_read),
+        )
+        .is_ok()
+            && bytes_read == buffer.len()
+    }
+}
+
+// A region can become partly unreadable after VirtualQueryEx. Recover readable pages
+// rather than discarding an entire megabyte because one page changed protection.
+fn visit_readable_memory(
+    handle: HANDLE,
+    address: usize,
+    buffer: &mut [u8],
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+    }
+    if read_process_into(handle, address, buffer) {
+        return visit(0, buffer);
+    }
+    let mut offset = 0;
+    while offset < buffer.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
+        let length =
+            (SCAN_PAGE_BYTES - (address + offset) % SCAN_PAGE_BYTES).min(buffer.len() - offset);
+        let page = &mut buffer[offset..offset + length];
+        if read_process_into(handle, address + offset, page) {
+            visit(offset, page)?;
+        }
+        offset += length;
+    }
+    Ok(())
+}
+
+// Include the trailing floats in each batch so XYZ and matrices spanning a batch
+// or page boundary are evaluated exactly once.
+fn visit_float_windows(
+    handle: HANDLE,
+    start: usize,
+    end: usize,
+    window_bytes: usize,
+    buffer: &mut [u8],
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(usize, &[u8]),
+) -> Result<(), String> {
+    assert!(buffer.len() >= window_bytes);
+    let mut address = start;
+    while address <= end {
+        if cancel.load(Ordering::Acquire) {
+            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        }
+        let mut prefix = (end - address + 4)
+            .min(UNKNOWN_FLOAT_SCAN_CHUNK)
+            .min((buffer.len() - window_bytes + 4) & !3);
+        let mut length = prefix + window_bytes - 4;
+        if !read_process_into(handle, address, &mut buffer[..length]) {
+            prefix = prefix.min(SCAN_PAGE_BYTES - address % SCAN_PAGE_BYTES);
+            length = prefix + window_bytes - 4;
+            if !read_process_into(handle, address, &mut buffer[..length]) {
+                length = prefix;
+                if !read_process_into(handle, address, &mut buffer[..length]) {
+                    address += prefix;
+                    continue;
+                }
+            }
+        }
+        for offset in (0..prefix).step_by(4) {
+            if offset % 4096 == 0 && cancel.load(Ordering::Acquire) {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
+            if offset + window_bytes <= length {
+                visit(address + offset, &buffer[offset..offset + window_bytes]);
+            }
+        }
+        address += prefix;
+    }
+    Ok(())
+}
+
+fn visit_active_floats(mask: &[u64], start: usize, count: usize, mut visit: impl FnMut(usize)) {
+    let end = start + count;
+    for word_index in start / 64..end.div_ceil(64) {
+        let mut word = mask[word_index];
+        if word_index == start / 64 {
+            word &= u64::MAX << (start % 64);
+        }
+        if word_index == end / 64 && end % 64 != 0 {
+            word &= (1u64 << (end % 64)) - 1;
+        }
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            visit(word_index * 64 + bit);
+            word &= word - 1;
+        }
+    }
 }
 
 fn create_unknown_float_snapshot(pid: u32) -> Result<(File, PathBuf), String> {
@@ -704,25 +822,86 @@ fn float_mask_set(mask: &mut [u64], index: usize) {
 }
 
 fn float_mask_clear_range(mask: &mut [u64], start: usize, count: usize) {
-    for index in start..start.saturating_add(count) {
-        if let Some(word) = mask.get_mut(index / 64) {
-            *word &= !(1u64 << (index % 64));
-        }
+    if count == 0 {
+        return;
+    }
+    let end = start.saturating_add(count).min(mask.len() * 64);
+    for word_index in start / 64..end.div_ceil(64) {
+        let low = start.saturating_sub(word_index * 64);
+        let high = (end - word_index * 64).min(64);
+        let range = (u64::MAX << low) & (u64::MAX >> (64 - high));
+        mask[word_index] &= !range;
     }
 }
 
 fn float_mask_range_has_values(mask: &[u64], start: usize, count: usize) -> bool {
-    if count == 0 {
-        return false;
-    }
-    let end = start.saturating_add(count);
-    let first_word = start / 64;
-    let last_word = end.saturating_sub(1) / 64;
-    (first_word..=last_word).any(|index| mask.get(index).is_some_and(|word| *word != 0))
+    let end = start.saturating_add(count).min(mask.len() * 64);
+    (start / 64..end.div_ceil(64)).any(|word_index| {
+        let low = start.saturating_sub(word_index * 64);
+        let high = (end - word_index * 64).min(64);
+        mask[word_index] & (u64::MAX << low) & (u64::MAX >> (64 - high)) != 0
+    })
 }
 
 fn float_mask_count(mask: &[u64]) -> usize {
     mask.iter().map(|word| word.count_ones() as usize).sum()
+}
+
+fn refresh_sparse_values(
+    handle: HANDLE,
+    region: &mut UnknownFloatRegion,
+    buffer: &mut [u8],
+    cancel: &AtomicBool,
+    retain_changed: Option<bool>,
+) -> Result<usize, String> {
+    let samples = region.sparse_values.as_mut().unwrap();
+    let active = region.active.as_mut().unwrap();
+    active.fill(0);
+    let mut first = 0;
+    let mut kept = 0;
+    while first < samples.len() {
+        let start = samples[first].index as usize * 4;
+        let mut end = first + 1;
+        while end < samples.len()
+            && (samples[end].index as usize * 4 - start) < 64 * 1024
+            && (samples[end].index - samples[end - 1].index) as usize * 4 <= SCAN_PAGE_BYTES
+        {
+            end += 1;
+        }
+        let length = samples[end - 1].index as usize * 4 + 4 - start;
+        visit_readable_memory(
+            handle,
+            region.base + start,
+            &mut buffer[..length],
+            cancel,
+            |relative, bytes| {
+                for index in first..end {
+                    let sample = samples[index];
+                    let byte_offset = sample.index as usize * 4 - start;
+                    if byte_offset < relative || byte_offset + 4 > relative + bytes.len() {
+                        continue;
+                    }
+                    let offset = byte_offset - relative;
+                    let bits = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                    if retain_changed.is_none_or(|changed| (bits != sample.bits) == changed) {
+                        samples[kept] = FloatSample {
+                            index: sample.index,
+                            bits,
+                        };
+                        float_mask_set(active, sample.index as usize);
+                        kept += 1;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        first = end;
+    }
+    samples.truncate(kept);
+    if kept < samples.capacity() / 4 {
+        samples.shrink_to_fit();
+    }
+    Ok(kept)
 }
 
 fn point_in_polygon(point: [f32; 2], polygon: &[[f32; 2]]) -> bool {
@@ -774,6 +953,7 @@ impl UnknownFloatScan {
             let mut scanned_bytes = 0usize;
             let mut next_report = 64 * 1024 * 1024;
             let mut cursor = 0x10000usize;
+            let mut buffer = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK];
 
             loop {
                 if cancel.load(Ordering::Acquire) {
@@ -809,24 +989,32 @@ impl UnknownFloatScan {
                         if length < 4 {
                             break;
                         }
-                        if let Ok(bytes) = read_process_bytes(handle, address, length) {
-                            regions
-                                .try_reserve(1)
-                                .map_err(|error| format!("未知初始值扫描占用过多内存：{error}"))?;
-                            snapshot
-                                .write_all(&bytes)
-                                .map_err(|error| format!("保存浮点地址快照失败：{error}"))?;
-                            regions.push(UnknownFloatRegion {
-                                base: address,
-                                length,
-                                snapshot_offset,
-                                active: None,
-                            });
-                            snapshot_offset = snapshot_offset
-                                .checked_add(length as u64)
-                                .ok_or_else(|| "浮点地址快照过大".to_owned())?;
-                            candidate_count = candidate_count.saturating_add(length / 4);
-                        }
+                        visit_readable_memory(
+                            handle,
+                            address,
+                            &mut buffer[..length],
+                            &cancel,
+                            |relative, bytes| {
+                                regions.try_reserve(1).map_err(|error| {
+                                    format!("未知初始值扫描占用过多内存：{error}")
+                                })?;
+                                snapshot
+                                    .write_all(&bytes)
+                                    .map_err(|error| format!("保存浮点地址快照失败：{error}"))?;
+                                regions.push(UnknownFloatRegion {
+                                    base: address + relative,
+                                    length: bytes.len(),
+                                    snapshot_offset,
+                                    active: None,
+                                    sparse_values: None,
+                                });
+                                snapshot_offset = snapshot_offset
+                                    .checked_add(bytes.len() as u64)
+                                    .ok_or_else(|| "浮点地址快照过大".to_owned())?;
+                                candidate_count = candidate_count.saturating_add(bytes.len() / 4);
+                                Ok(())
+                            },
+                        )?;
                         address = address.saturating_add(length);
                         scanned_bytes = scanned_bytes.saturating_add(length);
                         if scanned_bytes >= next_report {
@@ -902,65 +1090,83 @@ impl UnknownFloatScan {
             }
         };
 
-        let handle = self.handle;
-        let mut candidates = Vec::new();
-        for region_data in &self.regions {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
-            }
-            for chunk_start in (0..region_data.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+        let bounds = match region {
+            TargetCoordinateRegion::Radius { center, radius } => {
+                if !radius.is_finite() || *radius < 0.0 || center.iter().any(|v| !v.is_finite()) {
+                    return Err("搜索中心和半径无效".to_owned());
                 }
-                let prefix_len = (region_data.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK);
-                let read_len = (prefix_len + 8).min(region_data.length - chunk_start);
-                let Ok(bytes) =
-                    read_process_bytes(handle, region_data.base + chunk_start, read_len)
-                else {
-                    continue;
-                };
-                for offset in (0..prefix_len).step_by(4) {
-                    if offset + 12 > bytes.len() {
-                        break;
+                [
+                    center[0] - radius,
+                    center[1] - radius,
+                    center[0] + radius,
+                    center[1] + radius,
+                ]
+            }
+            TargetCoordinateRegion::Polygon { points } => {
+                if points.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err("轨迹坐标无效".to_owned());
+                }
+                points.iter().fold(
+                    [
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ],
+                    |b, p| {
+                        [
+                            b[0].min(p[0]),
+                            b[1].min(p[1]),
+                            b[2].max(p[0]),
+                            b[3].max(p[1]),
+                        ]
+                    },
+                )
+            }
+        };
+        let mut candidates = Vec::new();
+        let mut buffer = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK + 8];
+        for region_data in &self.regions {
+            if candidates.len() >= TARGET_CANDIDATE_LIMIT {
+                break;
+            }
+            visit_float_windows(
+                self.handle,
+                region_data.base,
+                region_data.base + region_data.length - 4,
+                12,
+                &mut buffer,
+                &self.cancel,
+                |address, bytes| {
+                    if candidates.len() >= TARGET_CANDIDATE_LIMIT {
+                        return;
                     }
-                    let float_index = (chunk_start + offset) / 4;
+                    let float_index = (address - region_data.base) / 4;
                     if region_data
                         .active
                         .as_ref()
                         .is_some_and(|mask| !float_mask_contains(mask, float_index))
                     {
-                        continue;
+                        return;
                     }
-                    let coordinate = [
-                        f32::from_le_bytes([
-                            bytes[offset],
-                            bytes[offset + 1],
-                            bytes[offset + 2],
-                            bytes[offset + 3],
-                        ]),
-                        f32::from_le_bytes([
-                            bytes[offset + 4],
-                            bytes[offset + 5],
-                            bytes[offset + 6],
-                            bytes[offset + 7],
-                        ]),
-                        f32::from_le_bytes([
-                            bytes[offset + 8],
-                            bytes[offset + 9],
-                            bytes[offset + 10],
-                            bytes[offset + 11],
-                        ]),
-                    ];
-                    if coordinate
-                        .iter()
-                        .any(|value| !value.is_finite() || value.abs() > 100_000_000.0)
-                    {
-                        continue;
+                    let x = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    if !x.is_finite() || x < bounds[0] || x > bounds[2] || x.abs() > 100_000_000.0 {
+                        return;
                     }
-                    let point = [coordinate[0], coordinate[1]];
+                    let y = f32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    if !y.is_finite() || y < bounds[1] || y > bounds[3] || y.abs() > 100_000_000.0 {
+                        return;
+                    }
+                    let z = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    if !z.is_finite() || z.abs() > 100_000_000.0 {
+                        return;
+                    }
+                    let point = [x, y];
                     let matches = match region {
                         TargetCoordinateRegion::Radius { center, radius } => {
-                            (point[0] - center[0]).hypot(point[1] - center[1]) <= *radius
+                            let dx = x as f64 - center[0] as f64;
+                            let dy = y as f64 - center[1] as f64;
+                            dx * dx + dy * dy <= (*radius as f64).powi(2)
                         }
                         TargetCoordinateRegion::Polygon { points } => {
                             point_in_polygon(point, points)
@@ -968,22 +1174,13 @@ impl UnknownFloatScan {
                     };
                     if matches {
                         candidates.push(TargetCoordinateCandidate {
-                            address: region_data.base + chunk_start + offset,
-                            coordinate,
-                            distance: (point[0] - centroid[0]).hypot(point[1] - centroid[1]),
+                            address,
+                            coordinate: [x, y, z],
+                            distance: (x - centroid[0]).hypot(y - centroid[1]),
                         });
-                        if candidates.len() >= TARGET_CANDIDATE_LIMIT {
-                            break;
-                        }
                     }
-                }
-                if candidates.len() >= TARGET_CANDIDATE_LIMIT {
-                    break;
-                }
-            }
-            if candidates.len() >= TARGET_CANDIDATE_LIMIT {
-                break;
-            }
+                },
+            )?;
         }
         candidates.sort_by(|left, right| left.distance.total_cmp(&right.distance));
         candidates.dedup_by_key(|candidate| candidate.address);
@@ -999,128 +1196,126 @@ impl UnknownFloatScan {
     }
 
     fn refresh_active_snapshot(&mut self) -> Result<(), String> {
-        let handle = self.handle;
-        let snapshot = self
-            .snapshot
-            .as_mut()
-            .ok_or_else(|| "浮点地址快照已关闭".to_owned())?;
-        let mut active_count = 0usize;
-
-        for region in &mut self.regions {
-            let float_count = region.length / 4;
-            let mut active = region
-                .active
-                .take()
-                .unwrap_or_else(|| full_float_mask(float_count));
-            for chunk_start in (0..region.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
-                let length = (region.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
-                let first_float = chunk_start / 4;
-                let float_count = length / 4;
-                if !float_mask_range_has_values(&active, first_float, float_count) {
-                    continue;
-                }
-                let Ok(bytes) = read_process_bytes(handle, region.base + chunk_start, length)
-                else {
-                    float_mask_clear_range(&mut active, first_float, float_count);
-                    continue;
-                };
-                let offset = region.snapshot_offset + chunk_start as u64;
-                snapshot
-                    .seek(SeekFrom::Start(offset))
-                    .and_then(|_| snapshot.write_all(&bytes))
-                    .map_err(|error| format!("更新浮点地址快照失败：{error}"))?;
-            }
-            active_count = active_count.saturating_add(float_mask_count(&active));
-            region.active = Some(active);
-        }
-
-        self.candidate_count = active_count;
-        if active_count == 0 {
-            return Err("没有可继续筛选的浮点地址".to_owned());
-        }
-        Ok(())
+        self.update_values(None).map(|_| ())
     }
 
     fn filter_values(&mut self, sample_ms: u64, retain_changed: bool) -> Result<usize, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(sample_ms);
+        while std::time::Instant::now() < deadline {
+            if self.is_cancelled() {
+                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(10)),
+            );
+        }
+        self.update_values(Some(retain_changed))
+    }
+
+    fn update_values(&mut self, retain_changed: Option<bool>) -> Result<usize, String> {
         if self.is_cancelled() {
             return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
         }
         if self.candidate_count == 0 {
             return Err("没有候选浮点地址".to_owned());
         }
-        std::thread::sleep(std::time::Duration::from_millis(sample_ms));
-        if self.is_cancelled() {
-            return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
-        }
-
-        let handle = self.handle;
         let snapshot = self
             .snapshot
             .as_mut()
             .ok_or_else(|| "浮点地址快照已关闭".to_owned())?;
-        let mut active_count = 0usize;
-
+        let mut before = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK];
+        let mut current = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK];
+        let mut active_count = 0;
+        let mut cached_bytes: usize = self
+            .regions
+            .iter()
+            .filter_map(|region| region.sparse_values.as_ref())
+            .map(|values| values.capacity() * std::mem::size_of::<FloatSample>())
+            .sum();
         for region in &mut self.regions {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
             }
+            if let Some(values) = &region.sparse_values {
+                cached_bytes -= values.capacity() * std::mem::size_of::<FloatSample>();
+                active_count += refresh_sparse_values(
+                    self.handle,
+                    region,
+                    &mut current,
+                    &self.cancel,
+                    retain_changed,
+                )?;
+                cached_bytes += region.sparse_values.as_ref().unwrap().capacity()
+                    * std::mem::size_of::<FloatSample>();
+                continue;
+            }
             let float_count = region.length / 4;
             let active = region
                 .active
-                .take()
-                .unwrap_or_else(|| full_float_mask(float_count));
-            let mut next_active = vec![0u64; active.len()];
-            for chunk_start in (0..region.length).step_by(UNKNOWN_FLOAT_SCAN_CHUNK) {
-                if self.cancel.load(Ordering::Acquire) {
-                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
-                }
-                let length = (region.length - chunk_start).min(UNKNOWN_FLOAT_SCAN_CHUNK) & !3;
-                let first_float = chunk_start / 4;
-                let chunk_float_count = length / 4;
-                if !float_mask_range_has_values(&active, first_float, chunk_float_count) {
-                    continue;
-                }
-
-                let mut before = vec![0u8; length];
-                let offset = region.snapshot_offset + chunk_start as u64;
+                .get_or_insert_with(|| full_float_mask(float_count));
+            if !float_mask_range_has_values(active, 0, float_count) {
+                continue;
+            }
+            if retain_changed.is_some() {
                 snapshot
-                    .seek(SeekFrom::Start(offset))
-                    .and_then(|_| snapshot.read_exact(&mut before))
+                    .seek(SeekFrom::Start(region.snapshot_offset))
+                    .and_then(|_| snapshot.read_exact(&mut before[..region.length]))
                     .map_err(|error| format!("读取浮点地址快照失败：{error}"))?;
-                let Ok(current) = read_process_bytes(handle, region.base + chunk_start, length)
-                else {
-                    continue;
-                };
-                for index in 0..chunk_float_count {
-                    let float_index = first_float + index;
-                    if !float_mask_contains(&active, float_index) {
-                        continue;
-                    }
-                    let byte_index = index * 4;
-                    let changed =
-                        before[byte_index..byte_index + 4] != current[byte_index..byte_index + 4];
-                    if changed == retain_changed {
-                        float_mask_set(&mut next_active, float_index);
-                    }
-                }
+            }
+            let mut next_active = vec![0; active.len()];
+            visit_readable_memory(
+                self.handle,
+                region.base,
+                &mut current[..region.length],
+                &self.cancel,
+                |relative, bytes| {
+                    visit_active_floats(active, relative / 4, bytes.len() / 4, |index| {
+                        let offset = index * 4;
+                        let local = offset - relative;
+                        let changed = before[offset..offset + 4] != bytes[local..local + 4];
+                        if retain_changed.is_none_or(|retain| changed == retain) {
+                            float_mask_set(&mut next_active, index);
+                        }
+                    });
+                    Ok(())
+                },
+            )?;
+            let count = float_mask_count(&next_active);
+            let cache_limit = (float_count / 8).min(
+                SPARSE_SNAPSHOT_BUDGET.saturating_sub(cached_bytes)
+                    / std::mem::size_of::<FloatSample>(),
+            );
+            if count <= cache_limit {
+                let mut values = Vec::with_capacity(count);
+                visit_active_floats(&next_active, 0, float_count, |index| {
+                    let bits =
+                        u32::from_le_bytes(current[index * 4..index * 4 + 4].try_into().unwrap());
+                    values.push(FloatSample {
+                        index: index as u32,
+                        bits,
+                    });
+                });
+                cached_bytes += values.capacity() * std::mem::size_of::<FloatSample>();
+                region.sparse_values = Some(values);
+            } else {
                 snapshot
-                    .seek(SeekFrom::Start(offset))
-                    .and_then(|_| snapshot.write_all(&current))
+                    .seek(SeekFrom::Start(region.snapshot_offset))
+                    .and_then(|_| snapshot.write_all(&current[..region.length]))
                     .map_err(|error| format!("更新浮点地址快照失败：{error}"))?;
             }
-            active_count = active_count.saturating_add(float_mask_count(&next_active));
             region.active = Some(next_active);
+            active_count += count;
         }
-        snapshot
-            .flush()
-            .map_err(|error| format!("写入浮点地址快照失败：{error}"))?;
         self.candidate_count = active_count;
         if active_count == 0 {
-            return Err(if retain_changed {
-                "转动视角后没有浮点地址发生变化".to_owned()
-            } else {
-                "停止转动后没有保持不变的浮点地址".to_owned()
-            });
+            return Err(match retain_changed {
+                Some(true) => "转动视角后没有浮点地址发生变化",
+                Some(false) => "停止转动后没有保持不变的浮点地址",
+                None => "没有可继续筛选的浮点地址",
+            }
+            .to_owned());
         }
         Ok(active_count)
     }
@@ -1131,25 +1326,6 @@ impl UnknownFloatScan {
 
     pub fn filter_unchanged_values(&mut self, sample_ms: u64) -> Result<usize, String> {
         self.filter_values(sample_ms, false)
-    }
-
-    fn read_matrix_snapshot(&mut self, address: usize) -> Option<Vec<u8>> {
-        let index = self
-            .regions
-            .partition_point(|region| region.base <= address)
-            .checked_sub(1)?;
-        let region = self.regions.get(index)?;
-        let relative = address.checked_sub(region.base)?;
-        if relative.checked_add(MATRIX_BYTES)? <= region.length {
-            let file_offset = region.snapshot_offset.checked_add(relative as u64)?;
-            let mut bytes = vec![0u8; MATRIX_BYTES];
-            let snapshot = self.snapshot.as_mut()?;
-            snapshot.seek(SeekFrom::Start(file_offset)).ok()?;
-            snapshot.read_exact(&mut bytes).ok()?;
-            Some(bytes)
-        } else {
-            read_process_bytes(self.handle, address, MATRIX_BYTES).ok()
-        }
     }
 
     pub fn matrix_candidates(
@@ -1167,24 +1343,24 @@ impl UnknownFloatScan {
             if self.cancel.load(Ordering::Acquire) {
                 return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
             }
-            let float_count = region.length / 4;
-            for index in 0..float_count {
-                if index % 262_144 == 0 && self.cancel.load(Ordering::Acquire) {
-                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
+            let mut add_range = |address: usize| {
+                let start = address.saturating_sub(MATRIX_BYTES - 4);
+                if let Some((_, end)) = base_ranges.last_mut()
+                    && start <= end.saturating_add(4)
+                {
+                    *end = (*end).max(address);
+                } else {
+                    base_ranges.push((start, address));
                 }
-                let active = region
-                    .active
-                    .as_ref()
-                    .is_none_or(|mask| float_mask_contains(mask, index));
-                if active {
-                    let address = region.base + index * 4;
-                    let start = address.saturating_sub(MATRIX_BYTES - 4);
-                    if let Some((_, end)) = base_ranges.last_mut()
-                        && start <= end.saturating_add(4)
-                    {
-                        *end = (*end).max(address);
-                    } else {
-                        base_ranges.push((start, address));
+            };
+            match &region.active {
+                Some(mask) => visit_active_floats(mask, 0, region.length / 4, |index| {
+                    add_range(region.base + index * 4)
+                }),
+                None => {
+                    add_range(region.base);
+                    if let Some((_, end)) = base_ranges.last_mut() {
+                        *end = region.base + region.length - 4;
                     }
                 }
             }
@@ -1192,47 +1368,42 @@ impl UnknownFloatScan {
 
         let modules = enumerate_modules(self.pid);
         let mut candidates = Vec::new();
+        let mut buffer = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK + MATRIX_BYTES - 4];
         for (start, end) in base_ranges {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
-            }
-            let mut address = start;
-            let mut candidate_index = 0usize;
-            while address <= end {
-                if candidate_index % 256 == 0 && self.cancel.load(Ordering::Acquire) {
-                    return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
-                }
-                if let Some(bytes) = self.read_matrix_snapshot(address)
-                    && let Some(matrix) = matrix_values(&bytes)
-                    && let Some((layout, score)) = preferred_matrix_layout(&matrix)
-                {
-                    let camera_error = matrix_camera_error(&matrix, player_position);
-                    let module = modules.iter().find(|module| {
-                        address >= module.base
-                            && address.saturating_add(MATRIX_BYTES)
-                                <= module.base.saturating_add(module.size)
-                    });
-                    let (module_name, module_base) = module
-                        .map(|module| (module.name.clone(), module.base))
-                        .unwrap_or_else(|| ("进程内存".to_owned(), address));
-                    candidates.push(MatrixCandidate {
-                        module: module_name,
-                        module_offset: address.saturating_sub(module_base),
-                        absolute_base: address,
-                        offsets: Vec::new(),
-                        matrix_address: address,
-                        layout,
-                        layout_mask: MatrixLayout::ALL,
-                        score,
-                        camera_error: camera_error.is_finite().then_some(camera_error),
-                    });
-                }
-                match address.checked_add(4) {
-                    Some(next) => address = next,
-                    None => break,
-                }
-                candidate_index = candidate_index.saturating_add(1);
-            }
+            visit_float_windows(
+                self.handle,
+                start,
+                end,
+                MATRIX_BYTES,
+                &mut buffer,
+                &self.cancel,
+                |address, bytes| {
+                    if let Some(matrix) = matrix_values(bytes)
+                        && let Some((layout, score)) = preferred_matrix_layout(&matrix)
+                    {
+                        let camera_error = matrix_camera_error(&matrix, player_position);
+                        let module = modules.iter().find(|module| {
+                            address >= module.base
+                                && address.saturating_add(MATRIX_BYTES)
+                                    <= module.base.saturating_add(module.size)
+                        });
+                        let (module_name, module_base) = module
+                            .map(|module| (module.name.clone(), module.base))
+                            .unwrap_or_else(|| ("进程内存".to_owned(), address));
+                        candidates.push(MatrixCandidate {
+                            module: module_name,
+                            module_offset: address.saturating_sub(module_base),
+                            absolute_base: address,
+                            offsets: Vec::new(),
+                            matrix_address: address,
+                            layout,
+                            layout_mask: MatrixLayout::ALL,
+                            score,
+                            camera_error: camera_error.is_finite().then_some(camera_error),
+                        });
+                    }
+                },
+            )?;
         }
         candidates.sort_by(|left, right| {
             left.camera_error
@@ -1732,15 +1903,35 @@ pub fn filter_matrix_candidates(
         let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
         let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
         let mut remaining = Vec::new();
-        for (index, candidate) in candidates.iter().enumerate() {
-            if index % 256 == 0 && cancel.load(Ordering::Acquire) {
+        let mut ordered = candidates.iter().enumerate().collect::<Vec<_>>();
+        ordered.sort_unstable_by_key(|(_, candidate)| candidate.matrix_address);
+        let mut buffer = vec![0u8; 64 * 1024 + MATRIX_BYTES - 4];
+        let mut cache_base = 0;
+        let mut cache_length = 0;
+        for (position, (index, candidate)) in ordered.into_iter().enumerate() {
+            if position % 256 == 0 && cancel.load(Ordering::Acquire) {
                 return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
             }
-            let Ok(bytes) = read_process_bytes(handle, candidate.matrix_address, MATRIX_BYTES)
-            else {
-                continue;
-            };
-            let Some(matrix) = matrix_values(&bytes) else {
+            let address = candidate.matrix_address;
+            if address < cache_base
+                || address.saturating_add(MATRIX_BYTES) > cache_base + cache_length
+            {
+                cache_base = address & !(SCAN_PAGE_BYTES - 1);
+                cache_length = buffer.len();
+                if !read_process_into(handle, cache_base, &mut buffer[..cache_length]) {
+                    cache_length = SCAN_PAGE_BYTES + MATRIX_BYTES - 4;
+                    if !read_process_into(handle, cache_base, &mut buffer[..cache_length]) {
+                        cache_base = address;
+                        cache_length = MATRIX_BYTES;
+                        if !read_process_into(handle, cache_base, &mut buffer[..cache_length]) {
+                            cache_length = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let offset = address - cache_base;
+            let Some(matrix) = matrix_values(&buffer[offset..offset + MATRIX_BYTES]) else {
                 continue;
             };
             for layout in matching_layouts_in_quadrant(
@@ -1754,13 +1945,18 @@ pub fn filter_matrix_candidates(
                 let mut candidate = candidate.clone();
                 candidate.layout = layout;
                 candidate.layout_mask = layout.bit();
-                remaining.push(candidate);
+                remaining.push((index, candidate));
             }
         }
         if remaining.is_empty() {
             Err("该视角位置没有筛出矩阵地址".to_owned())
         } else {
-            Ok(remaining)
+            // Preserve score order for the preview, independent of read batching.
+            remaining.sort_by_key(|(index, _)| *index);
+            Ok(remaining
+                .into_iter()
+                .map(|(_, candidate)| candidate)
+                .collect())
         }
     })();
     let _ = unsafe { CloseHandle(handle) };
@@ -2136,15 +2332,401 @@ pub fn calculate_size_based_on_distance(worldPosition: [f32; 3], targetPosition:
 #[cfg(test)]
 mod tests {
     use super::{
+        FloatSample, MATRIX_BYTES, SCAN_PAGE_BYTES, TargetCoordinateRegion,
+        UNKNOWN_FLOAT_SCAN_CHUNK, UnknownFloatRegion, UnknownFloatScan,
+        create_unknown_float_snapshot, float_mask_contains, float_mask_count, float_mask_set,
+        full_float_mask, matrix_values, preferred_matrix_layout, read_process_bytes,
+        visit_float_windows, visit_readable_memory,
+    };
+    use super::{
         MatrixLayout, ScreenQuadrant, list_processes, matching_layouts_in_quadrant,
         matrix_camera_error, point_in_polygon, read_memory_chain_bytes,
         resolve_memory_chain_address, screen_in_quadrant, view_matrix_score, world_to_screen,
         world_to_screen_for_layout, write_memory_bytes, write_memory_chain,
     };
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::sync::{Arc, atomic::AtomicBool};
+    use std::time::Instant;
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE},
         System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_ALL_ACCESS},
     };
+
+    fn scan_fixture(values: &[u32]) -> UnknownFloatScan {
+        let pid = unsafe { GetCurrentProcessId() };
+        let handle = unsafe { OpenProcess(PROCESS_ALL_ACCESS, false, pid).unwrap() };
+        let (mut snapshot, snapshot_path) = create_unknown_float_snapshot(pid).unwrap();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+        snapshot.write_all(bytes).unwrap();
+        let regions = (0..bytes.len())
+            .step_by(UNKNOWN_FLOAT_SCAN_CHUNK)
+            .map(|start| UnknownFloatRegion {
+                base: values.as_ptr() as usize + start,
+                length: (bytes.len() - start).min(UNKNOWN_FLOAT_SCAN_CHUNK),
+                snapshot_offset: start as u64,
+                active: None,
+                sparse_values: None,
+            })
+            .collect();
+        UnknownFloatScan {
+            pid,
+            handle,
+            regions,
+            candidate_count: values.len(),
+            snapshot: Some(snapshot),
+            snapshot_path,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn active_indices(scan: &UnknownFloatScan) -> Vec<usize> {
+        scan.regions
+            .iter()
+            .flat_map(|region| {
+                (0..region.length / 4)
+                    .filter(|index| {
+                        region
+                            .active
+                            .as_ref()
+                            .is_none_or(|mask| float_mask_contains(mask, *index))
+                    })
+                    .map(|index| region.snapshot_offset as usize / 4 + index)
+            })
+            .collect()
+    }
+
+    // Keep the old algorithm as a reference for bit-exact results and opt-in timings.
+    fn legacy_filter(scan: &mut UnknownFloatScan, changed: bool) -> usize {
+        let snapshot = scan.snapshot.as_mut().unwrap();
+        let mut count = 0;
+        for region in &mut scan.regions {
+            let active = region
+                .active
+                .take()
+                .unwrap_or_else(|| full_float_mask(region.length / 4));
+            let mut next = vec![0; active.len()];
+            let mut before = vec![0; region.length];
+            snapshot
+                .seek(SeekFrom::Start(region.snapshot_offset))
+                .unwrap();
+            snapshot.read_exact(&mut before).unwrap();
+            let current = read_process_bytes(scan.handle, region.base, region.length).unwrap();
+            for index in 0..region.length / 4 {
+                if float_mask_contains(&active, index)
+                    && (before[index * 4..index * 4 + 4] != current[index * 4..index * 4 + 4])
+                        == changed
+                {
+                    float_mask_set(&mut next, index);
+                }
+            }
+            snapshot
+                .seek(SeekFrom::Start(region.snapshot_offset))
+                .unwrap();
+            snapshot.write_all(&current).unwrap();
+            count += float_mask_count(&next);
+            region.active = Some(next);
+        }
+        scan.candidate_count = count;
+        count
+    }
+
+    #[test]
+    fn repeated_filters_match_reference_through_dense_and_sparse_transitions() {
+        let mut values = vec![1.0f32.to_bits(); UNKNOWN_FLOAT_SCAN_CHUNK / 4 + 4096];
+        let mut fast = scan_fixture(&values);
+        let mut reference = scan_fixture(&values);
+        for (round, changed) in [true, true, false, true, false].into_iter().enumerate() {
+            for (index, value) in values.iter_mut().enumerate() {
+                let mutate = match round {
+                    0 => index % 2 == 0,
+                    1 => index % 4096 == 0,
+                    2 => index % 8192 == 0,
+                    3 => index % 16384 != 0,
+                    _ => false,
+                };
+                if mutate {
+                    *value = value.wrapping_add(1);
+                }
+            }
+            assert_eq!(
+                fast.filter_values(0, changed).unwrap(),
+                legacy_filter(&mut reference, changed)
+            );
+            assert_eq!(active_indices(&fast), active_indices(&reference));
+            if round >= 1 {
+                assert!(
+                    fast.regions
+                        .iter()
+                        .all(|region| region.sparse_values.is_some())
+                );
+                for region in &fast.regions {
+                    for sample in region.sparse_values.as_ref().unwrap() {
+                        assert_eq!(
+                            sample.bits,
+                            values[region.snapshot_offset as usize / 4 + sample.index as usize]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filters_preserve_signed_zero_nan_bits_and_snapshot_refresh() {
+        let mut values = vec![0u32; 4096];
+        let mut scan = scan_fixture(&values);
+        values[0] = (-0.0f32).to_bits();
+        values[63] = 0x7fc0_0001;
+        values[64] = 0x7fc0_0002;
+        values[4095] = 1.0f32.to_bits();
+        assert_eq!(scan.filter_changed_values(0).unwrap(), 4);
+        values[63] = 0x7fc0_0002;
+        assert_eq!(scan.filter_unchanged_values(0).unwrap(), 3);
+        assert_eq!(active_indices(&scan), [0, 64, 4095]);
+        values[64] = 0x7fc0_0003;
+        assert_eq!(scan.snapshot_current_values().unwrap(), 3);
+        assert_eq!(scan.filter_unchanged_values(0).unwrap(), 3);
+        scan.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            scan.filter_changed_values(0).unwrap_err(),
+            super::MATRIX_LOOKUP_CANCELLED
+        );
+    }
+
+    #[test]
+    fn bit_mask_ranges_respect_word_edges_and_partial_words() {
+        for start in 0..140 {
+            for count in 0..140 {
+                let mut mask = full_float_mask(130);
+                super::float_mask_clear_range(&mut mask, start, count);
+                for index in 0..130 {
+                    assert_eq!(
+                        float_mask_contains(&mask, index),
+                        !(start..start + count).contains(&index)
+                    );
+                }
+                let expected = (start..(start + count).min(130)).any(|index| index == 65);
+                let mut single = vec![0; 3];
+                float_mask_set(&mut single, 65);
+                assert_eq!(
+                    super::float_mask_range_has_values(&single, start, count),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_coordinates_and_matrices_cross_scan_chunk_boundaries() {
+        let mut values = vec![f32::NAN.to_bits(); UNKNOWN_FLOAT_SCAN_CHUNK / 4 + 64];
+        let xyz_index = UNKNOWN_FLOAT_SCAN_CHUNK / 4 - 2;
+        for (destination, value) in values[xyz_index..]
+            .iter_mut()
+            .zip([1234.0f32, 5678.0, 90.0])
+        {
+            *destination = value.to_bits();
+        }
+        let mut scan = scan_fixture(&values);
+        let found = scan
+            .search_target_coordinates(&TargetCoordinateRegion::Radius {
+                center: [1234.0, 5678.0],
+                radius: 0.1,
+            })
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].address, values.as_ptr() as usize + xyz_index * 4);
+
+        let matrix_index = UNKNOWN_FLOAT_SCAN_CHUNK / 4 - 8;
+        let matrix = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -10.0, -20.0, -30.0, 1.0,
+        ];
+        for (destination, value) in values[matrix_index..].iter_mut().zip(matrix) {
+            *destination = value.to_bits();
+        }
+        // Simulate sparse filtering: a single changed matrix element is enough to
+        // consider all 16 possible matrix starts, including the previous block.
+        for region in &mut scan.regions {
+            region.active = Some(vec![0; (region.length / 4).div_ceil(64)]);
+        }
+        float_mask_set(scan.regions[1].active.as_mut().unwrap(), 7);
+        scan.candidate_count = 1;
+        let found = scan.matrix_candidates([10.0, 20.0, 30.0]).unwrap();
+        assert!(found.iter().any(
+            |candidate| candidate.matrix_address == values.as_ptr() as usize + matrix_index * 4
+        ));
+    }
+
+    #[test]
+    fn scanning_recovers_readable_pages_around_an_inaccessible_page() {
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        unsafe {
+            let allocation = VirtualAlloc(
+                None,
+                SCAN_PAGE_BYTES * 3,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!allocation.is_null());
+            let handle = OpenProcess(PROCESS_ALL_ACCESS, false, GetCurrentProcessId()).unwrap();
+            let mut old = PAGE_READWRITE;
+            VirtualProtect(
+                allocation.byte_add(SCAN_PAGE_BYTES),
+                SCAN_PAGE_BYTES,
+                PAGE_NOACCESS,
+                &mut old,
+            )
+            .unwrap();
+            let mut buffer = vec![0; SCAN_PAGE_BYTES * 3];
+            let mut found = Vec::new();
+            let result = visit_readable_memory(
+                handle,
+                allocation as usize,
+                &mut buffer,
+                &AtomicBool::new(false),
+                |offset, bytes| {
+                    found.push((offset, bytes.len()));
+                    Ok(())
+                },
+            );
+            let mut windows = Vec::new();
+            let result_windows = visit_float_windows(
+                handle,
+                allocation as usize,
+                allocation as usize + SCAN_PAGE_BYTES * 3 - 4,
+                12,
+                &mut buffer,
+                &AtomicBool::new(false),
+                |address, _| windows.push(address - allocation as usize),
+            );
+            CloseHandle(handle).unwrap();
+            VirtualFree(allocation, 0, MEM_RELEASE).unwrap();
+            result.unwrap();
+            result_windows.unwrap();
+            assert_eq!(
+                found,
+                [(0, SCAN_PAGE_BYTES), (SCAN_PAGE_BYTES * 2, SCAN_PAGE_BYTES)]
+            );
+            assert!(!windows.contains(&(SCAN_PAGE_BYTES - 8)));
+            assert!(windows.contains(&(SCAN_PAGE_BYTES * 2)));
+        }
+    }
+
+    #[test]
+    fn sparse_filter_retains_other_pages_when_one_page_becomes_unreadable() {
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        unsafe {
+            let allocation = VirtualAlloc(
+                None,
+                SCAN_PAGE_BYTES * 3,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!allocation.is_null());
+            let values =
+                std::slice::from_raw_parts_mut(allocation.cast::<u32>(), SCAN_PAGE_BYTES * 3 / 4);
+            let mut scan = scan_fixture(values);
+            for index in (0..values.len()).step_by(256) {
+                values[index] = 1.0f32.to_bits();
+            }
+            assert_eq!(scan.filter_changed_values(0).unwrap(), 12);
+            let mut old = PAGE_READWRITE;
+            VirtualProtect(
+                allocation.byte_add(SCAN_PAGE_BYTES),
+                SCAN_PAGE_BYTES,
+                PAGE_NOACCESS,
+                &mut old,
+            )
+            .unwrap();
+            let result = scan.filter_unchanged_values(0);
+            let indices = active_indices(&scan);
+            drop(scan);
+            VirtualFree(allocation, 0, MEM_RELEASE).unwrap();
+            assert_eq!(result.unwrap(), 8);
+            assert_eq!(indices, [0, 256, 512, 768, 2048, 2304, 2560, 2816]);
+        }
+    }
+
+    #[test]
+    #[ignore = "性能对比：cargo test --release perf_memory -- --ignored --nocapture"]
+    fn perf_memory_filter_and_matrix_batches() {
+        let mut values = vec![1.0f32.to_bits(); 16 * 1024 * 1024 / 4];
+        let mut reference = scan_fixture(&values);
+        let mut fast = scan_fixture(&values);
+        for index in (0..values.len()).step_by(16384) {
+            values[index] = 2.0f32.to_bits();
+        }
+        let started = Instant::now();
+        let expected = legacy_filter(&mut reference, true);
+        let baseline_first = started.elapsed();
+        let started = Instant::now();
+        assert_eq!(fast.filter_changed_values(0).unwrap(), expected);
+        let optimized_first = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..8 {
+            assert_eq!(legacy_filter(&mut reference, false), expected);
+        }
+        let baseline_sparse = started.elapsed();
+        let started = Instant::now();
+        for _ in 0..8 {
+            assert_eq!(fast.filter_unchanged_values(0).unwrap(), expected);
+        }
+        let optimized_sparse = started.elapsed();
+        assert_eq!(active_indices(&fast), active_indices(&reference));
+
+        let matrix_values = vec![f32::NAN.to_bits(); UNKNOWN_FLOAT_SCAN_CHUNK / 4 + 16];
+        let mut scan = scan_fixture(&matrix_values);
+        let snapshot = scan.snapshot.as_mut().unwrap();
+        let started = Instant::now();
+        let mut count_before = 0;
+        for offset in (0..UNKNOWN_FLOAT_SCAN_CHUNK).step_by(4) {
+            let mut bytes = vec![0; MATRIX_BYTES];
+            snapshot.seek(SeekFrom::Start(offset as u64)).unwrap();
+            snapshot.read_exact(&mut bytes).unwrap();
+            count_before += matrix_values_from_bytes(&bytes) as usize;
+        }
+        let baseline_matrix = started.elapsed();
+        let started = Instant::now();
+        let mut count_after = 0;
+        let mut buffer = vec![0; UNKNOWN_FLOAT_SCAN_CHUNK + MATRIX_BYTES];
+        let base = matrix_values.as_ptr() as usize;
+        visit_float_windows(
+            scan.handle,
+            base,
+            base + UNKNOWN_FLOAT_SCAN_CHUNK - 4,
+            MATRIX_BYTES,
+            &mut buffer,
+            &scan.cancel,
+            |_, bytes| count_after += matrix_values_from_bytes(bytes) as usize,
+        )
+        .unwrap();
+        let optimized_matrix = started.elapsed();
+        assert_eq!(count_before, count_after);
+        println!("16 MiB 首轮过滤: {baseline_first:?} -> {optimized_first:?}");
+        println!("16 MiB 稀疏过滤8轮: {baseline_sparse:?} -> {optimized_sparse:?}");
+        println!("1 MiB 矩阵窗口枚举: {baseline_matrix:?} -> {optimized_matrix:?}");
+        println!(
+            "稀疏候选: {expected}; 缓存: {} bytes",
+            fast.regions
+                .iter()
+                .filter_map(|region| region.sparse_values.as_ref())
+                .map(|v| v.capacity() * std::mem::size_of::<FloatSample>())
+                .sum::<usize>()
+        );
+    }
+
+    fn matrix_values_from_bytes(bytes: &[u8]) -> bool {
+        matrix_values(bytes)
+            .and_then(|matrix| preferred_matrix_layout(&matrix))
+            .is_some()
+    }
 
     #[test]
     fn direct_address_does_not_require_pointer_read() {

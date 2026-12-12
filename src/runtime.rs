@@ -36,6 +36,16 @@ struct RuntimeCache {
     modules: HashMap<(u32, String), usize>,
 }
 
+impl Drop for RuntimeCache {
+    fn drop(&mut self) {
+        for (_, handle) in self.processes.values() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(HANDLE(*handle as *mut _));
+            }
+        }
+    }
+}
+
 struct ExecutionPlan {
     prefix: Vec<u64>,
     suffix: Vec<u64>,
@@ -68,14 +78,6 @@ pub struct RuntimeHandle {
 
 impl RuntimeHandle {
     pub fn start(graph: Graph, overlay: Arc<SharedOverlay>) -> Self {
-        let tracks_reads = graph.nodes.iter().any(|node| {
-            matches!(
-                node.kind,
-                NodeKind::ReadMemory { .. }
-                    | NodeKind::MatrixFinder { .. }
-                    | NodeKind::TargetFinder { .. }
-            )
-        });
         let running = Arc::new(AtomicBool::new(true));
         let status = Arc::new(Mutex::new("运行中".to_owned()));
         let reads = Arc::new(Mutex::new(HashMap::new()));
@@ -94,6 +96,7 @@ impl RuntimeHandle {
         let thread = thread::spawn(move || {
             let mut graph = graph;
             let mut plan = execution_plan(&graph);
+            let mut validation = graph.validate();
             let mut cache = RuntimeCache {
                 processes: HashMap::new(),
                 modules: HashMap::new(),
@@ -105,13 +108,41 @@ impl RuntimeHandle {
             let mut first_pass = true;
             let mut final_status = "已停止".to_owned();
             while running_worker.load(Ordering::Acquire) {
+                let mut latest_graph = None;
                 while let Ok(next_graph) = graph_rx.try_recv() {
+                    latest_graph = Some(next_graph);
+                }
+                if let Some(next_graph) = latest_graph {
                     graph = next_graph;
                     plan = execution_plan(&graph);
-                    cache = RuntimeCache {
-                        processes: HashMap::new(),
-                        modules: HashMap::new(),
-                    };
+                    validation = graph.validate();
+                    // 参数滑动只更新图，保留仍在使用的进程句柄与模块缓存。
+                    let process_names = graph
+                        .nodes
+                        .iter()
+                        .filter_map(|node| match &node.kind {
+                            NodeKind::Process { name, .. } => Some(name.as_str()),
+                            _ => None,
+                        })
+                        .collect::<HashSet<_>>();
+                    cache.processes.retain(|name, (_, handle)| {
+                        if process_names.contains(name.as_str()) {
+                            true
+                        } else {
+                            unsafe {
+                                let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
+                                    *handle as *mut _,
+                                ));
+                            }
+                            false
+                        }
+                    });
+                    cache.modules.retain(|(pid, _), _| {
+                        cache
+                            .processes
+                            .values()
+                            .any(|(current_pid, _)| current_pid == pid)
+                    });
                     prefix_shapes.clear();
                     prefix_reads.clear();
                     executed_nodes.clear();
@@ -131,7 +162,7 @@ impl RuntimeHandle {
                 };
                 let mut next_prefix = None;
                 let frame: Result<(Vec<OverlayShape>, HashMap<u64, Vec<u8>>), String> = (|| {
-                    evaluator.graph.validate()?;
+                    validation.clone()?;
                     if first_pass {
                         evaluator.execute_phase(&plan.prefix, true, true)?;
                         let captured_prefix_shapes = std::mem::take(&mut evaluator.shapes);
@@ -155,13 +186,22 @@ impl RuntimeHandle {
                 );
                 executed_nodes = std::mem::take(&mut evaluator.executed);
                 node_errors = std::mem::take(&mut evaluator.errors);
+                let mut execution_changed = false;
                 if let Ok(mut current) = executed_worker.lock() {
-                    *current = executed_nodes.clone();
+                    if *current != executed_nodes {
+                        current.clone_from(&executed_nodes);
+                        execution_changed = true;
+                    }
                 }
                 if let Ok(mut current) = node_errors_worker.lock() {
-                    *current = node_errors.clone();
+                    if *current != node_errors {
+                        current.clone_from(&node_errors);
+                        execution_changed = true;
+                    }
                 }
-                execution_revision_worker.fetch_add(1, Ordering::Release);
+                if execution_changed {
+                    execution_revision_worker.fetch_add(1, Ordering::Release);
+                }
                 match frame {
                     Ok((shapes, frame_reads)) => {
                         if let Some((next_prefix_shapes, next_prefix_reads)) = next_prefix {
@@ -169,18 +209,21 @@ impl RuntimeHandle {
                             prefix_reads = next_prefix_reads;
                         }
                         overlay.set_shapes(shapes);
-                        if tracks_reads {
-                            if let Ok(mut reads) = reads_worker.lock() {
+                        if let Ok(mut reads) = reads_worker.lock() {
+                            if *reads != frame_reads {
                                 *reads = frame_reads;
+                                read_revision_worker.fetch_add(1, Ordering::Release);
                             }
-                            read_revision_worker.fetch_add(1, Ordering::Release);
                         }
                         if let Ok(mut status) = status_worker.lock() {
-                            *status = if plan.has_loop {
-                                "循环运行中".to_owned()
+                            let next_status = if plan.has_loop {
+                                "循环运行中"
                             } else {
-                                "运行中".to_owned()
+                                "运行中"
                             };
+                            if status.as_str() != next_status {
+                                *status = next_status.to_owned();
+                            }
                         }
                         first_pass = false;
                         if !plan.has_loop {
@@ -1129,6 +1172,61 @@ mod tests {
         assert!(runtime.is_running());
         runtime.stop();
         assert_eq!(runtime.status(), "已停止");
+    }
+
+    #[test]
+    fn unchanged_loop_does_not_request_canvas_or_overlay_redraws() {
+        let mut graph = Graph::new();
+        let loop_node = graph.add_node(NodeKind::Loop { outputs: 1 }, 0.0, 0.0);
+        let crosshair = graph.add_node(
+            NodeKind::Crosshair {
+                size: 18.0,
+                color: 0x59C98E,
+            },
+            0.0,
+            0.0,
+        );
+        for (from, output, to) in [(1, "next", loop_node), (loop_node, "next", crosshair)] {
+            graph.edges.push(crate::model::Edge {
+                from,
+                output: output.to_owned(),
+                to,
+                input: "flow".to_owned(),
+            });
+        }
+        let overlay = SharedOverlay::new(&graph);
+        let expected_shapes = overlay.shapes();
+        overlay.set_shapes(Vec::new());
+        let mut runtime = RuntimeHandle::start(graph.clone(), overlay.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // 状态在形状发布后更新，避免只等待执行 revision 时抢在首帧发布前取样。
+        while runtime.status() != "循环运行中" {
+            assert!(Instant::now() < deadline, "循环没有开始执行");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(overlay.shapes(), expected_shapes);
+        let execution_revision = runtime.execution_revision();
+        let overlay_revision = overlay.revision();
+        thread::sleep(Duration::from_millis(80));
+        assert!(runtime.is_running());
+        assert_eq!(runtime.execution_revision(), execution_revision);
+        assert_eq!(runtime.read_revision(), 0);
+        assert_eq!(overlay.revision(), overlay_revision);
+
+        // 图仍然会重新校验；错误及恢复都应传给界面。
+        let valid_graph = graph.clone();
+        graph.nodes.push(graph.nodes[0].clone());
+        assert!(runtime.update_graph(graph));
+        while !runtime.status().starts_with("等待重试：") {
+            assert!(Instant::now() < deadline, "图修改后没有重新校验");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(runtime.update_graph(valid_graph));
+        while runtime.status() != "循环运行中" {
+            assert!(Instant::now() < deadline, "修复图后循环没有恢复");
+            thread::sleep(Duration::from_millis(5));
+        }
+        runtime.stop();
     }
 
     #[test]

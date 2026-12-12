@@ -16,7 +16,7 @@ pub const CURVE_MAX_POINTS: usize = 32;
 pub const CURVE_SAMPLES_PER_SEGMENT: usize = 16;
 const CIRCLE_SEGMENTS: usize = 48;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OverlayShape {
     Box {
         x: f32,
@@ -236,15 +236,15 @@ impl SharedOverlay {
     }
 
     pub fn update_graph(&self, graph: &Graph) {
-        let mut scene = self.scene.write().expect("overlay scene poisoned");
-        scene.shapes = overlay_shapes(graph);
-        self.revision.fetch_add(1, Ordering::Release);
+        self.set_shapes(overlay_shapes(graph));
     }
 
     pub fn set_shapes(&self, shapes: Vec<OverlayShape>) {
         let mut scene = self.scene.write().expect("overlay scene poisoned");
-        scene.shapes = shapes;
-        self.revision.fetch_add(1, Ordering::Release);
+        if scene.shapes != shapes {
+            scene.shapes = shapes;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -418,12 +418,20 @@ impl OverlayView {
         let seen_revision = shared.revision();
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
+            let mut watched_revision = seen_revision;
             loop {
                 executor.timer(Duration::from_millis(16)).await;
+                if this.upgrade().is_none() {
+                    break;
+                }
                 if crate::ui_dialog::is_open() {
                     continue;
                 }
                 let revision = revision_source.revision();
+                if revision == watched_revision {
+                    continue;
+                }
+                watched_revision = revision;
                 let Ok(keep_running) = this.update(cx, |this, cx| {
                     if this.seen_revision != revision {
                         this.seen_revision = revision;

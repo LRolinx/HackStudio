@@ -204,6 +204,8 @@ struct ColorPickerState {
 struct ProcessPickerEntry {
     pid: u32,
     name: String,
+    search_name: String,
+    search_pid: String,
     icon: Option<Arc<RenderImage>>,
 }
 
@@ -693,6 +695,7 @@ pub struct Editor {
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
+    process_picker_generation: u64,
     process_picker_search: Entity<InputState>,
     process_picker_scroll: ScrollHandle,
     _process_picker_subscription: Subscription,
@@ -830,6 +833,7 @@ impl Editor {
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
+            process_picker_generation: 0,
             process_picker_search,
             process_picker_scroll: ScrollHandle::new(),
             _process_picker_subscription: process_picker_subscription,
@@ -4632,9 +4636,9 @@ impl Editor {
         {
             return;
         }
-        self.process_picker_processes = load_process_picker_entries();
         self.process_picker_node = Some(node_id);
         self.process_picker_open = true;
+        self.refresh_process_picker(cx);
         self.process_picker_search
             .update(cx, |input, cx| input.set_content_silent("", cx));
         let search_input = self.process_picker_search.clone();
@@ -4649,12 +4653,46 @@ impl Editor {
     fn close_process_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.process_picker_open = false;
         self.process_picker_node = None;
+        self.process_picker_generation = self.process_picker_generation.wrapping_add(1);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     fn refresh_process_picker(&mut self, cx: &mut Context<Self>) {
-        self.process_picker_processes = load_process_picker_entries();
+        self.process_picker_generation = self.process_picker_generation.wrapping_add(1);
+        let generation = self.process_picker_generation;
+        let node_id = self.process_picker_node;
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::hack::list_processes() });
+        cx.spawn(async move |this, cx| {
+            let processes = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.process_picker_generation != generation
+                    || !this.process_picker_open
+                    || this.process_picker_node != node_id
+                    || !node_id.is_some_and(|id| {
+                        this.graph
+                            .node(id)
+                            .is_some_and(|node| matches!(node.kind, NodeKind::Process { .. }))
+                    })
+                {
+                    return;
+                }
+                this.process_picker_processes = processes
+                    .into_iter()
+                    .map(|process| ProcessPickerEntry {
+                        pid: process.pid,
+                        search_pid: process.pid.to_string(),
+                        search_name: process.name.to_ascii_lowercase(),
+                        name: process.name,
+                        icon: process.icon.as_ref().and_then(process_icon_to_render_image),
+                    })
+                    .collect();
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -8891,8 +8929,8 @@ impl Editor {
             .iter()
             .filter(|entry| {
                 query.is_empty()
-                    || entry.name.to_ascii_lowercase().contains(&query)
-                    || entry.pid.to_string().contains(&query)
+                    || entry.search_name.contains(&query)
+                    || entry.search_pid.contains(&query)
             })
             .collect::<Vec<_>>();
         let mut rows = div().w_full().flex().flex_col().gap(px(2.0));
@@ -9388,17 +9426,6 @@ fn ensure_flow_extension(mut path: PathBuf) -> PathBuf {
         path.set_extension("hackflow");
     }
     path
-}
-
-fn load_process_picker_entries() -> Vec<ProcessPickerEntry> {
-    crate::hack::list_processes()
-        .into_iter()
-        .map(|process| ProcessPickerEntry {
-            pid: process.pid,
-            name: process.name,
-            icon: process.icon.as_ref().and_then(process_icon_to_render_image),
-        })
-        .collect()
 }
 
 fn process_icon_to_render_image(icon: &ProcessIcon) -> Option<Arc<RenderImage>> {
