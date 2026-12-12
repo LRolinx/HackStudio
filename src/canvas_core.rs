@@ -1,4 +1,7 @@
-use gpui::{Bounds, PathBuilder, Pixels, Rgba, Window, fill, point, px, rgb, size};
+use gpui::{
+    Background, Bounds, Path, PathBuilder, Pixels, Rgba, Window, fill, linear_color_stop,
+    linear_gradient, point, px, rgb, size,
+};
 
 pub const GRID_STEP: f32 = 28.0;
 pub const PORT_INSET: f32 = 12.0;
@@ -233,27 +236,105 @@ fn paint_cubic_gradient(
 ) {
     let origin_x = f32::from(bounds.origin.x);
     let origin_y = f32::from(bounds.origin.y);
-    let estimated_length = (control_a.0 - start.0).hypot(control_a.1 - start.1)
-        + (control_b.0 - control_a.0).hypot(control_b.1 - control_a.1)
-        + (end.0 - control_b.0).hypot(end.1 - control_b.1);
-    let segments = ((estimated_length / 28.0).ceil() as u32).clamp(12, 36);
-    let mut previous = start;
-    for segment in 1..=segments {
-        let t = segment as f32 / segments as f32;
-        let current = cubic_point(start, control_a, control_b, end, t);
-        let color_t = if segment == 1 {
-            0.0
-        } else {
-            (segment as f32 - 0.5) / segments as f32
-        };
-        let mut path = PathBuilder::stroke(px(stroke_width));
-        path.move_to(point(px(origin_x + previous.0), px(origin_y + previous.1)));
-        path.line_to(point(px(origin_x + current.0), px(origin_y + current.1)));
-        if let Ok(path) = path.build() {
-            window.paint_path(path, interpolate(start_color, end_color, color_t));
-        }
-        previous = current;
+    let to_absolute = |p: (f32, f32)| (p.0 + origin_x, p.1 + origin_y);
+    let start = to_absolute(start);
+    let end = to_absolute(end);
+    if let Some(path) = cubic_wire_path(
+        start,
+        to_absolute(control_a),
+        to_absolute(control_b),
+        end,
+        stroke_width,
+    ) {
+        let background = wire_background(path.bounds, start, end, start_color, end_color);
+        window.paint_path(path, background);
     }
+}
+
+fn cubic_wire_path(
+    start: (f32, f32),
+    control_a: (f32, f32),
+    control_b: (f32, f32),
+    end: (f32, f32),
+    stroke_width: f32,
+) -> Option<Path<Pixels>> {
+    if !stroke_width.is_finite()
+        || stroke_width <= 0.0
+        || [start, control_a, control_b, end]
+            .iter()
+            .any(|p| !p.0.is_finite() || !p.1.is_finite())
+        || [control_a, control_b, end].iter().all(|p| *p == start)
+    {
+        return None;
+    }
+    let mut path = PathBuilder::stroke(px(stroke_width));
+    path.move_to(point(px(start.0), px(start.1)));
+    path.cubic_bezier_to(
+        point(px(end.0), px(end.1)),
+        point(px(control_a.0), px(control_a.1)),
+        point(px(control_b.0), px(control_b.1)),
+    );
+    path.build().ok()
+}
+
+// Anchor each color to its port, rather than the outer stroke bounds. Choosing
+// the dominant axis also keeps backwards and vertical connections consistent.
+fn wire_gradient_stops(
+    bounds: Bounds<Pixels>,
+    start: (f32, f32),
+    end: (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let (angle, first, last, low, length) = if dx.abs() >= dy.abs() && dx.abs() > f32::EPSILON {
+        (
+            if dx > 0.0 { 90.0 } else { 270.0 },
+            start.0,
+            end.0,
+            f32::from(bounds.origin.x),
+            f32::from(bounds.size.width),
+        )
+    } else if dy.abs() > f32::EPSILON {
+        (
+            if dy > 0.0 { 180.0 } else { 0.0 },
+            start.1,
+            end.1,
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.height),
+        )
+    } else {
+        return None;
+    };
+    if length <= f32::EPSILON {
+        return None;
+    }
+    let mut from = (first - low) / length;
+    let mut to = (last - low) / length;
+    if first > last {
+        from = 1.0 - from;
+        to = 1.0 - to;
+    }
+    Some((angle, from, to))
+}
+
+fn wire_background(
+    bounds: Bounds<Pixels>,
+    start: (f32, f32),
+    end: (f32, f32),
+    start_color: Rgba,
+    end_color: Rgba,
+) -> Background {
+    if start_color == end_color {
+        return start_color.into();
+    }
+    let Some((angle, from, to)) = wire_gradient_stops(bounds, start, end) else {
+        return interpolate(start_color, end_color, 0.5).into();
+    };
+    linear_gradient(
+        angle,
+        linear_color_stop(start_color, from),
+        linear_color_stop(end_color, to),
+    )
 }
 
 fn paint_edge_arrow(bounds: Bounds<Pixels>, edge: &PaintEdge, window: &mut Window) {
@@ -404,5 +485,133 @@ mod tests {
         let (a, b) = wire_controls((10.0, 20.0), (210.0, 80.0));
         assert_eq!(a, (110.0, 20.0));
         assert_eq!(b, (110.0, 80.0));
+    }
+
+    #[test]
+    fn gradient_colors_remain_anchored_to_ports_in_both_directions() {
+        for (start, end, expected_angle) in [
+            ((10.0, 20.0), (210.0, 80.0), 90.0),
+            ((210.0, 80.0), (10.0, 20.0), 270.0),
+            ((80.0, 10.0), (80.0, 210.0), 180.0),
+            ((80.0, 210.0), (80.0, 10.0), 0.0),
+            // A short backwards connection has extrema outside both ports.
+            ((30.0, 20.0), (10.0, 20.0), 270.0),
+        ] {
+            let (a, b) = wire_controls(start, end);
+            let path = cubic_wire_path(start, a, b, end, 5.0).unwrap();
+            let (angle, from, to) = wire_gradient_stops(path.bounds, start, end).unwrap();
+            assert_eq!(angle, expected_angle);
+            assert!(from >= 0.0 && to <= 1.0 && from < to);
+            let low = if angle == 90.0 || angle == 270.0 {
+                f32::from(path.bounds.origin.x)
+            } else {
+                f32::from(path.bounds.origin.y)
+            };
+            let length = if angle == 90.0 || angle == 270.0 {
+                f32::from(path.bounds.size.width)
+            } else {
+                f32::from(path.bounds.size.height)
+            };
+            let coordinate = |p: (f32, f32)| {
+                if angle == 90.0 || angle == 270.0 {
+                    p.0
+                } else {
+                    p.1
+                }
+            };
+            let actual_from = if coordinate(start) <= coordinate(end) {
+                low + from * length
+            } else {
+                low + (1.0 - from) * length
+            };
+            let actual_to = if coordinate(start) <= coordinate(end) {
+                low + to * length
+            } else {
+                low + (1.0 - to) * length
+            };
+            assert!((actual_from - coordinate(start)).abs() < 0.001);
+            assert!((actual_to - coordinate(end)).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn native_wires_keep_bezier_geometry_and_reject_empty_paths() {
+        for (start, end) in [((10.0, 20.0), (210.0, 80.0)), ((30.0, 20.0), (10.0, 20.0))] {
+            let (a, b) = wire_controls(start, end);
+            let path = cubic_wire_path(start, a, b, end, 5.0).unwrap();
+            for sample in 0..=100 {
+                let curve = cubic_point(start, a, b, end, sample as f32 / 100.0);
+                assert!(curve.0 >= f32::from(path.bounds.origin.x) - 0.2);
+                assert!(curve.0 <= f32::from(path.bounds.right()) + 0.2);
+                assert!(curve.1 >= f32::from(path.bounds.origin.y) - 0.2);
+                assert!(curve.1 <= f32::from(path.bounds.bottom()) + 0.2);
+            }
+        }
+        assert!(cubic_wire_path((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), 2.0).is_none());
+        assert!(
+            cubic_wire_path((0.0, 0.0), (1.0, 0.0), (1.0, 0.0), (1.0, 1.0), f32::NAN).is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "画布路径CPU基准：cargo test --release perf_canvas_wire -- --ignored --nocapture"]
+    fn perf_canvas_wire_tessellation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let edges = (0..64)
+            .map(|index| {
+                let start = (index as f32 * 13.0, index as f32 * 3.0);
+                let end = (start.0 + 320.0, start.1 + 180.0);
+                let (a, b) = wire_controls(start, end);
+                (start, a, b, end)
+            })
+            .collect::<Vec<_>>();
+        let frames = 16;
+        let started = Instant::now();
+        let mut segmented_paths = 0;
+        for _ in 0..frames {
+            for &(start, a, b, end) in &edges {
+                for width in [5.0, 2.0] {
+                    let estimated_length = (a.0 - start.0).hypot(a.1 - start.1)
+                        + (b.0 - a.0).hypot(b.1 - a.1)
+                        + (end.0 - b.0).hypot(end.1 - b.1);
+                    let segments = ((estimated_length / 28.0).ceil() as u32).clamp(12, 36);
+                    let mut previous = start;
+                    for segment in 1..=segments {
+                        let current =
+                            cubic_point(start, a, b, end, segment as f32 / segments as f32);
+                        let mut path = PathBuilder::stroke(px(width));
+                        path.move_to(point(px(previous.0), px(previous.1)));
+                        path.line_to(point(px(current.0), px(current.1)));
+                        black_box(path.build().unwrap());
+                        segmented_paths += 1;
+                        previous = current;
+                    }
+                }
+            }
+        }
+        let before = started.elapsed();
+        let started = Instant::now();
+        let mut native_paths = 0;
+        for _ in 0..frames {
+            for &(start, a, b, end) in &edges {
+                for width in [5.0, 2.0] {
+                    let path = cubic_wire_path(start, a, b, end, width).unwrap();
+                    black_box(wire_background(
+                        path.bounds,
+                        start,
+                        end,
+                        rgb(0x4C9AFF),
+                        rgb(0xFF8A3D),
+                    ));
+                    black_box(path);
+                    native_paths += 1;
+                }
+            }
+        }
+        let after = started.elapsed();
+        println!(
+            "{frames} frames x 64 wires: segmented {segmented_paths} paths/{before:?}, native {native_paths} paths/{after:?}"
+        );
     }
 }
