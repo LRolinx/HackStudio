@@ -952,10 +952,10 @@ impl NodeKind {
                 address,
                 offsets,
                 mode,
-                radius,
                 center_range,
+                ..
             } => format!(
-                "{} · 初筛 ±{radius:.1} · 中心 ±{center_range:.1} · 0x{address:X} [{offsets}]",
+                "{} · 中心 ±{center_range:.1} · 0x{address:X} [{offsets}]",
                 match mode {
                     TargetFinderMode::Trail => "轨迹围圈",
                 }

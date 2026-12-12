@@ -16,9 +16,10 @@ const CHUNK_BYTES: usize = 1024 * 1024;
 const PAGE_BYTES: usize = 4096;
 const CANCELLED: &str = "目标坐标查找已停止";
 
-// Only matching XYZ start addresses survive the initial pass; no float snapshot.
+// Unknown floats need no baseline values for a spatial filter.
 pub struct TargetCoordinateScan {
-    addresses: Vec<usize>,
+    ranges: Vec<std::ops::Range<usize>>,
+    excluded: Option<usize>,
     scanned_float_count: usize,
     center_range: f32,
 }
@@ -206,23 +207,18 @@ fn visit_xyz_windows(
 impl TargetCoordinateScan {
     pub fn scan(
         handle: HANDLE,
-        center: [f32; 3],
-        range: f32,
         center_range: f32,
         cancel: &AtomicBool,
         mut report: impl FnMut(usize, usize),
     ) -> Result<Self, String> {
         check_cancel(cancel)?;
-        if center.iter().any(|value| !value.is_finite())
-            || !range.is_finite()
-            || !(0.5..=10_000.0).contains(&range)
-            || !center_range.is_finite()
-            || !(0.5..=10_000.0).contains(&center_range)
-        {
-            return Err("自身坐标或坐标筛选范围无效".to_owned());
+        if !center_range.is_finite() || !(0.5..=10_000.0).contains(&center_range) {
+            return Err("中心范围无效".to_owned());
         }
+        let mut buffer = vec![0; CHUNK_BYTES];
         let mut scan = Self {
-            addresses: Vec::new(),
+            ranges: Vec::new(),
+            excluded: None,
             scanned_float_count: 0,
             center_range,
         };
@@ -251,39 +247,45 @@ impl TargetCoordinateScan {
                         || value == PAGE_EXECUTE_READWRITE.0 || value == PAGE_EXECUTE_WRITECOPY.0);
             if info.State == MEM_COMMIT && readable {
                 let start = cursor.max(info.BaseAddress as usize).saturating_add(3) & !3;
-                visit_xyz_windows(handle, start, region_end & !3, cancel, |address, xyz| {
-                    scan.scanned_float_count = scan.scanned_float_count.saturating_add(1);
-                    if xyz.iter().zip(center).all(|(value, origin)| {
-                        value.is_finite() && (*value - origin).abs() <= range
-                    }) {
-                        scan.addresses
-                            .try_reserve(1)
-                            .map_err(|error| format!("保存目标候选地址失败：{error}"))?;
-                        scan.addresses.push(address);
+                let mut address = start;
+                let end = region_end & !3;
+                while address < end {
+                    check_cancel(cancel)?;
+                    let mut len = (end - address).min(CHUNK_BYTES);
+                    if !read_into(handle, address, &mut buffer[..len]) {
+                        len = len.min(PAGE_BYTES - address % PAGE_BYTES);
+                        if !read_into(handle, address, &mut buffer[..len]) {
+                            address += len;
+                            continue;
+                        }
                     }
-                    if address & 0xFFFF == 0
-                        && last_report.elapsed() >= std::time::Duration::from_millis(150)
-                    {
-                        report(scan.scanned_float_count, scan.addresses.len());
+                    if let Some(last) = scan.ranges.last_mut().filter(|r| r.end == address) {
+                        last.end += len;
+                    } else {
+                        scan.ranges.push(address..address + len);
+                    }
+                    scan.scanned_float_count += len / 4;
+                    address += len;
+                    if last_report.elapsed() >= std::time::Duration::from_millis(150) {
+                        report(scan.scanned_float_count, scan.candidate_count());
                         last_report = std::time::Instant::now();
                     }
-                    Ok(())
-                })?;
+                }
             }
             if region_end <= cursor {
                 break;
             }
             cursor = region_end;
         }
-        report(scan.scanned_float_count, scan.addresses.len());
-        if scan.addresses.is_empty() {
-            return Err("自身坐标范围内没有 XYZ 候选，请扩大初筛范围后重试".to_owned());
+        report(scan.scanned_float_count, scan.candidate_count());
+        if scan.ranges.is_empty() {
+            return Err("没有可读取的单浮点地址".to_owned());
         }
         Ok(scan)
     }
 
     pub fn candidate_count(&self) -> usize {
-        self.addresses.len()
+        self.scanned_float_count
     }
 
     pub fn center_range(&self) -> f32 {
@@ -291,7 +293,7 @@ impl TargetCoordinateScan {
     }
 
     pub fn exclude_address(&mut self, address: usize) {
-        self.addresses.retain(|candidate| *candidate != address);
+        self.excluded = Some(address);
     }
 
     pub fn scanned_float_count(&self) -> usize {
@@ -307,26 +309,18 @@ impl TargetCoordinateScan {
         check_cancel(cancel)?;
         let center = trail_geometry(points)?.center;
         let mut candidates = Vec::new();
-        let mut first = 0;
-        while first < self.addresses.len() {
-            check_cancel(cancel)?;
-            let start = self.addresses[first];
-            let mut end = first + 1;
-            while end < self.addresses.len() && self.addresses[end] - start < 64 * 1024 {
-                end += 1;
+        for range in &self.ranges {
+            if range.len() < 12 {
+                continue;
             }
-            let mut next = first;
             visit_xyz_windows(
                 handle,
-                start,
-                self.addresses[end - 1] + 4,
+                range.start,
+                range.end - 8,
                 cancel,
                 |address, xyz| {
-                    while next < end && self.addresses[next] < address {
-                        next += 1;
-                    }
-                    if next < end
-                        && self.addresses[next] == address
+                    if (xyz[0] - center[0]).abs() <= self.center_range
+                        && Some(address) != self.excluded
                         && xyz.iter().all(|value| value.is_finite())
                         && (xyz[0] - center[0]).hypot(xyz[1] - center[1]) <= self.center_range
                         && (xyz[2] - center[2]).abs() <= self.center_range
@@ -343,7 +337,6 @@ impl TargetCoordinateScan {
                     Ok(())
                 },
             )?;
-            first = end;
         }
         candidates.sort_by(|left, right| {
             left.coordinate[2]
@@ -460,7 +453,10 @@ mod tests {
         let square_corner = memory.put(64, [1.8, 1.8, 4.0]);
         let above = memory.put(96, [0.0, 0.0, 6.1]);
         let scan = TargetCoordinateScan {
-            addresses: vec![inside, boundary, square_corner, above],
+            ranges: [inside, boundary, square_corner, above]
+                .map(|a| a..a + 12)
+                .to_vec(),
+            excluded: None,
             scanned_float_count: 4,
             center_range: 2.0,
         };
@@ -479,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn initial_scan_keeps_only_xyz_in_range_and_trail_rereads_those_addresses() {
+    fn unknown_scan_accepts_coordinates_that_move_into_the_trail() {
         let memory = TestMemory::new(PAGE_BYTES);
         let center = [120_123.25, -234_567.5, 345_678.75];
         let inside = memory.put(0, [center[0] + 1.0, center[1] + 1.0, center[2]]);
@@ -488,13 +484,8 @@ mod tests {
         let edge = memory.put(96, [center[0] - 10.0, center[1] + 10.0, center[2] - 10.0]);
         let cancel = AtomicBool::new(false);
         let handle = unsafe { GetCurrentProcess() };
-        let scan =
-            TargetCoordinateScan::scan(handle, center, 10.0, 10.0, &cancel, |_, _| {}).unwrap();
-        assert!(scan.addresses.contains(&inside));
-        assert!(scan.addresses.contains(&edge));
-        assert!(!scan.addresses.contains(&outside));
-        assert!(!scan.addresses.contains(&wrong_z));
-
+        let scan = TargetCoordinateScan::scan(handle, 10.0, &cancel, |_, _| {}).unwrap();
+        assert!(scan.ranges.iter().any(|r| r.contains(&wrong_z)));
         memory.put(0, [center[0] + 2.0, center[1] + 2.0, center[2]]);
         memory.put(32, [center[0] + 1.0, center[1] + 1.0, center[2]]);
         let trail = [
@@ -509,10 +500,11 @@ mod tests {
             .find(|candidate| candidate.address == inside)
             .unwrap();
         assert_eq!(live.coordinate[0], center[0] + 2.0);
+        assert!(found.iter().any(|c| c.address == outside));
         assert!(
             !found
                 .iter()
-                .any(|candidate| candidate.address == outside || candidate.address == edge)
+                .any(|candidate| candidate.address == wrong_z || candidate.address == edge)
         );
         assert!(
             found
@@ -531,11 +523,10 @@ mod tests {
         }
         let handle = unsafe { GetCurrentProcess() };
         let cancel = AtomicBool::new(false);
-        let scan =
-            TargetCoordinateScan::scan(handle, center, 0.5, 0.5, &cancel, |_, _| {}).unwrap();
+        let scan = TargetCoordinateScan::scan(handle, 0.5, &cancel, |_, _| {}).unwrap();
         assert!(scan.candidate_count() >= count);
         let last_address = memory.base as usize + (count - 1) * 12;
-        assert!(scan.addresses.binary_search(&last_address).is_ok());
+        assert!(scan.ranges.iter().any(|r| r.contains(&last_address)));
 
         // Move one of the saved candidates into a new enclosure before filtering.
         let moved = [center[0] + 100.0, center[1] + 100.0, center[2]];
@@ -593,13 +584,14 @@ mod tests {
         assert!(validate_trail(&[[0.0; 3], [f32::NAN; 3], [1.0; 3]]).is_err());
         let cancel = AtomicBool::new(true);
         assert!(
-            TargetCoordinateScan::scan(HANDLE::default(), [1.0; 3], 20.0, 20.0, &cancel, |_, _| {
+            TargetCoordinateScan::scan(HANDLE::default(), 20.0, &cancel, |_, _| {
                 panic!("cancelled scan read memory")
             })
             .is_err()
         );
         let scan = TargetCoordinateScan {
-            addresses: vec![1],
+            ranges: Vec::new(),
+            excluded: None,
             scanned_float_count: 1,
             center_range: 0.5,
         };

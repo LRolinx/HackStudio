@@ -120,7 +120,6 @@ enum NodeField {
     MatrixOffsets,
     TargetAddress,
     TargetOffsets,
-    TargetRadius,
     TargetCenterRange,
     SelfAddress,
     SelfOffsets,
@@ -846,10 +845,10 @@ impl TargetOverlayStep {
     fn title(self) -> &'static str {
         match self {
             Self::Ready => "步骤 1/6 · 等待准备",
-            Self::InitialScan => "步骤 2/6 · 坐标初筛",
+            Self::InitialScan => "步骤 2/6 · 未知单浮点扫描",
             Self::RecordTrail => "步骤 3/6 · 记录轨迹",
             Self::CenterFilter => "步骤 4/6 · 中心范围过滤",
-            Self::BulkFilter => "步骤 5/6 · 批量筛选",
+            Self::BulkFilter => "步骤 5/6 · 批量筛选 · 分半锁定与排除",
             Self::Selection => "步骤 6/6 · 选择地址",
         }
     }
@@ -863,7 +862,7 @@ impl TargetOverlayStep {
                 "按住 / 再松 * 过滤中心范围",
             ],
             Self::BulkFilter => [
-                "松 -/+ 切换 · 按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半",
+                "按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半",
                 "按 * 再松 - 移上半 · 按 * 再松 + 移下半 · /再松*前进 · *再松/返回",
             ],
             Self::Selection => [
@@ -1471,7 +1470,6 @@ struct TargetCalibrationState {
 enum SelfFinderPhase {
     Ready,
     Scanning,
-    AwaitFilter,
     Filter,
     Filtering,
     PreparingCandidates,
@@ -1484,7 +1482,7 @@ impl SelfFinderPhase {
         match self {
             Self::Ready => "步骤 1/5 · 等待准备",
             Self::Scanning => "步骤 2/5 · 未知单浮点初筛",
-            Self::AwaitFilter => "步骤 2/5 · 初筛完成，等待下一步",
+
             Self::Filter => "步骤 3/5 · Z 数值过滤",
             Self::Filtering => "步骤 3/5 · 正在过滤 Z 数值",
             Self::PreparingCandidates => "步骤 3/5 · 正在整理候选地址",
@@ -1503,10 +1501,10 @@ impl SelfFinderPhase {
     fn help(self) -> [&'static str; 2] {
         match self {
             Self::Ready => ["按住 / 再松 * 开始未知单浮点扫描", ""],
-            Self::AwaitFilter => ["按住 / 再松 * 进入 Z 过滤 · 按住 * 再松 / 返回待命", ""],
+
             Self::Filter => [
                 "松 +：Z 增加 · 松 -：Z 减少 · 松 /：无变化 · 松 *：有变化",
-                "/ 再松 * 进入分半筛选 · * 再松 / 返回初筛结果",
+                "/ 再松 * 进入分半筛选 · * 再松 / 返回待命",
             ],
             Self::BulkFilter => [
                 "按 / 再松 - 锁/解上半 · 按 / 再松 + 锁/解下半 · 松 -/+ 切换地址，跳跃确认",
@@ -1845,9 +1843,6 @@ impl Editor {
                 *offsets = text.trim().to_owned();
                 true
             }
-            (NodeKind::TargetFinder { radius, .. }, NodeField::TargetRadius) => {
-                set_f32_field(&text, 0.5, 10_000.0, radius)
-            }
             (NodeKind::TargetFinder { center_range, .. }, NodeField::TargetCenterRange) => {
                 set_f32_field(&text, 0.5, 10_000.0, center_range)
             }
@@ -2051,9 +2046,6 @@ impl Editor {
                 format!("0x{address:X}")
             }
             (NodeKind::TargetFinder { offsets, .. }, NodeField::TargetOffsets) => offsets.clone(),
-            (NodeKind::TargetFinder { radius, .. }, NodeField::TargetRadius) => {
-                format!("{radius:.1}")
-            }
             (NodeKind::TargetFinder { center_range, .. }, NodeField::TargetCenterRange) => {
                 format!("{center_range:.1}")
             }
@@ -4618,7 +4610,6 @@ impl Editor {
             NodeKind::TargetFinder {
                 address,
                 offsets,
-                radius,
                 center_range,
                 ..
             } => {
@@ -4634,16 +4625,6 @@ impl Editor {
                         NodeField::TargetOffsets,
                         "偏移",
                         offsets,
-                        cx,
-                    ))
-                    .child(self.slider_field_row(
-                        node,
-                        NodeField::TargetRadius,
-                        "初筛 ±",
-                        *radius,
-                        0.5,
-                        10_000.0,
-                        &format!("{radius:.1}"),
                         cx,
                     ))
                     .child(self.slider_field_row(
@@ -6082,7 +6063,7 @@ impl Editor {
                 div()
                     .text_size(px(9.0))
                     .text_color(rgb(COLOR_MUTED))
-                    .child("按键说明显示在屏幕顶部"),
+                    .child("按键说明显示在窗口底部"),
             )
             .into_any_element()
     }
@@ -6377,7 +6358,14 @@ impl Editor {
                 executor.timer(std::time::Duration::from_millis(150)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
-                        if poll_cancel.load(Ordering::Acquire) || !this.target_job.as_ref().is_some_and(|job|Arc::ptr_eq(&job.cancel,&poll_cancel)) { return false; }
+                        if poll_cancel.load(Ordering::Acquire)
+                            || !this
+                                .target_job
+                                .as_ref()
+                                .is_some_and(|job| Arc::ptr_eq(&job.cancel, &poll_cancel))
+                        {
+                            return false;
+                        }
                         let Some(result) = this.target_job.as_ref().and_then(|job| {
                             match job.receiver.try_recv() {
                                 Ok(result) => Some(result),
@@ -6427,9 +6415,7 @@ impl Editor {
                                 this.status = if let Some(error) = search_error {
                                     format!("标记点中心筛选失败：{error}")
                                 } else {
-                                    format!(
-                                        "标记点中心筛选完成 · 剩余候选地址：{candidate_count} 个 · 按住 / 再松开 * 进入选择"
-                                    )
+                                    format!("已进入分半锁定与排除 · 剩余 {candidate_count} 条")
                                 };
                                 if start_preview {
                                     this.start_target_preview(cx);
@@ -6553,17 +6539,14 @@ impl Editor {
     }
 
     fn select_target_preview(&mut self, next: bool, cx: &mut Context<Self>) {
-        let Some((target_node, candidate, index, count, phase)) = self
+        let Some((target_node, candidate, index, count)) = self
             .target_calibration
             .as_mut()
             .filter(|state| {
                 state.preview_ready
-                    && matches!(
-                        state.phase,
-                        TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
-                    )
+                    && state.phase == TargetFinderPhase::Selection
+                    && !state.candidates.is_empty()
             })
-            .filter(|state| !state.candidates.is_empty())
             .map(|state| {
                 if next {
                     state.preview_index = (state.preview_index + 1) % state.candidates.len();
@@ -6576,15 +6559,12 @@ impl Editor {
                     state.candidates[state.preview_index].clone(),
                     state.preview_index,
                     state.candidates.len(),
-                    state.phase,
                 )
             })
         else {
             return;
         };
-        if phase == TargetFinderPhase::Selection {
-            let _ = self.apply_target_candidate(target_node, candidate.clone());
-        }
+        let _ = self.apply_target_candidate(target_node, candidate.clone());
         self.status = format!(
             "目标候选 {}/{} · 0x{:X} · X {:.2} Y {:.2} Z {:.2}",
             index + 1,
@@ -6651,16 +6631,17 @@ impl Editor {
                 {
                     return None;
                 }
-                let split = state.candidates.len().div_ceil(2);
                 drop(state.freeze_worker.take());
                 state.locked_halves = [false; 2];
-                state.message = None;
-                match half {
-                    TargetCandidateHalf::Upper => {
-                        state.candidates = state.candidates.split_off(split);
-                    }
-                    TargetCandidateHalf::Lower => state.candidates.truncate(split),
-                }
+                let count = state.candidates.len();
+                let keep = crate::self_scan::retained_half_range(
+                    count,
+                    matches!(half, TargetCandidateHalf::Lower),
+                );
+                state.message =
+                    (count <= 2).then(|| "剩余不超过 2 条，请按下一步选择地址".to_owned());
+                state.candidates.truncate(keep.end);
+                state.candidates.drain(..keep.start);
                 state.preview_index = 0;
                 let candidate = (state.phase == TargetFinderPhase::Selection)
                     .then(|| state.candidates.first().cloned())
@@ -6865,12 +6846,9 @@ impl Editor {
         let count = state.candidates.len();
         let locked_halves = state.locked_halves;
         let index = state.preview_index;
-        let mut candidate = matches!(
-            phase,
-            TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
-        )
-        .then(|| state.candidates.get(index).cloned())
-        .flatten();
+        let mut candidate = (phase == TargetFinderPhase::Selection)
+            .then(|| state.candidates.get(index).cloned())
+            .flatten();
         let scanned_float_count = state.scanned_float_count;
         let freeze_error = state
             .freeze_worker
@@ -6894,7 +6872,8 @@ impl Editor {
         let status = state.message.clone().unwrap_or_else(|| match step {
             TargetOverlayStep::Ready => "准备好后开始".to_owned(),
             TargetOverlayStep::RecordTrail => "围绕目标记录标记点".to_owned(),
-            TargetOverlayStep::BulkFilter | TargetOverlayStep::Selection => {
+            TargetOverlayStep::BulkFilter => format!("剩余 {count} 条 · 锁定半区后观察目标移动"),
+            TargetOverlayStep::Selection => {
                 if count == 0 {
                     "当前没有候选地址".to_owned()
                 } else {
@@ -7048,7 +7027,9 @@ impl Editor {
                                 voice::key_feedback();
                                 this.edit_target_trail_point(action == FinderAction::Plus, cx);
                             }
-                            FinderAction::Plus | FinderAction::Minus if bulk => {
+                            FinderAction::Plus | FinderAction::Minus
+                                if phase == TargetFinderPhase::Selection =>
+                            {
                                 voice::key_feedback();
                                 this.select_target_preview(action == FinderAction::Plus, cx);
                             }
@@ -7114,16 +7095,10 @@ impl Editor {
             cx.notify();
             return;
         }
-        let Some((radius, center_range)) =
-            self.graph.node(node_id).and_then(|node| match node.kind {
-                NodeKind::TargetFinder {
-                    radius,
-                    center_range,
-                    ..
-                } => Some((radius, center_range)),
-                _ => None,
-            })
-        else {
+        let Some(center_range) = self.graph.node(node_id).and_then(|node| match node.kind {
+            NodeKind::TargetFinder { center_range, .. } => Some(center_range),
+            _ => None,
+        }) else {
             self.show_target_finder_notice("找目标坐标节点不存在", cx);
             return;
         };
@@ -7205,14 +7180,6 @@ impl Editor {
             return;
         }
 
-        let initial_position = match self.read_camera_position(camera_node, pid) {
-            Ok(position) => position,
-            Err(error) => {
-                self.show_target_finder_notice(format!("读取自身坐标失败：{error}"), cx);
-                return;
-            }
-        };
-
         let preview_handle = match TargetProcessHandle::open(pid) {
             Ok(handle) => handle,
             Err(error) => {
@@ -7245,7 +7212,7 @@ impl Editor {
         worker_overlay.publish(
             &overlay,
             TargetOverlayStep::InitialScan,
-            format!("自身 XYZ ±{radius:.1} 范围初筛中"),
+            "正在扫描全部未知单浮点".to_owned(),
             Vec::new(),
         );
         self.overlay.set_enabled(true);
@@ -7271,8 +7238,6 @@ impl Editor {
                 };
             let mut scan = match crate::target_scan::TargetCoordinateScan::scan(
                 handle.0,
-                initial_position,
-                radius,
                 center_range,
                 &worker_cancel,
                 |scanned, remaining| {
@@ -7422,7 +7387,7 @@ impl Editor {
             preview_ready: false,
             cancel,
         });
-        self.status = "目标坐标查找已启动：正在按自身坐标范围初筛".to_owned();
+        self.status = "目标坐标查找已启动：正在扫描全部未知单浮点".to_owned();
         self.poll_target_lookup(cx);
         cx.notify();
     }
@@ -11701,6 +11666,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(footer.iter().any(|(_, text)| text.contains("锁/解上半")));
+        assert!(footer.iter().all(|(_, text)| !text.contains("切换")));
         assert!(footer.iter().all(|(bottom, _)| *bottom < 10.0));
         assert!(
             !rows

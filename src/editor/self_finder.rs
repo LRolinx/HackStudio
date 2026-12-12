@@ -147,7 +147,7 @@ impl Editor {
                                 match event {
                                     SelfScanEvent::Scanned(count) => {
                                         state.initial_count = count;
-                                        state.phase = SelfFinderPhase::AwaitFilter;
+                                        state.phase = SelfFinderPhase::Filter;
                                     }
                                     SelfScanEvent::Filtered(count) => {
                                         state.phase = SelfFinderPhase::Filter;
@@ -264,12 +264,6 @@ impl Editor {
                     SelfFinderPhase::Ready => {
                         self.send_self_scan(SelfScanCommand::Scan, SelfFinderPhase::Scanning)
                     }
-                    SelfFinderPhase::AwaitFilter => {
-                        if let Some(state) = self.self_calibration.as_mut() {
-                            state.phase = SelfFinderPhase::Filter;
-                            state.message = None;
-                        }
-                    }
                     SelfFinderPhase::Filter => self.send_self_scan(
                         SelfScanCommand::Candidates,
                         SelfFinderPhase::PreparingCandidates,
@@ -301,7 +295,7 @@ impl Editor {
             }
             FinderAction::Previous => {
                 voice::key_feedback();
-                if phase == SelfFinderPhase::AwaitFilter {
+                if phase == SelfFinderPhase::Filter {
                     self.start_self_finder(node_id, cx);
                     return;
                 }
@@ -312,7 +306,6 @@ impl Editor {
                             state.message = Some("已在第一步".to_owned());
                             SelfFinderPhase::Ready
                         }
-                        SelfFinderPhase::Filter => SelfFinderPhase::AwaitFilter,
                         SelfFinderPhase::BulkFilter => {
                             drop(state.freeze_worker.take());
                             state.locked_halves = [false; 2];
@@ -455,7 +448,7 @@ impl Editor {
         let message = state.message.clone();
         let status = match phase {
             SelfFinderPhase::Ready => "准备好后开始".to_owned(),
-            SelfFinderPhase::AwaitFilter => "初筛已完成，按下一步进入 Z 数值过滤".to_owned(),
+
             SelfFinderPhase::Filter => "对照上一轮数值持续过滤，候选数量由用户决定".to_owned(),
             SelfFinderPhase::BulkFilter | SelfFinderPhase::Selection => {
                 let keep = retained_half_range(candidates, true).len();
