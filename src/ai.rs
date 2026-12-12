@@ -1269,6 +1269,7 @@ pub fn node_kind_from_ai(kind: &str, props: &Value) -> Result<NodeKind, String> 
             offsets: prop_string(props, "offsets", ""),
             mode: TargetFinderMode::Trail,
             radius: prop_f32(props, "radius", 500.0).clamp(0.5, 10_000.0),
+            center_range: prop_f32(props, "center_range", 50.0).clamp(0.5, 10_000.0),
         },
         "write_memory" | "write" | "写入内存链" => NodeKind::WriteMemory {
             address: prop_u64(props, "address", 0),
@@ -1454,6 +1455,7 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             offsets,
             mode,
             radius,
+            center_range,
         } => {
             if props.get("address").is_some() {
                 *address = prop_u64(props, "address", *address);
@@ -1464,6 +1466,9 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
             *mode = TargetFinderMode::Trail;
             if props.get("radius").is_some() {
                 *radius = prop_f32(props, "radius", *radius).clamp(0.5, 10_000.0);
+            }
+            if props.get("center_range").is_some() {
+                *center_range = prop_f32(props, "center_range", *center_range).clamp(0.5, 10_000.0);
             }
             Ok(())
         }

@@ -282,6 +282,8 @@ pub enum NodeKind {
         #[serde(default)]
         mode: TargetFinderMode,
         radius: f32,
+        #[serde(default = "default_target_center_range")]
+        center_range: f32,
     },
     WriteMemory {
         address: u64,
@@ -355,6 +357,10 @@ pub enum NodeKind {
 
 fn default_read_count() -> u32 {
     1
+}
+
+fn default_target_center_range() -> f32 {
+    50.0
 }
 
 fn default_output_count() -> u32 {
@@ -703,8 +709,9 @@ impl NodeKind {
                 offsets,
                 mode,
                 radius,
+                center_range,
             } => Some(format!(
-                "0x{address:X} ; {offsets} ; {} ; {radius:.1}",
+                "0x{address:X} ; {offsets} ; {} ; {radius:.1} ; {center_range:.1}",
                 match mode {
                     TargetFinderMode::Trail => "trail",
                 }
@@ -810,7 +817,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
             Self::MatrixFinder { .. } => "可编辑的矩阵地址、偏移链和读取结果",
-            Self::TargetFinder { .. } => "自身坐标范围初筛后，以轨迹围圈筛选目标 XYZ",
+            Self::TargetFinder { .. } => "自身坐标范围初筛后，以轨迹中心范围筛选目标 XYZ",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
             Self::Crosshair { .. } => "尺寸, 颜色",
@@ -864,8 +871,9 @@ impl NodeKind {
                 offsets,
                 mode,
                 radius,
+                center_range,
             } => format!(
-                "{} · {radius:.1} · 0x{address:X} [{offsets}]",
+                "{} · 初筛 ±{radius:.1} · 中心 ±{center_range:.1} · 0x{address:X} [{offsets}]",
                 match mode {
                     TargetFinderMode::Trail => "轨迹围圈",
                 }
@@ -1039,9 +1047,10 @@ impl NodeKind {
                 offsets,
                 mode,
                 radius,
+                center_range,
             } => {
                 let parts = text.split(';').map(str::trim).collect::<Vec<_>>();
-                if parts.len() != 4 {
+                if !matches!(parts.len(), 4 | 5) {
                     return false;
                 }
                 let Some(next_address) = parse_address(parts[0]) else {
@@ -1053,10 +1062,22 @@ impl NodeKind {
                 if !next_radius.is_finite() {
                     return false;
                 }
+                let next_center_range = if parts.len() == 5 {
+                    let Ok(value) = parts[4].parse::<f32>() else {
+                        return false;
+                    };
+                    if !value.is_finite() {
+                        return false;
+                    }
+                    value.clamp(0.5, 10_000.0)
+                } else {
+                    *center_range
+                };
                 *address = next_address;
                 *offsets = parts[1].to_owned();
                 *mode = TargetFinderMode::Trail;
                 *radius = next_radius.clamp(0.5, 10_000.0);
+                *center_range = next_center_range;
                 true
             }
             Self::WriteMemory {
@@ -1740,6 +1761,7 @@ mod tests {
             offsets: String::new(),
             mode: TargetFinderMode::Trail,
             radius: 20.0,
+            center_range: 50.0,
         };
         assert_eq!(target.inputs()[1].kind, PortKind::Process);
         assert_eq!(target.inputs()[2].name, "camera");

@@ -20,6 +20,101 @@ const CANCELLED: &str = "目标坐标查找已停止";
 pub struct TargetCoordinateScan {
     addresses: Vec<usize>,
     scanned_float_count: usize,
+    center_range: f32,
+}
+
+fn cross2(left: [f64; 2], right: [f64; 2]) -> f64 {
+    left[0] * right[1] - left[1] * right[0]
+}
+
+fn trail_center_fallback(points: &[[f32; 3]]) -> [f32; 3] {
+    let area_twice = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(points.len())
+        .map(|(a, b)| a[0] as f64 * b[1] as f64 - b[0] as f64 * a[1] as f64)
+        .sum::<f64>();
+    if area_twice.abs() > 1e-9 {
+        let [center_x, center_y] = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(points.len())
+            .fold([0.0, 0.0], |mut sum, (a, b)| {
+                let cross = a[0] as f64 * b[1] as f64 - b[0] as f64 * a[1] as f64;
+                sum[0] += (a[0] as f64 + b[0] as f64) * cross;
+                sum[1] += (a[1] as f64 + b[1] as f64) * cross;
+                sum
+            });
+        return [
+            (center_x / (3.0 * area_twice)) as f32,
+            (center_y / (3.0 * area_twice)) as f32,
+            points.iter().map(|point| point[2]).sum::<f32>() / points.len() as f32,
+        ];
+    }
+    std::array::from_fn(|axis| {
+        points.iter().map(|point| point[axis]).sum::<f32>() / points.len() as f32
+    })
+}
+
+fn trail_intersection_center(points: &[[f32; 3]]) -> [f32; 3] {
+    let mut opposite_lines = Vec::<([f64; 3], [f64; 3])>::new();
+    if points.len() % 2 == 0 {
+        let half = points.len() / 2;
+        for index in 0..half {
+            opposite_lines.push((
+                points[index].map(f64::from),
+                points[index + half].map(f64::from),
+            ));
+        }
+    } else {
+        let half = points.len() / 2;
+        for index in 0..points.len() {
+            let edge_start = (index + half) % points.len();
+            let edge_end = (edge_start + 1) % points.len();
+            let midpoint = std::array::from_fn(|axis| {
+                (points[edge_start][axis] as f64 + points[edge_end][axis] as f64) / 2.0
+            });
+            opposite_lines.push((points[index].map(f64::from), midpoint));
+        }
+    }
+
+    let mut intersections = Vec::<[f64; 3]>::new();
+    for first in 0..opposite_lines.len() {
+        let (a, b) = opposite_lines[first];
+        let direction_a = [b[0] - a[0], b[1] - a[1]];
+        for (c, d) in opposite_lines.iter().skip(first + 1).copied() {
+            let direction_b = [d[0] - c[0], d[1] - c[1]];
+            let denominator = cross2(direction_a, direction_b);
+            let scale = (direction_a[0].hypot(direction_a[1])
+                * direction_b[0].hypot(direction_b[1]))
+            .max(1.0);
+            if denominator.abs() <= scale * 1e-12 {
+                continue;
+            }
+            let between_starts = [c[0] - a[0], c[1] - a[1]];
+            let along_a = cross2(between_starts, direction_b) / denominator;
+            let along_b = cross2(between_starts, direction_a) / denominator;
+            if !(-1e-9..=1.0 + 1e-9).contains(&along_a) || !(-1e-9..=1.0 + 1e-9).contains(&along_b)
+            {
+                continue;
+            }
+            let z_a = a[2] + along_a * (b[2] - a[2]);
+            let z_b = c[2] + along_b * (d[2] - c[2]);
+            intersections.push([
+                a[0] + along_a * direction_a[0],
+                a[1] + along_a * direction_a[1],
+                (z_a + z_b) / 2.0,
+            ]);
+        }
+    }
+
+    if intersections.is_empty() {
+        return trail_center_fallback(points);
+    }
+    std::array::from_fn(|axis| {
+        (intersections.iter().map(|point| point[axis]).sum::<f64>() / intersections.len() as f64)
+            as f32
+    })
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
@@ -99,6 +194,7 @@ impl TargetCoordinateScan {
         handle: HANDLE,
         center: [f32; 3],
         range: f32,
+        center_range: f32,
         cancel: &AtomicBool,
         mut report: impl FnMut(usize, usize),
     ) -> Result<Self, String> {
@@ -106,12 +202,15 @@ impl TargetCoordinateScan {
         if center.iter().any(|value| !value.is_finite())
             || !range.is_finite()
             || !(0.5..=10_000.0).contains(&range)
+            || !center_range.is_finite()
+            || !(0.5..=10_000.0).contains(&center_range)
         {
-            return Err("自身坐标或初筛范围无效".to_owned());
+            return Err("自身坐标或坐标筛选范围无效".to_owned());
         }
         let mut scan = Self {
             addresses: Vec::new(),
             scanned_float_count: 0,
+            center_range,
         };
         let mut cursor = 0x10000usize;
         let mut last_report = std::time::Instant::now();
@@ -189,18 +288,7 @@ impl TargetCoordinateScan {
     ) -> Result<Vec<TargetCoordinateCandidate>, String> {
         check_cancel(cancel)?;
         validate_trail(points)?;
-        let min_height = points
-            .iter()
-            .map(|point| point[2])
-            .fold(f32::INFINITY, f32::min);
-        let max_height = points
-            .iter()
-            .map(|point| point[2])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let center = [
-            points.iter().map(|point| point[0] as f64).sum::<f64>() / points.len() as f64,
-            points.iter().map(|point| point[1] as f64).sum::<f64>() / points.len() as f64,
-        ];
+        let center = trail_intersection_center(points);
         let mut candidates = Vec::new();
         let mut first = 0;
         while first < self.addresses.len() {
@@ -223,13 +311,17 @@ impl TargetCoordinateScan {
                     if next < end
                         && self.addresses[next] == address
                         && xyz.iter().all(|value| value.is_finite())
-                        && (min_height..=max_height).contains(&xyz[2])
+                        && xyz
+                            .iter()
+                            .zip(center)
+                            .all(|(value, origin)| (*value - origin).abs() <= self.center_range)
                         && point_in_trail([xyz[0], xyz[1]], points)
                     {
                         candidates.push(TargetCoordinateCandidate {
                             address,
                             coordinate: xyz,
-                            distance: ((xyz[0] as f64 - center[0]).hypot(xyz[1] as f64 - center[1]))
+                            distance: ((xyz[0] as f64 - center[0] as f64)
+                                .hypot(xyz[1] as f64 - center[1] as f64))
                                 as f32,
                         });
                     }
@@ -245,10 +337,10 @@ impl TargetCoordinateScan {
                 .then_with(|| left.address.cmp(&right.address))
         });
         if candidates.is_empty() {
-            return Err(
-                "轨迹圈内及标记点高度范围内没有候选，请调整初筛范围、围圈位置或标记点高度后重新查找"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "标记点交点 ±{:.1} 范围内没有候选，请调整坐标范围或标记点后重新查找",
+                self.center_range
+            ));
         }
         Ok(candidates)
     }
@@ -346,7 +438,8 @@ mod tests {
         let edge = memory.put(96, [center[0] - 10.0, center[1] + 10.0, center[2] - 10.0]);
         let cancel = AtomicBool::new(false);
         let handle = unsafe { GetCurrentProcess() };
-        let scan = TargetCoordinateScan::scan(handle, center, 10.0, &cancel, |_, _| {}).unwrap();
+        let scan =
+            TargetCoordinateScan::scan(handle, center, 10.0, 10.0, &cancel, |_, _| {}).unwrap();
         assert!(scan.addresses.contains(&inside));
         assert!(scan.addresses.contains(&edge));
         assert!(!scan.addresses.contains(&outside));
@@ -388,7 +481,8 @@ mod tests {
         }
         let handle = unsafe { GetCurrentProcess() };
         let cancel = AtomicBool::new(false);
-        let scan = TargetCoordinateScan::scan(handle, center, 0.5, &cancel, |_, _| {}).unwrap();
+        let scan =
+            TargetCoordinateScan::scan(handle, center, 0.5, 0.5, &cancel, |_, _| {}).unwrap();
         assert!(scan.candidate_count() >= count);
         let last_address = memory.base as usize + (count - 1) * 12;
         assert!(scan.addresses.binary_search(&last_address).is_ok());
@@ -449,14 +543,15 @@ mod tests {
         assert!(validate_trail(&[[0.0; 3], [f32::NAN; 3], [1.0; 3]]).is_err());
         let cancel = AtomicBool::new(true);
         assert!(
-            TargetCoordinateScan::scan(HANDLE::default(), [1.0; 3], 20.0, &cancel, |_, _| panic!(
-                "cancelled scan read memory"
-            ))
+            TargetCoordinateScan::scan(HANDLE::default(), [1.0; 3], 20.0, 20.0, &cancel, |_, _| {
+                panic!("cancelled scan read memory")
+            })
             .is_err()
         );
         let scan = TargetCoordinateScan {
             addresses: vec![1],
             scanned_float_count: 1,
+            center_range: 0.5,
         };
         assert!(
             scan.search_polygon(HANDLE::default(), &[], &cancel)

@@ -115,6 +115,7 @@ enum NodeField {
     TargetAddress,
     TargetOffsets,
     TargetRadius,
+    TargetCenterRange,
     ConstantCount,
     ConstantValue,
     WriteAddress,
@@ -1358,6 +1359,9 @@ impl Editor {
             (NodeKind::TargetFinder { radius, .. }, NodeField::TargetRadius) => {
                 set_f32_field(&text, 0.5, 10_000.0, radius)
             }
+            (NodeKind::TargetFinder { center_range, .. }, NodeField::TargetCenterRange) => {
+                set_f32_field(&text, 0.5, 10_000.0, center_range)
+            }
             (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => {
                 if let Ok(value) = text.trim().parse::<u32>() {
                     *count = value.clamp(1, 16);
@@ -1549,6 +1553,9 @@ impl Editor {
             (NodeKind::TargetFinder { offsets, .. }, NodeField::TargetOffsets) => offsets.clone(),
             (NodeKind::TargetFinder { radius, .. }, NodeField::TargetRadius) => {
                 format!("{radius:.1}")
+            }
+            (NodeKind::TargetFinder { center_range, .. }, NodeField::TargetCenterRange) => {
+                format!("{center_range:.1}")
             }
             (NodeKind::Constant { count, .. }, NodeField::ConstantCount) => count.to_string(),
             (NodeKind::Constant { value, .. }, NodeField::ConstantValue) => value.clone(),
@@ -4060,6 +4067,7 @@ impl Editor {
                 address,
                 offsets,
                 radius,
+                center_range,
                 ..
             } => {
                 detail = detail
@@ -4084,6 +4092,16 @@ impl Editor {
                         0.5,
                         10_000.0,
                         &format!("{radius:.1}"),
+                        cx,
+                    ))
+                    .child(self.slider_field_row(
+                        node,
+                        NodeField::TargetCenterRange,
+                        "中心 ±",
+                        *center_range,
+                        0.5,
+                        10_000.0,
+                        &format!("{center_range:.1}"),
                         cx,
                     ))
                     .child(self.target_finder_controls(node, cx))
@@ -5865,10 +5883,10 @@ impl Editor {
                                     state.preview_ready = true;
                                 }
                                 this.status = if let Some(error) = search_error {
-                                    format!("轨迹和高度筛选失败：{error}")
+                                    format!("标记点中心筛选失败：{error}")
                                 } else {
                                     format!(
-                                        "轨迹和高度筛选完成 · 剩余候选地址：{candidate_count} 个 · 按住 / 再松开 * 进入选择"
+                                        "标记点中心筛选完成 · 剩余候选地址：{candidate_count} 个 · 按住 / 再松开 * 进入选择"
                                     )
                                 };
                                 if start_preview {
@@ -5984,9 +6002,9 @@ impl Editor {
         });
         if let Some(state) = self.target_calibration.as_mut() {
             state.phase = TargetFinderPhase::RecordTrail;
-            state.message = Some("正在按轨迹和高度范围筛选候选地址".to_owned());
+            state.message = Some("正在按标记点中心范围筛选候选地址".to_owned());
         }
-        self.status = "正在按轨迹和高度范围筛选候选地址".to_owned();
+        self.status = "正在按标记点中心范围筛选候选地址".to_owned();
         self.update_target_preview(cx);
         self.poll_target_lookup(cx);
         cx.notify();
@@ -6682,10 +6700,16 @@ impl Editor {
             cx.notify();
             return;
         }
-        let Some(radius) = self.graph.node(node_id).and_then(|node| match node.kind {
-            NodeKind::TargetFinder { radius, .. } => Some(radius),
-            _ => None,
-        }) else {
+        let Some((radius, center_range)) =
+            self.graph.node(node_id).and_then(|node| match node.kind {
+                NodeKind::TargetFinder {
+                    radius,
+                    center_range,
+                    ..
+                } => Some((radius, center_range)),
+                _ => None,
+            })
+        else {
             self.show_target_finder_notice("找目标坐标节点不存在", cx);
             return;
         };
@@ -6846,6 +6870,7 @@ impl Editor {
                 handle.0,
                 initial_position,
                 radius,
+                center_range,
                 &worker_cancel,
                 |scanned_count, candidate_count| {
                     worker_scanned_progress.store(scanned_count, Ordering::Release);
@@ -6944,7 +6969,7 @@ impl Editor {
 
             let scan = Arc::new(scan);
             overlay.set_shapes(target_world_shapes(
-                "正在按轨迹和高度范围筛选候选地址",
+                "正在按标记点中心范围筛选候选地址",
                 &overlay_process_file,
                 scanned_float_count,
                 candidate_count,
@@ -8787,6 +8812,7 @@ impl Editor {
                     offsets: String::new(),
                     mode: TargetFinderMode::Trail,
                     radius: 500.0,
+                    center_range: 50.0,
                 },
             ),
             (
