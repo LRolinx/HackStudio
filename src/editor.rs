@@ -243,7 +243,7 @@ enum MatrixJobResult {
 }
 
 fn matrix_count_text(label: &str, count: usize) -> OverlayShape {
-    OverlayShape::CenteredText {
+    OverlayShape::OutlinedCenteredText {
         y: 2.0,
         size: 16.0,
         text: format!("{label}：{count} 个"),
@@ -252,7 +252,7 @@ fn matrix_count_text(label: &str, count: usize) -> OverlayShape {
 }
 
 fn matrix_status_text(text: impl Into<String>) -> OverlayShape {
-    OverlayShape::CenteredText {
+    OverlayShape::OutlinedCenteredText {
         y: 2.0,
         size: 16.0,
         text: text.into(),
@@ -292,7 +292,7 @@ fn current_matrix_guide_rect(pid: u32) -> MatrixGuideRect {
 }
 
 fn matrix_address_text(address: Option<usize>) -> OverlayShape {
-    OverlayShape::CenteredText {
+    OverlayShape::OutlinedCenteredText {
         y: 4.3,
         size: 15.0,
         text: address
@@ -310,7 +310,7 @@ fn matrix_player_text(position: Option<[f32; 3]>) -> OverlayShape {
         ),
         None => ("玩家坐标读取失败".to_owned(), 0xFFFF5C6C),
     };
-    OverlayShape::CenteredText {
+    OverlayShape::OutlinedCenteredText {
         y: 6.5,
         size: 15.0,
         text,
@@ -378,7 +378,7 @@ fn announce_matrix_lookup_failure(
     player_position: [f32; 3],
 ) {
     overlay.set_shapes(vec![
-        OverlayShape::CenteredText {
+        OverlayShape::OutlinedCenteredText {
             y: 2.0,
             size: 16.0,
             text: "矩阵地址失败，筛选已中止".to_owned(),
@@ -447,6 +447,28 @@ fn open_owned_process_handle(pid: u32) -> Result<OwnedProcessHandle, String> {
         .ok_or_else(|| format!("无法打开进程 {pid}"))
 }
 
+fn resolve_value_source(graph: &Graph, source_node: u64) -> Result<u64, String> {
+    let mut current = source_node;
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(current) {
+            return Err("结果分发形成循环".to_owned());
+        }
+        let node = graph
+            .node(current)
+            .ok_or_else(|| "数据源节点不存在".to_owned())?;
+        if !matches!(node.kind, NodeKind::ResultDispatch { .. }) {
+            return Ok(current);
+        }
+        current = graph
+            .edges
+            .iter()
+            .find(|edge| edge.to == current && edge.input == "result")
+            .map(|edge| edge.from)
+            .ok_or_else(|| "结果分发缺少输入".to_owned())?;
+    }
+}
+
 fn target_world_shapes(
     status: &str,
     player_position: Option<[f32; 3]>,
@@ -458,15 +480,31 @@ fn target_world_shapes(
     matrix_offsets: &[usize],
 ) -> Vec<OverlayShape> {
     let mut shapes = vec![
-        OverlayShape::CenteredText {
+        OverlayShape::OutlinedCenteredText {
             y: 2.0,
             size: 16.0,
             text: status.to_owned(),
             color: 0xFFF6A65D,
         },
-        OverlayShape::CenteredText {
+        OverlayShape::OutlinedCenteredText {
             y: 4.3,
-            size: 14.0,
+            size: 15.0,
+            text: candidate
+                .map(|candidate| {
+                    format!(
+                        "目标地址：0x{:X}  X {:.2}  Y {:.2}  Z {:.2}",
+                        candidate.address,
+                        candidate.coordinate[0],
+                        candidate.coordinate[1],
+                        candidate.coordinate[2]
+                    )
+                })
+                .unwrap_or_else(|| "目标地址：暂无".to_owned()),
+            color: 0xFFF6A65D,
+        },
+        OverlayShape::OutlinedCenteredText {
+            y: 6.5,
+            size: 15.0,
             text: match player_position {
                 Some([x, y, z]) => {
                     format!(
@@ -535,7 +573,7 @@ fn target_world_shapes(
             filled: true,
             color: 0xFFF6A65D,
         });
-        shapes.push(OverlayShape::Text {
+        shapes.push(OverlayShape::OutlinedText {
             x: (x + 0.8).clamp(0.0, 97.0),
             y: (y - 1.0).clamp(0.0, 97.0),
             size: 11.0,
@@ -554,7 +592,7 @@ fn target_world_shapes(
                 filled: false,
                 color: 0xFF5BD6C4,
             });
-            shapes.push(OverlayShape::Text {
+            shapes.push(OverlayShape::OutlinedText {
                 x: (x + 1.0).clamp(0.0, 96.0),
                 y: (y - 1.0).clamp(0.0, 96.0),
                 size: 12.0,
@@ -568,8 +606,8 @@ fn target_world_shapes(
                 color: 0xFF5BD6C4,
             });
         } else {
-            shapes.push(OverlayShape::CenteredText {
-                y: 6.8,
+            shapes.push(OverlayShape::OutlinedCenteredText {
+                y: 8.7,
                 size: 13.0,
                 text: format!("0x{:X} 不在当前视野内", candidate.address),
                 color: 0xFFFFA94D,
@@ -4802,6 +4840,7 @@ impl Editor {
     }
 
     fn read_camera_position(&self, source_node: u64, pid: u32) -> Result<[f32; 3], String> {
+        let source_node = resolve_value_source(&self.graph, source_node)?;
         let Some(node) = self.graph.node(source_node) else {
             return Err("自身坐标节点不存在".to_owned());
         };
@@ -4813,7 +4852,7 @@ impl Editor {
             ..
         } = &node.kind
         else {
-            return Err("自身坐标输入必须来自读取内存链节点".to_owned());
+            return Err("自身坐标必须来自读取内存链节点，可经过结果分发".to_owned());
         };
         if *value_type != ValueType::F32 || *count < 3 {
             return Err("自身坐标读取节点必须使用 f32，数量至少为 3".to_owned());
@@ -4873,6 +4912,7 @@ impl Editor {
         pid: u32,
         minimum_f32_count: u32,
     ) -> Result<(usize, Vec<usize>), String> {
+        let source_node = resolve_value_source(&self.graph, source_node)?;
         let Some(node) = self.graph.node(source_node) else {
             return Err("数据源节点不存在".to_owned());
         };
@@ -4885,7 +4925,9 @@ impl Editor {
                 ..
             } => (*address, offsets, *value_type, *count),
             NodeKind::MatrixFinder { address, offsets } => (*address, offsets, ValueType::F32, 16),
-            _ => return Err("数据源必须是读取内存链或相机矩阵查找".to_owned()),
+            _ => {
+                return Err("数据源必须是读取内存链或相机矩阵查找，可经过结果分发".to_owned());
+            }
         };
         if value_type != ValueType::F32 || count < minimum_f32_count {
             return Err(format!(
@@ -5409,23 +5451,25 @@ impl Editor {
                             Ok(_) => {
                                 this.target_calibration = None;
                                 this.status = "目标坐标查找失败：没有候选地址".to_owned();
-                                this.overlay.set_shapes(vec![OverlayShape::CenteredText {
-                                    y: 2.0,
-                                    size: 16.0,
-                                    text: "没有找到目标坐标候选".to_owned(),
-                                    color: 0xFFFF5C6C,
-                                }]);
+                                this.overlay
+                                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+                                        y: 2.0,
+                                        size: 16.0,
+                                        text: "没有找到目标坐标候选".to_owned(),
+                                        color: 0xFFFF5C6C,
+                                    }]);
                                 this.overlay.set_enabled(true);
                             }
                             Err(error) => {
                                 this.target_calibration = None;
                                 this.status = format!("目标坐标查找失败：{error}");
-                                this.overlay.set_shapes(vec![OverlayShape::CenteredText {
-                                    y: 2.0,
-                                    size: 16.0,
-                                    text: "目标坐标查找失败".to_owned(),
-                                    color: 0xFFFF5C6C,
-                                }]);
+                                this.overlay
+                                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+                                        y: 2.0,
+                                        size: 16.0,
+                                        text: "目标坐标查找失败".to_owned(),
+                                        color: 0xFFFF5C6C,
+                                    }]);
                                 this.overlay.set_enabled(true);
                             }
                         }
@@ -5505,12 +5549,13 @@ impl Editor {
         let handle = match open_owned_process_handle(pid) {
             Ok(handle) => handle,
             Err(error) => {
-                self.overlay.set_shapes(vec![OverlayShape::CenteredText {
-                    y: 2.0,
-                    size: 16.0,
-                    text: format!("目标坐标预览失败：{error}"),
-                    color: 0xFFFF5C6C,
-                }]);
+                self.overlay
+                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+                        y: 2.0,
+                        size: 16.0,
+                        text: format!("目标坐标预览失败：{error}"),
+                        color: 0xFFFF5C6C,
+                    }]);
                 self.overlay.set_enabled(true);
                 return;
             }
@@ -5518,12 +5563,13 @@ impl Editor {
         let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
             Ok(spec) => spec,
             Err(error) => {
-                self.overlay.set_shapes(vec![OverlayShape::CenteredText {
-                    y: 2.0,
-                    size: 16.0,
-                    text: format!("目标坐标预览失败：{error}"),
-                    color: 0xFFFF5C6C,
-                }]);
+                self.overlay
+                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+                        y: 2.0,
+                        size: 16.0,
+                        text: format!("目标坐标预览失败：{error}"),
+                        color: 0xFFFF5C6C,
+                    }]);
                 self.overlay.set_enabled(true);
                 return;
             }
@@ -5531,12 +5577,13 @@ impl Editor {
         let matrix_spec = match self.memory_read_spec(matrix_node, pid, 16) {
             Ok(spec) => spec,
             Err(error) => {
-                self.overlay.set_shapes(vec![OverlayShape::CenteredText {
-                    y: 2.0,
-                    size: 16.0,
-                    text: format!("目标坐标预览失败：{error}"),
-                    color: 0xFFFF5C6C,
-                }]);
+                self.overlay
+                    .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+                        y: 2.0,
+                        size: 16.0,
+                        text: format!("目标坐标预览失败：{error}"),
+                        color: 0xFFFF5C6C,
+                    }]);
                 self.overlay.set_enabled(true);
                 return;
             }
@@ -5584,8 +5631,8 @@ impl Editor {
             &matrix_spec.1,
         );
         if let Some(error) = target_error {
-            shapes.push(OverlayShape::CenteredText {
-                y: 6.8,
+            shapes.push(OverlayShape::OutlinedCenteredText {
+                y: 8.7,
                 size: 13.0,
                 text: error,
                 color: 0xFFFF5C6C,
@@ -5758,23 +5805,16 @@ impl Editor {
                 pid,
                 Arc::clone(&worker_cancel),
                 |count| {
-                    overlay.set_shapes(vec![
-                        OverlayShape::CenteredText {
-                            y: 2.0,
-                            size: 16.0,
-                            text: format!("全部单浮点扫描中：{count}"),
-                            color: 0xFFF6A65D,
-                        },
-                        OverlayShape::CenteredText {
-                            y: 4.3,
-                            size: 14.0,
-                            text: format!(
-                                "自身坐标：X {:.2}  Y {:.2}  Z {:.2}",
-                                initial_position[0], initial_position[1], initial_position[2]
-                            ),
-                            color: 0xFFF6A65D,
-                        },
-                    ]);
+                    overlay.set_shapes(target_world_shapes(
+                        &format!("全部单浮点扫描中：{count}"),
+                        Some(initial_position),
+                        &[],
+                        None,
+                        pid,
+                        handle.0,
+                        matrix_spec.0,
+                        &matrix_spec.1,
+                    ));
                 },
             ) {
                 Ok(scan) => scan,
@@ -6790,7 +6830,7 @@ impl Editor {
                                 filled: false,
                                 color: 0xFFFFD34D,
                             });
-                            shapes.push(OverlayShape::Text {
+                            shapes.push(OverlayShape::OutlinedText {
                                 x: (x + 2.0).clamp(0.0, 96.0),
                                 y: (y - 2.5).clamp(0.0, 96.0),
                                 size: 13.0,
@@ -6804,7 +6844,7 @@ impl Editor {
                             });
                         }
                     }
-                    Err(error) => shapes.push(OverlayShape::Text {
+                    Err(error) => shapes.push(OverlayShape::OutlinedText {
                         x: 2.0,
                         y: 6.0,
                         size: 14.0,
@@ -6813,7 +6853,7 @@ impl Editor {
                     }),
                 }
             }
-            None => shapes.push(OverlayShape::Text {
+            None => shapes.push(OverlayShape::OutlinedText {
                 x: 2.0,
                 y: 6.0,
                 size: 14.0,
@@ -9869,7 +9909,8 @@ impl HasPosition for ScrollWheelEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{Editor, parse_color, set_f32_field, shift_address_value};
+    use super::{Editor, parse_color, resolve_value_source, set_f32_field, shift_address_value};
+    use crate::model::{Edge, Graph, NodeKind, ValueType};
     use std::collections::HashSet;
 
     #[test]
@@ -9907,5 +9948,39 @@ mod tests {
                 "右键菜单缺少分类 {category}，节点：{label}"
             );
         }
+    }
+
+    #[test]
+    fn value_source_resolves_through_nested_result_dispatch() {
+        let mut graph = Graph::new();
+        let read = graph.add_node(
+            NodeKind::ReadMemory {
+                address: 0x1000,
+                offsets: String::new(),
+                size: 12,
+                value_type: ValueType::F32,
+                count: 3,
+            },
+            0.0,
+            0.0,
+        );
+        let first = graph.add_node(NodeKind::ResultDispatch { outputs: 2 }, 0.0, 100.0);
+        let second = graph.add_node(NodeKind::ResultDispatch { outputs: 3 }, 0.0, 200.0);
+        graph.edges.extend([
+            Edge {
+                from: read,
+                output: "value".to_owned(),
+                to: first,
+                input: "result".to_owned(),
+            },
+            Edge {
+                from: first,
+                output: "value_2".to_owned(),
+                to: second,
+                input: "result".to_owned(),
+            },
+        ]);
+
+        assert_eq!(resolve_value_source(&graph, second), Ok(read));
     }
 }

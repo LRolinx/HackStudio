@@ -63,7 +63,14 @@ pub enum OverlayShape {
         text: String,
         color: u32,
     },
-    CenteredText {
+    OutlinedText {
+        x: f32,
+        y: f32,
+        size: f32,
+        text: String,
+        color: u32,
+    },
+    OutlinedCenteredText {
         y: f32,
         size: f32,
         text: String,
@@ -77,6 +84,39 @@ pub enum OverlayShape {
         path: String,
         alpha: f32,
     },
+}
+
+fn outlined_text(text: &str, font_size: f32, color: u32) -> AnyElement {
+    let offset = (font_size / 12.0).clamp(1.0, 2.0);
+    let mut stack = div().relative().text_size(px(font_size));
+    for (x, y) in [
+        (-offset, 0.0),
+        (offset, 0.0),
+        (0.0, -offset),
+        (0.0, offset),
+        (-offset, -offset),
+        (offset, -offset),
+        (-offset, offset),
+        (offset, offset),
+    ] {
+        stack = stack.child(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .text_size(px(font_size))
+                .text_color(rgba(color_to_rgba(0xFF000000)))
+                .child(text.to_owned()),
+        );
+    }
+    stack
+        .child(
+            div()
+                .text_size(px(font_size))
+                .text_color(rgba(color_to_rgba(color)))
+                .child(text.to_owned()),
+        )
+        .into_any_element()
 }
 
 /// 解析 `"x1,y1;x2,y2;..."` 形式的百分比坐标（至少 2 个点，最多 [`CURVE_MAX_POINTS`] 个）。
@@ -442,7 +482,26 @@ impl Render for OverlayView {
                             .into_any_element(),
                     );
                 }
-                OverlayShape::CenteredText {
+                OverlayShape::OutlinedText {
+                    x,
+                    y,
+                    size: font_size,
+                    text,
+                    color,
+                } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    extras.push(
+                        div()
+                            .absolute()
+                            .left(relative(*x / 100.0))
+                            .top(relative(*y / 100.0))
+                            .child(outlined_text(text, *font_size, *color))
+                            .into_any_element(),
+                    );
+                }
+                OverlayShape::OutlinedCenteredText {
                     y,
                     size: font_size,
                     text,
@@ -459,12 +518,7 @@ impl Render for OverlayView {
                             .w_full()
                             .flex()
                             .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(*font_size))
-                                    .text_color(rgba(color_to_rgba(*color)))
-                                    .child(text.clone()),
-                            )
+                            .child(outlined_text(text, *font_size, *color))
                             .into_any_element(),
                     );
                 }
@@ -602,7 +656,8 @@ fn paint_overlay(bounds: Bounds<Pixels>, shapes: &[OverlayShape], window: &mut W
             }
             // 文字与图片在 OverlayView::render 中用绝对定位元素绘制。
             OverlayShape::Text { .. }
-            | OverlayShape::CenteredText { .. }
+            | OverlayShape::OutlinedText { .. }
+            | OverlayShape::OutlinedCenteredText { .. }
             | OverlayShape::Image { .. } => {}
         }
     }
