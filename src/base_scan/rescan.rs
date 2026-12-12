@@ -2,10 +2,11 @@ use super::{BasePath, Progress, ReadHandle, hack, open};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum DataType {
     Byte,
     Short,
+    #[default]
     Int,
     Long,
     Float,
@@ -74,6 +75,14 @@ impl DataType {
         }
     }
 
+    fn is_zero(self, data: &[u8]) -> bool {
+        match self {
+            Self::Float => f32::from_le_bytes(data.try_into().unwrap()) == 0.,
+            Self::Double => f64::from_le_bytes(data.try_into().unwrap()) == 0.,
+            _ => data.iter().all(|&byte| byte == 0),
+        }
+    }
+
     fn display(self, data: &[u8]) -> String {
         match self {
             Self::Byte => (data[0] as i8).to_string(),
@@ -90,7 +99,7 @@ impl DataType {
 pub enum Criterion {
     Address(usize),
     Value(Vec<u8>),
-    Readable,
+    Readable { exclude_zero: bool },
     Unreadable,
 }
 
@@ -154,7 +163,9 @@ impl Reader {
             Criterion::Value(value) => self
                 .read(path, filter.kind.width())
                 .is_some_and(|(_, current)| current == *value),
-            Criterion::Readable => self.read(path, filter.kind.width()).is_some(),
+            Criterion::Readable { exclude_zero } => self
+                .read(path, filter.kind.width())
+                .is_some_and(|(_, data)| !exclude_zero || !filter.kind.is_zero(&data)),
             Criterion::Unreadable => self.read(path, filter.kind.width()).is_none(),
         }
     }
@@ -198,6 +209,16 @@ pub fn rescan(
 #[cfg(test)]
 mod tests {
     use super::DataType;
+    #[test]
+    fn zero_filter_handles_signed_zero_and_preserves_tiny_values() {
+        for kind in DataType::ALL {
+            assert!(kind.is_zero(&kind.parse("0").unwrap()));
+            assert!(!kind.is_zero(&kind.parse("-1").unwrap()));
+        }
+        assert!(DataType::Float.is_zero(&(-0f32).to_le_bytes()));
+        assert!(DataType::Double.is_zero(&(-0f64).to_le_bytes()));
+        assert!(!DataType::Float.is_zero(&1u32.to_le_bytes()));
+    }
     #[test]
     fn integer_and_float_filters_match_the_displayed_bytes() {
         for (kind, shown) in [

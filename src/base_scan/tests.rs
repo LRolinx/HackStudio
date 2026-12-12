@@ -99,7 +99,9 @@ fn paths_survive_process_restart_and_drop_transient_matches() {
             let found = apply(&filter);
             filter.criterion = Criterion::Unreadable;
             assert!(apply(&filter).contains(&temporary));
-            filter.criterion = Criterion::Readable;
+            filter.criterion = Criterion::Readable {
+                exclude_zero: false,
+            };
             assert!(!apply(&filter).contains(&temporary));
             filter.criterion = Criterion::Value(DataType::Int.parse("42").unwrap());
             filter.prefix = vec![WORD];

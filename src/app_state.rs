@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct AppState {
     pub last_graph_path: Option<PathBuf>,
+    pub pointer_type: crate::base_scan::rescan::DataType,
 }
 
 impl AppState {
@@ -18,12 +19,22 @@ impl AppState {
     pub fn record_last_graph(path: &Path) -> Result<(), String> {
         let mut state = Self::load();
         state.last_graph_path = Some(path.to_path_buf());
+        state.save()
+    }
+
+    pub fn record_pointer_type(kind: crate::base_scan::rescan::DataType) -> Result<(), String> {
+        let mut state = Self::load();
+        state.pointer_type = kind;
+        state.save()
+    }
+
+    fn save(&self) -> Result<(), String> {
         let path = Self::path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("创建配置目录失败：{error}"))?;
         }
-        let bytes = serde_json::to_vec_pretty(&state)
+        let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| format!("序列化应用状态失败：{error}"))?;
         std::fs::write(path, bytes).map_err(|error| format!("保存应用状态失败：{error}"))
     }

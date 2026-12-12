@@ -25,6 +25,7 @@ struct Form {
     prefix: Entity<InputState>,
     suffix: Entity<InputState>,
     delay: Entity<InputState>,
+    exclude_zero: bool,
     repeat: bool,
 }
 
@@ -65,6 +66,7 @@ impl Form {
             suffix: field(String::new()),
             delay: field("0".into()),
             repeat: false,
+            exclude_zero: false,
         }
     }
 
@@ -79,7 +81,20 @@ impl Form {
                 Criterion::Address(addr)
             }
             Mode::Value => Criterion::Value(kind.parse(&text(&self.value))?),
-            Mode::Readable => Criterion::Readable,
+            Mode::Readable => {
+                return Ok((
+                    Filter {
+                        criterion: Criterion::Readable {
+                            exclude_zero: self.exclude_zero,
+                        },
+                        kind,
+                        root_range: None,
+                        prefix: vec![],
+                        suffix: vec![],
+                    },
+                    Duration::ZERO,
+                ));
+            }
             Mode::Unreadable => Criterion::Unreadable,
         };
         let (lo, hi) = (text(&self.min), text(&self.max));
@@ -172,6 +187,9 @@ impl Editor {
                     if let Some(l) = this.pointer_list.as_mut()
                         && l.job.is_none()
                     {
+                        if let Err(error) = crate::app_state::AppState::record_pointer_type(kind) {
+                            l.message = error;
+                        }
                         l.kind = kind;
                         l.rows.clear();
                         cx.notify();
@@ -611,54 +629,72 @@ impl Editor {
                 )));
             }
         }
-        options = options
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(rgb(COLOR_BORDER))
-                    .pt(px(12.))
-                    .text_color(rgb(COLOR_MUTED))
-                    .child("附加条件 · 十六进制，留空不限"),
+        let repeat = chip(
+            "ptr-repeat".into(),
+            if form.repeat {
+                "☑ 重复扫描至停止"
+            } else {
+                "☐ 重复扫描至停止"
+            },
+            form.repeat,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Some(list) = this.pointer_list.as_mut() {
+                list.form.repeat = !list.form.repeat;
+                cx.notify();
+            }
+        }));
+        if form.mode == Mode::Readable {
+            let zero = chip(
+                "ptr-zero".into(),
+                if form.exclude_zero {
+                    "☑ 过滤 0 值"
+                } else {
+                    "☐ 过滤 0 值"
+                },
+                form.exclude_zero,
             )
-            .child(
-                line()
-                    .child(label("基址范围"))
-                    .child(field(&form.min, "起始地址", cx))
-                    .child("至")
-                    .child(field(&form.max, "结束地址", cx)),
-            )
-            .child(
-                line()
-                    .child(label("起始偏移"))
-                    .child(field(&form.prefix, "如 8, 68", cx)),
-            )
-            .child(
-                line()
-                    .child(label("结尾偏移"))
-                    .child(field(&form.suffix, "如 30, 42C", cx)),
-            )
-            .child(
-                line()
-                    .child(label("延时（秒）"))
-                    .child(field(&form.delay, "0", cx))
-                    .child(
-                        chip(
-                            "ptr-repeat".into(),
-                            if form.repeat {
-                                "☑ 重复扫描至停止"
-                            } else {
-                                "☐ 重复扫描至停止"
-                            },
-                            form.repeat,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(list) = this.pointer_list.as_mut() {
-                                list.form.repeat = !list.form.repeat;
-                                cx.notify();
-                            }
-                        })),
-                    ),
-            );
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(list) = this.pointer_list.as_mut() {
+                    list.form.exclude_zero = !list.form.exclude_zero;
+                    cx.notify();
+                }
+            }));
+            options = options.child(line().child(zero).child(repeat));
+        } else {
+            options = options
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(rgb(COLOR_BORDER))
+                        .pt(px(12.))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child("附加条件 · 十六进制，留空不限"),
+                )
+                .child(
+                    line()
+                        .child(label("基址范围"))
+                        .child(field(&form.min, "起始地址", cx))
+                        .child("至")
+                        .child(field(&form.max, "结束地址", cx)),
+                )
+                .child(
+                    line()
+                        .child(label("起始偏移"))
+                        .child(field(&form.prefix, "如 8, 68", cx)),
+                )
+                .child(
+                    line()
+                        .child(label("结尾偏移"))
+                        .child(field(&form.suffix, "如 30, 42C", cx)),
+                )
+                .child(
+                    line()
+                        .child(label("延时（秒）"))
+                        .child(field(&form.delay, "0", cx))
+                        .child(repeat),
+                );
+        }
         let dialog = div()
             .w(px(510.))
             .max_w_full()
@@ -794,7 +830,7 @@ impl Editor {
             visible: 0..0,
             first: 0,
             rows: vec![],
-            kind: DataType::Int,
+            kind: crate::app_state::AppState::load().pointer_type,
             form: Form::new(settings.address, cx),
             dialog: false,
             message: String::new(),
@@ -807,8 +843,11 @@ impl Editor {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
+            let mut fast_poll = false;
             loop {
-                executor.timer(Duration::from_millis(180)).await;
+                executor
+                    .timer(Duration::from_millis(if fast_poll { 40 } else { 180 }))
+                    .await;
                 let request = this
                     .update(cx, |this, cx| {
                         let list = this.pointer_list.as_ref()?;
@@ -822,6 +861,7 @@ impl Editor {
                             return None;
                         }
                         this.poll_rescan(cx);
+                        fast_poll = this.pointer_list.as_ref().is_some_and(|l| l.job.is_some());
                         let list = this.pointer_list.as_ref()?;
                         let settings = this.pointer_settings(id)?;
                         let name = this
@@ -909,6 +949,11 @@ impl Editor {
         }
         let (filter, delay) = list.form.parse(list.kind, cx)?;
         let repeat = list.form.repeat;
+        let interval = if list.form.mode == Mode::Readable {
+            Duration::from_millis(50)
+        } else {
+            delay.max(Duration::from_millis(500))
+        };
         let id = list.id;
         let name = self.graph.process_name(id).ok_or("未连接进程")?.to_owned();
         let settings = self.pointer_settings(id).ok_or("节点不存在")?.clone();
@@ -926,6 +971,7 @@ impl Editor {
         let worker = progress.clone();
         let thread = std::thread::spawn(move || {
             let mut wait = delay;
+
             loop {
                 if !wait.is_zero() {
                     std::thread::park_timeout(wait);
@@ -953,7 +999,7 @@ impl Editor {
                 if tx.send(result).is_err() || done {
                     break;
                 }
-                wait = delay.max(Duration::from_millis(500));
+                wait = interval;
             }
         })
         .thread()
