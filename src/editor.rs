@@ -468,6 +468,71 @@ fn open_owned_process_handle(pid: u32) -> Result<OwnedProcessHandle, String> {
         .ok_or_else(|| format!("无法打开进程 {pid}"))
 }
 
+struct TargetProcessHandle(usize);
+
+impl TargetProcessHandle {
+    fn open(pid: u32) -> Result<Self, String> {
+        crate::hack::get_process_handle(pid)
+            .map(Self)
+            .ok_or_else(|| format!("无法打开进程 {pid}"))
+    }
+
+    fn raw(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(self.0 as *mut _)
+    }
+}
+
+impl Drop for TargetProcessHandle {
+    fn drop(&mut self) {
+        let _ = unsafe {
+            windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                self.0 as *mut _,
+            ))
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TargetWindowTransform {
+    client_left: f32,
+    client_top: f32,
+    client_width: f32,
+    client_height: f32,
+    screen_width: f32,
+    screen_height: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TargetProjectionCache {
+    refreshed_at: Option<std::time::Instant>,
+    transform: Option<TargetWindowTransform>,
+}
+
+impl TargetProjectionCache {
+    fn transform(&mut self, pid: u32) -> Option<TargetWindowTransform> {
+        let refresh = self.refreshed_at.map_or(true, |refreshed_at| {
+            refreshed_at.elapsed() >= std::time::Duration::from_millis(100)
+        });
+        if refresh {
+            self.refreshed_at = Some(std::time::Instant::now());
+            self.transform = crate::hack::find_winhwnd_by_pid(pid)
+                .and_then(|hwnd| crate::hack::get_window_info(Some(hwnd)))
+                .zip(crate::hack::get_screen_size())
+                .map(
+                    |(info, (screen_width, screen_height))| TargetWindowTransform {
+                        client_left: info.rcClient.left as f32,
+                        client_top: info.rcClient.top as f32,
+                        client_width: (info.rcClient.right - info.rcClient.left).max(1) as f32,
+                        client_height: (info.rcClient.bottom - info.rcClient.top).max(1) as f32,
+                        screen_width: screen_width as f32,
+                        screen_height: screen_height as f32,
+                    },
+                );
+        }
+        self.transform
+    }
+}
+
 fn resolve_value_source(graph: &Graph, source_node: u64) -> Result<u64, String> {
     let mut current = source_node;
     let mut visited = HashSet::new();
@@ -515,11 +580,11 @@ fn target_finder_keyboard_help(phase: TargetFinderPhase) -> [OverlayShape; 2] {
             "按住 / 再松开 * 筛选 / 下一流程 · 按住 * 再松开 / 上一步",
         ),
         TargetFinderPhase::BulkFilter => (
-            "小键盘：松 -/+ 切换 · 松 / 锁上半 · 松 * 锁下半",
-            "按住 / 再松 -/+ 移除半区 · /后松* 下一流程 · *后松/ 上一步",
+            "小键盘：松 -/+ 切换 · 松 / 锁/解上半 · 松 * 锁/解下半",
+            "按 / 再松 - 移上半 · 按 / 再松 + 移下半 · /再松*前进 · *再松/返回",
         ),
         TargetFinderPhase::Selection => (
-            "小键盘：松 -/+ 切换 · 松 / 锁上半 · 松 * 锁下半",
+            "小键盘：松 -/+ 切换 · 松 / 锁/解上半 · 松 * 锁/解下半",
             "按住 / 再松 * 完成 · 按住 * 再松 / 返回批量筛选",
         ),
     };
@@ -582,6 +647,7 @@ fn target_world_shapes(
     points: &[[f32; 3]],
     candidate: Option<&crate::hack::TargetCoordinateCandidate>,
     pid: u32,
+    projection_cache: &mut TargetProjectionCache,
     handle: windows::Win32::Foundation::HANDLE,
     matrix_address: usize,
     matrix_offsets: &[usize],
@@ -633,18 +699,18 @@ fn target_world_shapes(
     let matrix = read_chain_f32_values(handle, matrix_address, matrix_offsets, 16)
         .ok()
         .and_then(|values| <[f32; 16]>::try_from(values).ok());
-    let window = crate::hack::find_winhwnd_by_pid(pid)
-        .and_then(|hwnd| crate::hack::get_window_info(Some(hwnd)))
-        .zip(crate::hack::get_screen_size());
+    let window = projection_cache.transform(pid);
     let project = |world: [f32; 3]| -> Option<(f32, f32)> {
-        let (matrix, (info, (screen_width, screen_height))) = (matrix.as_ref()?, window.as_ref()?);
-        let width = (info.rcClient.right - info.rcClient.left).max(1) as f32;
-        let height = (info.rcClient.bottom - info.rcClient.top).max(1) as f32;
-        let [screen_x, screen_y] =
-            crate::hack::world_to_screen_auto(world, *matrix, width, height)?;
+        let (matrix, window) = (matrix.as_ref()?, window.as_ref()?);
+        let [screen_x, screen_y] = crate::hack::world_to_screen_auto(
+            world,
+            *matrix,
+            window.client_width,
+            window.client_height,
+        )?;
         Some((
-            (info.rcClient.left as f32 + screen_x) / *screen_width as f32 * 100.0,
-            (info.rcClient.top as f32 + screen_y) / *screen_height as f32 * 100.0,
+            (window.client_left + screen_x) / window.screen_width * 100.0,
+            (window.client_top + screen_y) / window.screen_height * 100.0,
         ))
     };
     let projected = points
@@ -684,21 +750,25 @@ fn target_world_shapes(
             color: 0x88F6A65D,
         });
     }
+    let label_stride = points.len().div_ceil(24).max(1);
+    let last_index = points.len().saturating_sub(1);
     for (index, (x, y)) in projected {
-        shapes.push(OverlayShape::Circle {
-            x,
-            y,
-            radius: 0.55,
-            filled: true,
+        shapes.push(OverlayShape::FillRect {
+            x: (x - 0.25).clamp(0.0, 99.5),
+            y: (y - 0.25).clamp(0.0, 99.5),
+            width: 0.5,
+            height: 0.5,
             color: 0xFFF6A65D,
         });
-        shapes.push(OverlayShape::OutlinedText {
-            x: (x + 0.8).clamp(0.0, 97.0),
-            y: (y - 1.0).clamp(0.0, 97.0),
-            size: 11.0,
-            text: (index + 1).to_string(),
-            color: 0xFFF6A65D,
-        });
+        if index % label_stride == 0 || index == last_index {
+            shapes.push(OverlayShape::OutlinedText {
+                x: (x + 0.8).clamp(0.0, 97.0),
+                y: (y - 1.0).clamp(0.0, 97.0),
+                size: 11.0,
+                text: (index + 1).to_string(),
+                color: 0xFFF6A65D,
+            });
+        }
     }
     if let Some(candidate) = candidate {
         if let Some((x, y)) = project(candidate.coordinate)
@@ -762,6 +832,7 @@ struct TargetLookupOutput {
     scanned_float_count: usize,
     scan: Arc<crate::target_scan::TargetCoordinateScan>,
     search_error: Option<String>,
+    consume_divide_release: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -985,15 +1056,19 @@ fn preserve_existing_frozen_values(
 struct TargetCalibrationState {
     target_node: u64,
     camera_node: u64,
-    matrix_node: u64,
     pid: u32,
     process_file: String,
+    camera_spec: (usize, Vec<usize>),
+    matrix_spec: (usize, Vec<usize>),
+    preview_handle: TargetProcessHandle,
+    projection_cache: TargetProjectionCache,
     points: Vec<[f32; 3]>,
     candidates: Vec<crate::hack::TargetCoordinateCandidate>,
     scanned_float_count: usize,
     scan: Option<Arc<crate::target_scan::TargetCoordinateScan>>,
     phase: TargetFinderPhase,
     message: Option<String>,
+    consume_divide_release: bool,
     locked_halves: [bool; 2],
     freeze_worker: Option<TargetFreezeWorker>,
     preview_index: usize,
@@ -5766,6 +5841,7 @@ impl Editor {
                                     state.scanned_float_count = scanned_float_count;
                                     state.scan = Some(output.scan);
                                     state.locked_halves = [false; 2];
+                                    state.consume_divide_release = output.consume_divide_release;
                                     state.preview_index = 0;
                                     state.message = search_error.clone();
                                     state.phase = if search_error.is_some() {
@@ -5883,6 +5959,7 @@ impl Editor {
                 scanned_float_count: worker_scan.scanned_float_count(),
                 scan: worker_scan,
                 search_error,
+                consume_divide_release: false,
             }));
         });
 
@@ -5949,7 +6026,7 @@ impl Editor {
     }
 
     fn lock_target_candidate_half(&mut self, half: TargetCandidateHalf, cx: &mut Context<Self>) {
-        let Some((pid, new_addresses, all_locked_addresses, existing_worker)) =
+        let Some((pid, was_locked, new_addresses, all_locked_addresses, existing_worker)) =
             self.target_calibration.as_mut().and_then(|state| {
                 if !state.preview_ready
                     || !matches!(
@@ -5964,22 +6041,21 @@ impl Editor {
                     TargetCandidateHalf::Upper => 0,
                     TargetCandidateHalf::Lower => 1,
                 };
-                if state.locked_halves[index] {
-                    return None;
-                }
+                let was_locked = state.locked_halves[index];
                 let split = state.candidates.len().div_ceil(2);
-                let addresses = match half {
-                    TargetCandidateHalf::Upper => &state.candidates[..split],
-                    TargetCandidateHalf::Lower => &state.candidates[split..],
-                }
-                .iter()
-                .map(|candidate| candidate.address)
-                .collect::<Vec<_>>();
-                if addresses.is_empty() {
-                    return None;
-                }
-                state.locked_halves[index] = true;
+                state.locked_halves[index] = !was_locked;
                 state.message = None;
+                let new_addresses = if was_locked {
+                    Vec::new()
+                } else {
+                    match half {
+                        TargetCandidateHalf::Upper => &state.candidates[..split],
+                        TargetCandidateHalf::Lower => &state.candidates[split..],
+                    }
+                    .iter()
+                    .map(|candidate| candidate.address)
+                    .collect::<Vec<_>>()
+                };
                 let mut all_locked_addresses = Vec::new();
                 if state.locked_halves[0] {
                     all_locked_addresses.extend(
@@ -5997,7 +6073,8 @@ impl Editor {
                 }
                 Some((
                     state.pid,
-                    addresses,
+                    was_locked,
+                    new_addresses,
                     all_locked_addresses,
                     state.freeze_worker.take(),
                 ))
@@ -6005,23 +6082,40 @@ impl Editor {
         else {
             return;
         };
-        let worker = if let Some(worker) = existing_worker {
-            match worker.add(new_addresses) {
-                Ok(()) => worker,
-                Err(_) => {
-                    drop(worker);
-                    TargetFreezeWorker::start(pid, all_locked_addresses)
-                }
+        let worker = if was_locked {
+            drop(existing_worker);
+            if all_locked_addresses.is_empty() {
+                None
+            } else {
+                Some(TargetFreezeWorker::start(pid, all_locked_addresses))
             }
         } else {
-            TargetFreezeWorker::start(pid, all_locked_addresses)
+            let worker = if let Some(worker) = existing_worker {
+                match worker.add(new_addresses) {
+                    Ok(()) => worker,
+                    Err(_) => {
+                        drop(worker);
+                        TargetFreezeWorker::start(pid, all_locked_addresses)
+                    }
+                }
+            } else {
+                TargetFreezeWorker::start(pid, all_locked_addresses)
+            };
+            Some(worker)
         };
         if let Some(state) = self.target_calibration.as_mut() {
-            state.freeze_worker = Some(worker);
+            state.freeze_worker = worker;
         }
-        self.status = match half {
-            TargetCandidateHalf::Upper => "正在锁定候选列表上半地址".to_owned(),
-            TargetCandidateHalf::Lower => "正在锁定候选列表下半地址".to_owned(),
+        self.status = if was_locked {
+            match half {
+                TargetCandidateHalf::Upper => "已解锁候选列表上半地址".to_owned(),
+                TargetCandidateHalf::Lower => "已解锁候选列表下半地址".to_owned(),
+            }
+        } else {
+            match half {
+                TargetCandidateHalf::Upper => "正在锁定候选列表上半地址".to_owned(),
+                TargetCandidateHalf::Lower => "正在锁定候选列表下半地址".to_owned(),
+            }
         };
         self.update_target_preview(cx);
         cx.notify();
@@ -6224,11 +6318,12 @@ impl Editor {
 
     fn update_target_preview(&mut self, _cx: &mut Context<Self>) {
         let Some((
-            target_node,
-            camera_node,
-            matrix_node,
             pid,
             process_file,
+            handle,
+            camera_spec,
+            matrix_spec,
+            mut projection_cache,
             scanned_float_count,
             points,
             phase,
@@ -6240,11 +6335,12 @@ impl Editor {
             freeze_error,
         )) = self.target_calibration.as_ref().and_then(|state| {
             state.preview_ready.then_some((
-                state.target_node,
-                state.camera_node,
-                state.matrix_node,
                 state.pid,
                 state.process_file.clone(),
+                state.preview_handle.raw(),
+                state.camera_spec.clone(),
+                state.matrix_spec.clone(),
+                state.projection_cache,
                 state.scanned_float_count,
                 state.points.clone(),
                 state.phase,
@@ -6266,49 +6362,12 @@ impl Editor {
             self.overlay.set_enabled(false);
             return;
         };
-        let _ = target_node;
-        let handle = match open_owned_process_handle(pid) {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.overlay.set_shapes(target_finder_notice_shapes(
-                    format!("目标坐标预览失败：{error}"),
-                    scanned_float_count,
-                    count,
-                ));
-                self.overlay.set_enabled(true);
-                return;
-            }
-        };
-        let camera_spec = match self.memory_read_spec(camera_node, pid, 3) {
-            Ok(spec) => spec,
-            Err(error) => {
-                self.overlay.set_shapes(target_finder_notice_shapes(
-                    format!("目标坐标预览失败：{error}"),
-                    scanned_float_count,
-                    count,
-                ));
-                self.overlay.set_enabled(true);
-                return;
-            }
-        };
-        let matrix_spec = match self.memory_read_spec(matrix_node, pid, 16) {
-            Ok(spec) => spec,
-            Err(error) => {
-                self.overlay.set_shapes(target_finder_notice_shapes(
-                    format!("目标坐标预览失败：{error}"),
-                    scanned_float_count,
-                    count,
-                ));
-                self.overlay.set_enabled(true);
-                return;
-            }
-        };
-        let player = read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
+        let player = read_chain_f32_values(handle, camera_spec.0, &camera_spec.1, 3)
             .ok()
             .and_then(|values| <[f32; 3]>::try_from(values).ok());
         let mut candidate = candidate;
         let target_error = candidate.as_mut().and_then(|candidate| {
-            let live = read_chain_f32_values(handle.0, candidate.address, &[], 3)
+            let live = read_chain_f32_values(handle, candidate.address, &[], 3)
                 .ok()
                 .and_then(|values| <[f32; 3]>::try_from(values).ok())
                 .filter(|coordinate| coordinate.iter().all(|value| value.is_finite()));
@@ -6378,10 +6437,14 @@ impl Editor {
             &points,
             candidate.as_ref(),
             pid,
-            handle.0,
+            &mut projection_cache,
+            handle,
             matrix_spec.0,
             &matrix_spec.1,
         );
+        if let Some(state) = self.target_calibration.as_mut() {
+            state.projection_cache = projection_cache;
+        }
         if let Some(error) = target_error {
             shapes.push(OverlayShape::OutlinedCenteredText {
                 y: 10.2,
@@ -6403,14 +6466,18 @@ impl Editor {
     }
 
     fn poll_target_preview_keys(&mut self, cx: &mut Context<Self>) {
+        let consume_initial_divide_release = self
+            .target_calibration
+            .as_mut()
+            .is_some_and(|state| std::mem::replace(&mut state.consume_divide_release, false));
+        let mut plus_down = target_finder_add_down();
+        let mut minus_down = target_finder_subtract_down();
+        let mut divide_down = target_finder_divide_down();
+        let mut multiply_down = target_finder_multiply_down();
+        let mut suppress_divide_release = consume_initial_divide_release && divide_down;
+        let mut suppress_multiply_release = false;
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
-            let mut plus_down = target_finder_add_down();
-            let mut minus_down = target_finder_subtract_down();
-            let mut divide_down = target_finder_divide_down();
-            let mut multiply_down = target_finder_multiply_down();
-            let mut suppress_divide_release = false;
-            let mut suppress_multiply_release = false;
             loop {
                 executor.timer(std::time::Duration::from_millis(16)).await;
                 let keep_polling = this
@@ -6631,6 +6698,16 @@ impl Editor {
             self.stop_target_finder(cx);
         }
 
+        let preview_handle = match TargetProcessHandle::open(pid) {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.show_target_finder_notice(format!("目标坐标预览失败：{error}"), cx);
+                return;
+            }
+        };
+        let preview_camera_spec = camera_spec.clone();
+        let preview_matrix_spec = matrix_spec.clone();
+
         let mut initial_shapes = vec![
             OverlayShape::OutlinedCenteredText {
                 y: 2.0,
@@ -6668,6 +6745,18 @@ impl Editor {
                     return;
                 }
             };
+            let mut projection_cache = TargetProjectionCache::default();
+            let mut camera_chain = Vec::with_capacity(camera_spec.1.len() + 1);
+            camera_chain.push(camera_spec.0);
+            camera_chain.extend(camera_spec.1.iter().copied());
+            let self_coordinate_address =
+                match crate::hack::read_memory_chain_bytes(handle.0, 0, &camera_chain, Some(12)) {
+                    Ok((address, _)) => address,
+                    Err(error) => {
+                        let _ = sender.send(Err(format!("读取自身坐标地址失败：{error}")));
+                        return;
+                    }
+                };
             let speech_cancel = Arc::clone(&worker_cancel);
             std::thread::spawn(move || {
                 if !speech_cancel.load(Ordering::Acquire) {
@@ -6693,6 +6782,7 @@ impl Editor {
                         &[],
                         None,
                         pid,
+                        &mut projection_cache,
                         handle.0,
                         matrix_spec.0,
                         &matrix_spec.1,
@@ -6710,6 +6800,8 @@ impl Editor {
             if worker_cancel.load(Ordering::Acquire) {
                 return;
             }
+            let mut scan = scan;
+            scan.exclude_address(self_coordinate_address);
             let scanned_float_count = scan.scanned_float_count();
             let candidate_count = scan.candidate_count();
             worker_scanned_progress.store(scanned_float_count, Ordering::Release);
@@ -6720,7 +6812,8 @@ impl Editor {
             let mut plus_was_down = target_finder_add_down();
             let mut minus_was_down = target_finder_subtract_down();
             let mut multiply_was_down = target_finder_multiply_down();
-            let player = loop {
+            let mut last_overlay_update = std::time::Instant::now();
+            let (player, consume_divide_release) = loop {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
                 }
@@ -6738,7 +6831,7 @@ impl Editor {
                 let mut status = record_status.clone();
                 if divide && multiply_released {
                     match crate::target_scan::validate_trail(&points) {
-                        Ok(()) => break player,
+                        Ok(()) => break (player, true),
                         Err(error) => status = error,
                     }
                 } else if !divide && !multiply {
@@ -6749,19 +6842,23 @@ impl Editor {
                         points.pop();
                     }
                 }
-                overlay.set_shapes(target_world_shapes(
-                    &status,
-                    &overlay_process_file,
-                    scanned_float_count,
-                    candidate_count,
-                    player,
-                    &points,
-                    None,
-                    pid,
-                    handle.0,
-                    matrix_spec.0,
-                    &matrix_spec.1,
-                ));
+                if last_overlay_update.elapsed() >= std::time::Duration::from_millis(16) {
+                    overlay.set_shapes(target_world_shapes(
+                        &status,
+                        &overlay_process_file,
+                        scanned_float_count,
+                        candidate_count,
+                        player,
+                        &points,
+                        None,
+                        pid,
+                        &mut projection_cache,
+                        handle.0,
+                        matrix_spec.0,
+                        &matrix_spec.1,
+                    ));
+                    last_overlay_update = std::time::Instant::now();
+                }
                 plus_was_down = plus;
                 minus_was_down = minus;
                 multiply_was_down = multiply;
@@ -6778,6 +6875,7 @@ impl Editor {
                 &points,
                 None,
                 pid,
+                &mut projection_cache,
                 handle.0,
                 matrix_spec.0,
                 &matrix_spec.1,
@@ -6793,6 +6891,7 @@ impl Editor {
                 scanned_float_count,
                 scan,
                 search_error,
+                consume_divide_release,
             }));
         });
 
@@ -6805,15 +6904,19 @@ impl Editor {
         self.target_calibration = Some(TargetCalibrationState {
             target_node: node_id,
             camera_node,
-            matrix_node,
             pid,
             process_file,
+            camera_spec: preview_camera_spec,
+            matrix_spec: preview_matrix_spec,
+            preview_handle,
+            projection_cache: TargetProjectionCache::default(),
             points: Vec::new(),
             candidates: Vec::new(),
             scanned_float_count: 0,
             scan: None,
             phase: TargetFinderPhase::RecordTrail,
             message: None,
+            consume_divide_release: false,
             locked_halves: [false; 2],
             freeze_worker: None,
             preview_index: 0,

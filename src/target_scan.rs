@@ -173,6 +173,10 @@ impl TargetCoordinateScan {
         self.addresses.len()
     }
 
+    pub fn exclude_address(&mut self, address: usize) {
+        self.addresses.retain(|candidate| *candidate != address);
+    }
+
     pub fn scanned_float_count(&self) -> usize {
         self.scanned_float_count
     }
