@@ -8,7 +8,7 @@ use crate::model::{
 use crate::overlay::{OverlayShape, SharedOverlay};
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
 use crate::shell::SIDEBAR_WIDTH;
-use crate::voice::{self, VoicePrompt};
+use crate::voice;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -267,6 +267,49 @@ struct MatrixFlowKeys {
     multiply: bool,
 }
 
+static FINDER_KEYS_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+fn finder_key_state() -> [bool; 4] {
+    [
+        target_finder_divide_down(),
+        target_finder_multiply_down(),
+        target_finder_subtract_down(),
+        target_finder_add_down(),
+    ]
+}
+
+fn finder_keys_blocked() -> bool {
+    FINDER_KEYS_SUPPRESSED.load(Ordering::Acquire)
+        || finder_key_state().into_iter().all(|down| down)
+}
+
+#[derive(Default)]
+struct FinderRestartKeys {
+    latched: bool,
+    released_since: Option<std::time::Instant>,
+}
+
+impl FinderRestartKeys {
+    fn update(&mut self, keys: [bool; 4], now: std::time::Instant) -> bool {
+        if keys.into_iter().all(|down| down) {
+            self.released_since = None;
+            if !self.latched {
+                self.latched = true;
+                return true;
+            }
+        } else if keys.into_iter().any(|down| down) {
+            self.released_since = None;
+        } else if self.latched {
+            let since = self.released_since.get_or_insert(now);
+            if now.duration_since(*since) >= std::time::Duration::from_millis(60) {
+                self.latched = false;
+                self.released_since = None;
+            }
+        }
+        false
+    }
+}
+
 impl MatrixFlowKeys {
     fn current() -> Self {
         Self {
@@ -289,23 +332,62 @@ impl MatrixFlowKeys {
     }
 
     fn poll(&mut self) -> Option<MatrixFlowAction> {
-        self.update(target_finder_divide_down(), target_finder_multiply_down())
+        let divide = target_finder_divide_down();
+        let multiply = target_finder_multiply_down();
+        if finder_keys_blocked() {
+            self.divide = divide;
+            self.multiply = multiply;
+            return None;
+        }
+        let action = self.update(divide, multiply);
+        if action.is_some() {
+            voice::key_feedback();
+        }
+        action
     }
 }
 
-fn matrix_flow_help(mut shapes: Vec<OverlayShape>, detail: &str) -> Vec<OverlayShape> {
-    shapes.push(OverlayShape::OutlinedCenteredText {
-        y: 8.7,
+const MATRIX_MANUAL_HELP: &str = "先转动视角并停下，再松 + 筛选变化；保持视角不动，松 - 筛选未变化";
+const MATRIX_FILTERING_STATUS: &str = "正在筛选，请勿移动视角";
+
+fn footer_rows(guide: MatrixGuideRect, rows: [&str; 2], color: u32) -> [OverlayShape; 2] {
+    let margin = (guide.height * 0.015).max(1.0);
+    let gap = (guide.height * 0.03).max(2.5);
+    std::array::from_fn(|index| OverlayShape::OutlinedFooterText {
+        x: guide.left + guide.width / 2.0,
+        bottom: 100.0 - guide.top - guide.height + margin + (1 - index) as f32 * gap,
         size: 13.0,
-        text: detail.to_owned(),
-        color: 0xFFFFD34D,
-    });
-    shapes.push(OverlayShape::OutlinedCenteredText {
-        y: 10.7,
-        size: 13.0,
-        text: "小键盘：按住 / 再松 * 下一步 · 按住 * 再松 / 上一步".to_owned(),
-        color: 0xFFFFD34D,
-    });
+        text: if index == 1 {
+            format!(
+                "{}{}同按 / * - + 重新开始",
+                rows[index],
+                if rows[index].is_empty() { "" } else { " · " }
+            )
+        } else {
+            rows[index].to_owned()
+        },
+        color,
+    })
+}
+
+fn matrix_flow_help(mut shapes: Vec<OverlayShape>, detail: &str, pid: u32) -> Vec<OverlayShape> {
+    shapes.extend(footer_rows(
+        current_matrix_guide_rect(pid),
+        [
+            detail,
+            "小键盘：按住 / 再松 * 下一步 · 按住 * 再松 / 上一步",
+        ],
+        0xFFFFD34D,
+    ));
+    shapes
+}
+
+fn matrix_busy_hint(mut shapes: Vec<OverlayShape>, pid: u32) -> Vec<OverlayShape> {
+    shapes.extend(footer_rows(
+        current_matrix_guide_rect(pid),
+        ["处理期间请保持当前视角", ""],
+        0xFFFFD34D,
+    ));
     shapes
 }
 
@@ -416,6 +498,7 @@ fn matrix_quad_guide_shapes(
     address: Option<usize>,
     player_position: Option<[f32; 3]>,
     guide: MatrixGuideRect,
+    active_region: Option<usize>,
 ) -> Vec<OverlayShape> {
     let mut shapes = matrix_progress_shapes(label, count, address, player_position);
     let center_x = guide.left + guide.width / 2.0;
@@ -436,6 +519,30 @@ fn matrix_quad_guide_shapes(
         thickness: 1.0,
         color: 0xFFFFD34D,
     });
+    if active_region.is_none() {
+        return shapes;
+    }
+    for (index, (name, column, row)) in [
+        ("左上区域", 0.0, 0.0),
+        ("右上区域", 1.0, 0.0),
+        ("右下区域", 1.0, 1.0),
+        ("左下区域", 0.0, 1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        shapes.push(OverlayShape::OutlinedText {
+            x: guide.left + guide.width * (0.07 + column * 0.5),
+            y: guide.top + guide.height * (0.18 + row * 0.5),
+            size: 16.0,
+            text: name.to_owned(),
+            color: if active_region == Some(index) {
+                0xFF5BD6C4
+            } else {
+                0xFFFFD34D
+            },
+        });
+    }
     shapes
 }
 
@@ -454,8 +561,7 @@ fn announce_matrix_lookup_failure(
         matrix_address_text(None),
         matrix_player_text(Some(player_position)),
     ]);
-    voice::announce_blocking("矩阵地址失败，筛选已中止");
-    voice::play_blocking(VoicePrompt::MatrixRetry);
+    voice::error_feedback();
 }
 
 fn target_finder_add_down() -> bool {
@@ -812,14 +918,21 @@ fn target_world_shapes(
         _ => String::new(),
     };
     shapes.push(target_header_line(8.3, 13.0, detail, 0xFFF6A65D));
-    for (index, help) in step.help().iter().enumerate() {
-        shapes.push(target_header_line(
-            10.5 + index as f32 * 2.0,
-            13.0,
-            *help,
-            0xFFF6A65D,
-        ));
-    }
+    let window = projection_cache.transform(pid);
+    let footer_guide = window
+        .map(|window| MatrixGuideRect {
+            left: window.client_left / window.screen_width * 100.0,
+            top: window.client_top / window.screen_height * 100.0,
+            width: window.client_width / window.screen_width * 100.0,
+            height: window.client_height / window.screen_height * 100.0,
+        })
+        .unwrap_or(MatrixGuideRect {
+            left: 0.0,
+            top: 0.0,
+            width: 100.0,
+            height: 100.0,
+        });
+    shapes.extend(footer_rows(footer_guide, step.help(), 0xFFF6A65D));
 
     if points.is_empty() && candidate.is_none() {
         return shapes;
@@ -828,7 +941,6 @@ fn target_world_shapes(
     let matrix = read_chain_f32_values(handle, matrix_address, matrix_offsets, 16)
         .ok()
         .and_then(|values| <[f32; 16]>::try_from(values).ok());
-    let window = projection_cache.transform(pid);
     let project = |world: [f32; 3]| -> Option<(f32, f32)> {
         let (matrix, window) = (matrix.as_ref()?, window.as_ref()?);
         let [screen_x, screen_y] = crate::hack::world_to_screen_auto(
@@ -879,9 +991,18 @@ fn target_world_shapes(
             .iter()
             .map(|point| project(*point))
             .collect::<Vec<_>>();
-        for pair in projected_ring.windows(2) {
-            if let (Some(a), Some(b)) = (pair[0], pair[1]) {
-                shapes.push(line(a, b, 0xFFFF5C6C));
+        let mut segment = Vec::new();
+        for position in projected_ring.into_iter().chain(std::iter::once(None)) {
+            if let Some(position) = position {
+                segment.push(position);
+            } else if segment.len() >= 2 {
+                shapes.push(OverlayShape::Curve {
+                    points: std::mem::take(&mut segment),
+                    thickness: 1.5,
+                    color: 0xFFFF5C6C,
+                });
+            } else {
+                segment.clear();
             }
         }
         if let Some((x, y)) = project(guide.geometry.center) {
@@ -1268,6 +1389,7 @@ pub struct Editor {
     matrix_calibration: Option<MatrixCalibrationState>,
     target_job: Option<TargetLookupJob>,
     target_calibration: Option<TargetCalibrationState>,
+    finder_hotkey_watch: bool,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
     process_picker_processes: Vec<ProcessPickerEntry>,
@@ -1406,6 +1528,7 @@ impl Editor {
             matrix_calibration: None,
             target_job: None,
             target_calibration: None,
+            finder_hotkey_watch: false,
             process_picker_open: false,
             process_picker_node: None,
             process_picker_processes: Vec::new(),
@@ -5925,6 +6048,55 @@ impl Editor {
         Ok(bytes)
     }
 
+    fn watch_finder_restart_keys(&mut self, cx: &mut Context<Self>) {
+        if self.finder_hotkey_watch {
+            return;
+        }
+        self.finder_hotkey_watch = true;
+        cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let mut restart = FinderRestartKeys::default();
+            loop {
+                executor.timer(std::time::Duration::from_millis(8)).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        let matrix = this
+                            .matrix_calibration
+                            .as_ref()
+                            .map(|state| state.target_node);
+                        let target = this
+                            .target_calibration
+                            .as_ref()
+                            .map(|state| state.target_node);
+                        if matrix.is_none() && target.is_none() {
+                            this.finder_hotkey_watch = false;
+                            FINDER_KEYS_SUPPRESSED.store(false, Ordering::Release);
+                            return false;
+                        }
+                        let triggered =
+                            restart.update(finder_key_state(), std::time::Instant::now());
+                        FINDER_KEYS_SUPPRESSED.store(restart.latched, Ordering::Release);
+                        if triggered {
+                            voice::key_feedback();
+                            if let Some(node) = matrix {
+                                this.stop_matrix_lookup(cx);
+                                this.start_matrix_lookup(node, cx);
+                            } else if let Some(node) = target {
+                                this.stop_target_finder(cx);
+                                this.start_target_finder(node, cx);
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn stop_matrix_lookup(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.matrix_job.as_ref() {
             job.cancel.store(true, Ordering::Release);
@@ -5976,12 +6148,16 @@ impl Editor {
     }
 
     fn poll_target_lookup(&mut self, cx: &mut Context<Self>) {
+        let Some(poll_cancel) = self.target_job.as_ref().map(|job| Arc::clone(&job.cancel)) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             loop {
                 executor.timer(std::time::Duration::from_millis(150)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
+                        if poll_cancel.load(Ordering::Acquire) || !this.target_job.as_ref().is_some_and(|job|Arc::ptr_eq(&job.cancel,&poll_cancel)) { return false; }
                         let Some(result) = this.target_job.as_ref().and_then(|job| {
                             match job.receiver.try_recv() {
                                 Ok(result) => Some(result),
@@ -6631,6 +6807,13 @@ impl Editor {
     }
 
     fn poll_target_preview_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(preview_cancel) = self
+            .target_calibration
+            .as_ref()
+            .map(|state| Arc::clone(&state.cancel))
+        else {
+            return;
+        };
         let consume_initial_divide_release = self
             .target_calibration
             .as_mut()
@@ -6647,6 +6830,14 @@ impl Editor {
                 executor.timer(std::time::Duration::from_millis(16)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
+                        if preview_cancel.load(Ordering::Acquire)
+                            || !this
+                                .target_calibration
+                                .as_ref()
+                                .is_some_and(|state| Arc::ptr_eq(&state.cancel, &preview_cancel))
+                        {
+                            return false;
+                        }
                         let previewing = this
                             .target_calibration
                             .as_ref()
@@ -6663,6 +6854,16 @@ impl Editor {
                         let divide_released = divide_down && !divide;
                         let multiply_released = multiply_down && !multiply;
 
+                        if finder_keys_blocked() {
+                            plus_down = plus;
+                            minus_down = minus;
+                            divide_down = divide;
+                            multiply_down = multiply;
+                            suppress_divide_release = false;
+                            suppress_multiply_release = false;
+                            return true;
+                        }
+
                         if this.target_job.is_some() {
                             if divide_released && suppress_divide_release {
                                 suppress_divide_release = false;
@@ -6675,27 +6876,33 @@ impl Editor {
 
                             if divide && multiply_released {
                                 suppress_divide_release = true;
+                                voice::key_feedback();
                                 this.advance_target_finder_flow(cx);
                             } else if multiply && divide_released {
                                 suppress_multiply_release = true;
+                                voice::key_feedback();
                                 this.previous_target_finder_flow(cx);
                             } else if divide && minus_released {
                                 suppress_divide_release = true;
+                                voice::key_feedback();
                                 this.remove_target_candidate_half(TargetCandidateHalf::Upper, cx);
                             } else if divide && plus_released {
                                 suppress_divide_release = true;
+                                voice::key_feedback();
                                 this.remove_target_candidate_half(TargetCandidateHalf::Lower, cx);
                             } else if phase == Some(TargetFinderPhase::RecordTrail)
                                 && !divide
                                 && !multiply
                                 && plus_released
                             {
+                                voice::key_feedback();
                                 this.edit_target_trail_point(true, cx);
                             } else if phase == Some(TargetFinderPhase::RecordTrail)
                                 && !divide
                                 && !multiply
                                 && minus_released
                             {
+                                voice::key_feedback();
                                 this.edit_target_trail_point(false, cx);
                             } else if matches!(
                                 phase,
@@ -6704,6 +6911,7 @@ impl Editor {
                                 && !multiply
                                 && plus_released
                             {
+                                voice::key_feedback();
                                 this.select_target_preview(true, cx);
                             } else if matches!(
                                 phase,
@@ -6712,6 +6920,7 @@ impl Editor {
                                 && !multiply
                                 && minus_released
                             {
+                                voice::key_feedback();
                                 this.select_target_preview(false, cx);
                             } else if divide_released {
                                 if suppress_divide_release {
@@ -6723,6 +6932,7 @@ impl Editor {
                                             | TargetFinderPhase::Selection
                                     )
                                 ) {
+                                    voice::key_feedback();
                                     this.lock_target_candidate_half(TargetCandidateHalf::Upper, cx);
                                 }
                             } else if multiply_released {
@@ -6735,6 +6945,7 @@ impl Editor {
                                             | TargetFinderPhase::Selection
                                     )
                                 ) {
+                                    voice::key_feedback();
                                     this.lock_target_candidate_half(TargetCandidateHalf::Lower, cx);
                                 }
                             }
@@ -6888,6 +7099,7 @@ impl Editor {
             });
             self.status = "等待准备 · 按住小键盘 / 再松开 * 开始初筛".to_owned();
             self.start_target_preview(cx);
+            self.watch_finder_restart_keys(cx);
             cx.notify();
             return;
         }
@@ -6956,14 +7168,6 @@ impl Editor {
                         return;
                     }
                 };
-            let speech_cancel = Arc::clone(&worker_cancel);
-            std::thread::spawn(move || {
-                if !speech_cancel.load(Ordering::Acquire) {
-                    voice::announce_blocking(
-                        "正在按自身坐标范围查找，完成后请沿目标周围记录轨迹点",
-                    );
-                }
-            });
             let mut scan = match crate::target_scan::TargetCoordinateScan::scan(
                 handle.0,
                 initial_position,
@@ -7012,8 +7216,16 @@ impl Editor {
                 let plus_released = plus_was_down && !plus;
                 let minus_released = minus_was_down && !minus;
                 let multiply_released = multiply_was_down && !multiply;
+                if finder_keys_blocked() {
+                    plus_was_down = plus;
+                    minus_was_down = minus;
+                    multiply_was_down = multiply;
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    continue;
+                }
                 let mut changed = false;
                 if divide && multiply_released {
+                    voice::key_feedback();
                     match crate::target_scan::validate_trail(&points) {
                         Ok(()) => break true,
                         Err(error) => {
@@ -7023,6 +7235,7 @@ impl Editor {
                     }
                 } else if !divide && !multiply {
                     if plus_released {
+                        voice::key_feedback();
                         match read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
                             .ok()
                             .and_then(|values| <[f32; 3]>::try_from(values).ok())
@@ -7037,6 +7250,7 @@ impl Editor {
                         changed = true;
                     }
                     if minus_released {
+                        voice::key_feedback();
                         points.pop();
                         status = "围绕目标记录标记点".to_owned();
                         changed = true;
@@ -7167,7 +7381,7 @@ impl Editor {
                 self.matrix_calibration = None;
                 self.overlay.set_enabled(false);
             } else {
-                self.status = "语音仍在引导，请移动到新位置".to_owned();
+                self.status = "矩阵查找正在进行，请按当前步骤操作".to_owned();
                 cx.notify();
                 return;
             }
@@ -7186,6 +7400,7 @@ impl Editor {
         overlay.set_shapes(matrix_flow_help(
             matrix_status_shapes("等待开始初筛", None, Some(camera_position)),
             "准备好后进入下一步",
+            pid,
         ));
         overlay.set_enabled(true);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -7200,6 +7415,7 @@ impl Editor {
                 overlay.set_shapes(matrix_flow_help(
                     matrix_status_shapes("等待开始初筛", None, Some(camera_position)),
                     "准备好后进入下一步；当前为第一步",
+                    pid,
                 ));
                 let _ = sender.send(Ok(MatrixJobResult::PrepareReady));
                 let mut keys = MatrixFlowKeys::current();
@@ -7213,26 +7429,36 @@ impl Editor {
                             overlay.set_shapes(matrix_flow_help(
                                 matrix_status_shapes("已在第一步", None, Some(camera_position)),
                                 "准备好后进入下一步",
+                                pid,
                             ));
                         }
                         None => {}
                     }
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
-                overlay.set_shapes(matrix_status_shapes(
-                    "正在扫描目标进程的单浮点地址",
-                    None,
-                    Some(camera_position),
+                overlay.set_shapes(matrix_busy_hint(
+                    matrix_status_shapes(
+                        "正在扫描目标进程的单浮点地址",
+                        None,
+                        Some(camera_position),
+                    ),
+                    pid,
                 ));
                 let mut scan = match crate::hack::UnknownFloatScan::scan(
                     pid,
                     Arc::clone(&worker_cancel),
                     |count| {
-                        overlay.set_shapes(matrix_progress_shapes(
-                            "未知初始单浮点地址",
-                            count,
-                            None,
-                            Some(camera_position),
+                        if worker_cancel.load(Ordering::Acquire) {
+                            return;
+                        }
+                        overlay.set_shapes(matrix_busy_hint(
+                            matrix_progress_shapes(
+                                "未知初始单浮点地址",
+                                count,
+                                None,
+                                Some(camera_position),
+                            ),
+                            pid,
                         ));
                     },
                 ) {
@@ -7256,7 +7482,8 @@ impl Editor {
                 let mut minus_down = target_finder_subtract_down();
                 overlay.set_shapes(matrix_flow_help(
                     matrix_progress_shapes("手动筛选", float_count, None, Some(camera_position)),
-                    "松 + 筛选变化 · 松 - 筛选未变化",
+                    MATRIX_MANUAL_HELP,
+                    pid,
                 ));
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(16));
@@ -7270,14 +7497,20 @@ impl Editor {
                     let unchanged = minus_down && !minus;
                     plus_down = plus;
                     minus_down = minus;
+                    if finder_keys_blocked() {
+                        continue;
+                    }
                     match action {
                         Some(MatrixFlowAction::Previous) => continue 'prepare,
                         Some(MatrixFlowAction::Next) => {
-                            overlay.set_shapes(matrix_progress_shapes(
-                                "正在生成矩阵候选",
-                                float_count,
-                                None,
-                                Some(camera_position),
+                            overlay.set_shapes(matrix_busy_hint(
+                                matrix_progress_shapes(
+                                    "正在生成矩阵候选",
+                                    float_count,
+                                    None,
+                                    Some(camera_position),
+                                ),
+                                pid,
                             ));
                             let candidates = match scan.matrix_candidates(camera_position) {
                                 Ok(candidates) => candidates,
@@ -7321,19 +7554,20 @@ impl Editor {
                                     None,
                                     Some(camera_position),
                                 ),
-                                "松 + 筛选变化 · 松 - 筛选未变化",
+                                MATRIX_MANUAL_HELP,
+                                pid,
                             ));
                         }
                         None if !keys.divide && !keys.multiply && (changed || unchanged) => {
-                            overlay.set_shapes(matrix_progress_shapes(
-                                if changed {
-                                    "正在筛选变化地址 · 请转动视角"
-                                } else {
-                                    "正在筛选未变化地址 · 请保持静止"
-                                },
-                                float_count,
-                                None,
-                                Some(camera_position),
+                            voice::key_feedback();
+                            overlay.set_shapes(matrix_busy_hint(
+                                matrix_progress_shapes(
+                                    MATRIX_FILTERING_STATUS,
+                                    float_count,
+                                    None,
+                                    Some(camera_position),
+                                ),
+                                pid,
                             ));
                             let filtered = if changed {
                                 scan.filter_changed_values(MATRIX_MANUAL_SAMPLE_MS)
@@ -7365,7 +7599,8 @@ impl Editor {
                                     None,
                                     Some(camera_position),
                                 ),
-                                "松 + 筛选变化 · 松 - 筛选未变化",
+                                MATRIX_MANUAL_HELP,
+                                pid,
                             ));
                             let _ = sender.send(Ok(MatrixJobResult::ManualFiltered {
                                 count: float_count,
@@ -7401,6 +7636,7 @@ impl Editor {
             cancel,
         });
         self.status = format!("等待准备，按住小键盘 / 再松开 * 开始扫描 {name}");
+        self.watch_finder_restart_keys(cx);
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
@@ -7487,7 +7723,7 @@ impl Editor {
                 overlay.set_shapes(matrix_flow_help(
                     matrix_quad_guide_shapes(
                         &format!(
-                            "四角验证 {}/4 · {name}{}",
+                            "四角验证 {}/4 · 将原站位放入{name}区域{}",
                             index + 1,
                             retry_notice
                                 .as_ref()
@@ -7498,13 +7734,11 @@ impl Editor {
                         remaining.first().map(|candidate| candidate.matrix_address),
                         Some(current_position),
                         current_matrix_guide_rect(pid),
+                        Some(index),
                     ),
-                    "将原站位放入当前象限，再进入下一步确认",
+                    "对准指定区域后进入下一步确认 · 上一步返回上一轮",
+                    pid,
                 ));
-                let instruction = format!(
-                    "请把原先站位放到{name}象限。准备好后，按住小键盘除号，再松开乘号确认。按住乘号再松开除号返回上一步"
-                );
-                std::thread::spawn(move || voice::announce_blocking(&instruction));
                 loop {
                     if cancel.load(Ordering::Acquire) {
                         return;
@@ -7581,72 +7815,147 @@ impl Editor {
         else {
             return;
         };
-        cx.spawn(async move |this,cx| {
+        cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let mut keys = MatrixFlowKeys::current();
-            let mut last_position: Option<[f32;3]> = None;
+            let mut last_position: Option<[f32; 3]> = None;
             let mut stationary_since = None;
-            let mut ready_prompted = false;
-            let mut last_sample = std::time::Instant::now()-std::time::Duration::from_secs(1);
+            let mut last_sample = std::time::Instant::now() - std::time::Duration::from_secs(1);
             loop {
                 executor.timer(std::time::Duration::from_millis(16)).await;
-                if cancel.load(Ordering::Acquire) { break; }
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
                 let action = keys.poll();
                 if action == Some(MatrixFlowAction::Previous) {
-                    let _ = this.update(cx, |this,cx| {
-                        if this.matrix_calibration.as_ref().is_some_and(|state| state.flow_generation == generation) {
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .matrix_calibration
+                            .as_ref()
+                            .is_some_and(|state| state.flow_generation == generation)
+                        {
                             this.resume_matrix_manual_filter(cx);
                         }
                     });
                     break;
                 }
-                if last_sample.elapsed()<std::time::Duration::from_millis(100) && action.is_none() { continue; }
+                if last_sample.elapsed() < std::time::Duration::from_millis(100) && action.is_none()
+                {
+                    continue;
+                }
                 last_sample = std::time::Instant::now();
-                let sample = this.update(cx, |this,_| {
-                    let state = this.matrix_calibration.as_ref().filter(|state| state.flow_generation == generation && !state.preview_ready && !state.quad_validation_started)?;
-                    let (camera_node,pid,original,count,address) = (state.camera_node,state.pid,state.original_position,state.candidates.len(),state.candidates.first().map(|c|c.matrix_address));
-                    let position = this.read_camera_position(camera_node,pid).ok();
-                    if let Some(state)=this.matrix_calibration.as_mut() { state.current_position = position; }
-                    Some((original,count,address,position))
-                }).ok().flatten();
-                let Some((original,count,address,position))=sample else { break; };
-                let moved = position.is_some_and(|current| (current[0]-original[0]).hypot(current[1]-original[1]).hypot(current[2]-original[2])>MATRIX_PLAYER_MOVE_THRESHOLD);
-                if let Some(current)=position {
-                    let changed = last_position.is_none_or(|previous| current.iter().zip(previous).any(|(value,old)| (*value-old).abs()>MATRIX_PLAYER_POSITION_EPSILON));
-                    if !moved { stationary_since=None; ready_prompted=false; }
-                    else if changed { stationary_since=Some(std::time::Instant::now()); ready_prompted=false; }
-                    last_position=Some(current);
-                } else {
-                    last_position=None; stationary_since=None; ready_prompted=false;
-                }
-                let ready=moved && stationary_since.is_some_and(|since| since.elapsed()>=std::time::Duration::from_millis(MATRIX_PLAYER_STATIONARY_MS));
-                if ready && !ready_prompted {
-                    std::thread::spawn(|| voice::announce_blocking("坐标已稳定。看向原站立位置，按住小键盘除号，再松开乘号进入四角验证。按住乘号再松开除号返回手动筛选"));
-                    ready_prompted=true;
-                }
-                let started = this.update(cx, |this,cx| {
-                    if !this.matrix_calibration.as_ref().is_some_and(|state| state.flow_generation==generation) { return true; }
-                    this.overlay.set_shapes(matrix_flow_help(matrix_progress_shapes(
-                        if position.is_none() { "玩家坐标读取失败" } else if ready { "坐标稳定 · 准备验证" } else if moved { "等待坐标稳定" } else { "等待移动到新位置" },count,address,position),
-                        "看向原站位后下一步开始验证 · 上一步返回手动筛选"));
-                    if ready && action==Some(MatrixFlowAction::Next) {
-                        this.start_quad_validation(cx);
-                        return this.matrix_calibration.as_ref().is_some_and(|state|state.quad_validation_started);
+                let sample = this
+                    .update(cx, |this, _| {
+                        let state = this.matrix_calibration.as_ref().filter(|state| {
+                            state.flow_generation == generation
+                                && !state.preview_ready
+                                && !state.quad_validation_started
+                        })?;
+                        let (camera_node, pid, original, count, address) = (
+                            state.camera_node,
+                            state.pid,
+                            state.original_position,
+                            state.candidates.len(),
+                            state.candidates.first().map(|c| c.matrix_address),
+                        );
+                        let position = this.read_camera_position(camera_node, pid).ok();
+                        if let Some(state) = this.matrix_calibration.as_mut() {
+                            state.current_position = position;
+                        }
+                        Some((original, count, address, position))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((original, count, address, position)) = sample else {
+                    break;
+                };
+                let moved = position.is_some_and(|current| {
+                    (current[0] - original[0])
+                        .hypot(current[1] - original[1])
+                        .hypot(current[2] - original[2])
+                        > MATRIX_PLAYER_MOVE_THRESHOLD
+                });
+                if let Some(current) = position {
+                    let changed = last_position.is_none_or(|previous| {
+                        current.iter().zip(previous).any(|(value, old)| {
+                            (*value - old).abs() > MATRIX_PLAYER_POSITION_EPSILON
+                        })
+                    });
+                    if !moved {
+                        stationary_since = None;
+                    } else if changed {
+                        stationary_since = Some(std::time::Instant::now());
                     }
-                    false
-                }).unwrap_or(true);
-                if started { break; }
+                    last_position = Some(current);
+                } else {
+                    last_position = None;
+                    stationary_since = None;
+                }
+                let ready = moved
+                    && stationary_since.is_some_and(|since| {
+                        since.elapsed()
+                            >= std::time::Duration::from_millis(MATRIX_PLAYER_STATIONARY_MS)
+                    });
+                let started = this
+                    .update(cx, |this, cx| {
+                        if !this
+                            .matrix_calibration
+                            .as_ref()
+                            .is_some_and(|state| state.flow_generation == generation)
+                        {
+                            return true;
+                        }
+                        let pid = this
+                            .matrix_calibration
+                            .as_ref()
+                            .map_or(0, |state| state.pid);
+                        this.overlay.set_shapes(matrix_flow_help(
+                            matrix_progress_shapes(
+                                if position.is_none() {
+                                    "玩家坐标读取失败"
+                                } else if ready {
+                                    "坐标稳定 · 准备验证"
+                                } else if moved {
+                                    "等待坐标稳定"
+                                } else {
+                                    "等待移动到新位置"
+                                },
+                                count,
+                                address,
+                                position,
+                            ),
+                            "看向原站位后下一步开始验证 · 上一步返回手动筛选",
+                            pid,
+                        ));
+                        if ready && action == Some(MatrixFlowAction::Next) {
+                            this.start_quad_validation(cx);
+                            return this
+                                .matrix_calibration
+                                .as_ref()
+                                .is_some_and(|state| state.quad_validation_started);
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if started {
+                    break;
+                }
             }
-        }).detach();
+        })
+        .detach();
     }
 
     fn poll_matrix_lookup(&mut self, cx: &mut Context<Self>) {
+        let Some(poll_cancel) = self.matrix_job.as_ref().map(|job| Arc::clone(&job.cancel)) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             loop {
                 executor.timer(std::time::Duration::from_millis(150)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
+                        if poll_cancel.load(Ordering::Acquire) || !this.matrix_job.as_ref().is_some_and(|job|Arc::ptr_eq(&job.cancel,&poll_cancel)) { return false; }
                         let Some(result) =
                             this.matrix_job.as_ref().and_then(|job| job.try_take())
                         else {
@@ -7663,41 +7972,17 @@ impl Editor {
                                 if let Some(job) = this.matrix_job.as_mut() {
                                     job.stage = MatrixJobStage::Manual;
                                 }
-                                let position = this
-                                    .matrix_calibration
-                                    .as_ref()
-                                    .and_then(|state| state.current_position);
                                 this.status = format!(
                                     "手动筛选：{count} 个地址。松 + 筛变化，松 - 筛未变化；下一步生成候选，上一步返回待命"
                                 );
-                                if let Some(position) = position {
-                                    this.overlay.set_shapes(matrix_flow_help(matrix_progress_shapes(
-                                        "手动筛选",
-                                        count,
-                                        None,
-                                        Some(position),
-                                    ), "松 + 筛选变化 · 松 - 筛选未变化"));
-                                }
                                 cx.notify();
                                 return true;
                             }
                             Ok(MatrixJobResult::ManualFiltered { count, changed }) => {
-                                let position = this
-                                    .matrix_calibration
-                                    .as_ref()
-                                    .and_then(|state| state.current_position);
                                 this.status = format!(
                                     "{}筛选完成：{count} 个地址，下一步生成候选，上一步返回待命",
                                     if changed { "变化" } else { "未变化" }
                                 );
-                                if let Some(position) = position {
-                                    this.overlay.set_shapes(matrix_flow_help(matrix_progress_shapes(
-                                        "手动筛选",
-                                        count,
-                                        None,
-                                        Some(position),
-                                    ), "松 + 筛选变化 · 松 - 筛选未变化"));
-                                }
                                 cx.notify();
                                 return true;
                             }
@@ -7956,8 +8241,10 @@ impl Editor {
                 current_address,
                 player_position,
                 guide,
+                None,
             ),
             "松 -/+ 切换候选 · 下一步确认地址 · 上一步返回最后一轮验证",
+            pid,
         );
         match candidate {
             Some(candidate) => {
@@ -8018,6 +8305,13 @@ impl Editor {
     }
 
     fn poll_matrix_preview_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(preview_cancel) = self
+            .matrix_calibration
+            .as_ref()
+            .map(|state| Arc::clone(&state.cancel))
+        else {
+            return;
+        };
         let mut keys = MatrixFlowKeys::current();
         let mut plus_down = target_finder_add_down();
         let mut minus_down = target_finder_subtract_down();
@@ -8027,6 +8321,14 @@ impl Editor {
                 executor.timer(std::time::Duration::from_millis(16)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
+                        if preview_cancel.load(Ordering::Acquire)
+                            || !this
+                                .matrix_calibration
+                                .as_ref()
+                                .is_some_and(|state| Arc::ptr_eq(&state.cancel, &preview_cancel))
+                        {
+                            return false;
+                        }
                         let previewing = this
                             .matrix_calibration
                             .as_ref()
@@ -8037,6 +8339,11 @@ impl Editor {
                         let action = keys.poll();
                         let plus = target_finder_add_down();
                         let minus = target_finder_subtract_down();
+                        if finder_keys_blocked() {
+                            plus_down = plus;
+                            minus_down = minus;
+                            return true;
+                        }
                         if let Some(action) = action {
                             this.matrix_preview_flow(action, cx);
                             return this
@@ -8045,9 +8352,11 @@ impl Editor {
                                 .is_some_and(|state| state.preview_ready);
                         }
                         if !keys.divide && !keys.multiply && plus_down && !plus {
+                            voice::key_feedback();
                             this.select_matrix_preview(true, cx);
                         }
                         if !keys.divide && !keys.multiply && minus_down && !minus {
+                            voice::key_feedback();
                             this.select_matrix_preview(false, cx);
                         }
                         this.update_matrix_preview(cx);
@@ -11061,6 +11370,52 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn finder_restart_requires_all_four_keys_and_fires_once_until_release() {
+        use super::FinderRestartKeys;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut keys = FinderRestartKeys::default();
+        assert!(!keys.update([true, true, true, false], now));
+        assert!(keys.update([true; 4], now));
+        assert!(!keys.update([true; 4], now + Duration::from_millis(100)));
+        assert!(!keys.update(
+            [true, false, false, false],
+            now + Duration::from_millis(150)
+        ));
+        assert!(!keys.update([true; 4], now + Duration::from_millis(200)));
+        assert!(keys.latched);
+        assert!(!keys.update([false; 4], now + Duration::from_millis(250)));
+        assert!(keys.latched);
+        assert!(!keys.update([false; 4], now + Duration::from_millis(311)));
+        assert!(!keys.latched);
+        assert!(keys.update([true; 4], now + Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn finder_restart_suppression_remains_through_partial_key_release() {
+        use super::FinderRestartKeys;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut keys = FinderRestartKeys::default();
+        assert!(keys.update([true; 4], now));
+        for (index, down) in [
+            [true, true, false, false],
+            [true, false, false, false],
+            [false, false, false, true],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!keys.update(down, now + Duration::from_millis(100 + index as u64 * 100)));
+            assert!(keys.latched);
+        }
+        assert!(!keys.update([false; 4], now + Duration::from_millis(500)));
+        assert!(keys.latched);
+        assert!(!keys.update([false; 4], now + Duration::from_millis(570)));
+        assert!(!keys.latched);
+    }
+
+    #[test]
     fn matrix_flow_chords_fire_on_release_once() {
         use super::{MatrixFlowAction, MatrixFlowKeys};
         let mut keys = MatrixFlowKeys {
@@ -11129,13 +11484,86 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(rows[0].1.contains("步骤 5/6"));
-        assert!(rows.iter().any(|(_, text)| text.contains("锁/解上半")));
+        assert!(!rows.iter().any(|(_, text)| text.contains("锁/解上半")));
+        let footer = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                OverlayShape::OutlinedFooterText { bottom, text, .. } => Some((*bottom, text)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(footer.iter().any(|(_, text)| text.contains("锁/解上半")));
+        assert!(footer.iter().all(|(bottom, _)| *bottom < 10.0));
         assert!(
             !rows
                 .iter()
                 .any(|(_, text)| text.contains("记录") || text.contains("撤销"))
         );
         assert!(rows.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 2.0));
+    }
+
+    #[test]
+    fn overlay_footer_stays_at_game_window_bottom() {
+        use super::{MatrixGuideRect, footer_rows};
+        use crate::overlay::OverlayShape;
+        let guide = MatrixGuideRect {
+            left: 10.0,
+            top: 20.0,
+            width: 80.0,
+            height: 60.0,
+        };
+        let rows = footer_rows(guide, ["操作说明", "下一步 / *"], 0xFFFFFFFF);
+        let mut previous_bottom = 100.0;
+        for row in rows {
+            let OverlayShape::OutlinedFooterText { x, bottom, .. } = row else {
+                panic!("按键说明应锚定底部");
+            };
+            assert_eq!(x, 50.0);
+            assert!((20.0..30.0).contains(&bottom));
+            assert!(bottom < previous_bottom);
+            previous_bottom = bottom;
+        }
+    }
+
+    #[test]
+    fn matrix_quadrant_labels_match_client_regions_and_highlight_current() {
+        use super::{MatrixGuideRect, matrix_quad_guide_shapes};
+        use crate::overlay::OverlayShape;
+        let guide = MatrixGuideRect {
+            left: 10.0,
+            top: 10.0,
+            width: 80.0,
+            height: 80.0,
+        };
+        let shapes = matrix_quad_guide_shapes(
+            "将原站位放入右上区域",
+            5,
+            None,
+            Some([0.0; 3]),
+            guide,
+            Some(1),
+        );
+        let labels = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                OverlayShape::OutlinedText {
+                    x, y, text, color, ..
+                } => Some((*x, *y, text.as_str(), *color)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 4);
+        for (index, (x, y, text, color)) in labels.into_iter().enumerate() {
+            assert_eq!(
+                text,
+                ["左上区域", "右上区域", "右下区域", "左下区域"][index]
+            );
+            assert_eq!(x < 50.0, index == 0 || index == 3);
+            assert_eq!(y < 50.0, index < 2);
+            assert_eq!(color == 0xFF5BD6C4, index == 1);
+        }
+        let preview = matrix_quad_guide_shapes("矩阵预览", 5, None, Some([0.0; 3]), guide, None);
+        assert!(!preview.iter().any(|shape| matches!(shape, OverlayShape::OutlinedText { text,.. } if text.ends_with("区域"))));
     }
 
     #[test]

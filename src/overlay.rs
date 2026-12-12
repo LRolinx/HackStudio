@@ -1,7 +1,7 @@
 use crate::model::{Graph, NodeKind, color_to_rgba};
 use gpui::{
-    AnyElement, Bounds, Context, IntoElement, ParentElement, PathBuilder, Pixels, Render, Styled,
-    Window, canvas, div, fill, img, point, px, relative, rgba, size,
+    AnyElement, App, Bounds, Context, IntoElement, ParentElement, PathBuilder, Pixels, Render,
+    Styled, TextAlign, TextRun, Window, canvas, div, fill, img, point, px, relative, rgba, size,
 };
 use std::path::PathBuf;
 use std::sync::{
@@ -76,6 +76,13 @@ pub enum OverlayShape {
         text: String,
         color: u32,
     },
+    OutlinedFooterText {
+        x: f32,
+        bottom: f32,
+        size: f32,
+        text: String,
+        color: u32,
+    },
     Image {
         x: f32,
         y: f32,
@@ -86,33 +93,85 @@ pub enum OverlayShape {
     },
 }
 
-fn outlined_text(text: &str, font_size: f32, color: u32) -> AnyElement {
-    let offset = (font_size / 12.0).clamp(1.0, 2.0);
-    let mut stack = div().relative().text_size(px(font_size));
-    for (x, y) in [
-        (-offset, -offset),
-        (offset, -offset),
-        (-offset, offset),
-        (offset, offset),
-    ] {
-        stack = stack.child(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .text_size(px(font_size))
-                .text_color(rgba(color_to_rgba(0xFF000000)))
-                .child(text.to_owned()),
+fn paint_outlined_text(
+    text: &str,
+    font_size: f32,
+    color: u32,
+    anchor: (f32, f32),
+    centered: bool,
+    bottom: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let line_height = font_size * 1.3;
+    let lines = text.lines().collect::<Vec<_>>();
+    let top = anchor.1
+        - if bottom {
+            line_height * lines.len() as f32
+        } else {
+            0.0
+        };
+    let scale = window.scale_factor().max(1.0);
+    let offset = 1.0 / scale;
+    for (index, text) in lines.iter().enumerate() {
+        let foreground = TextRun {
+            len: text.len(),
+            font: window.text_style().font(),
+            color: overlay_background(color).into(),
+            ..Default::default()
+        };
+        let outline = TextRun {
+            color: overlay_background(0xFF000000).into(),
+            ..foreground.clone()
+        };
+        let line = window.text_system().shape_line(
+            (*text).to_owned().into(),
+            px(font_size),
+            &[foreground],
+            None,
+        );
+        let border = window.text_system().shape_line(
+            (*text).to_owned().into(),
+            px(font_size),
+            &[outline],
+            None,
+        );
+        let x = anchor.0
+            - if centered {
+                f32::from(line.width()) / 2.0
+            } else {
+                0.0
+            };
+        let x = (x * scale).round() / scale;
+        let y = ((top + index as f32 * line_height) * scale).round() / scale;
+        for (dx, dy) in [
+            (-offset, 0.0),
+            (offset, 0.0),
+            (0.0, -offset),
+            (0.0, offset),
+            (-offset, -offset),
+            (offset, -offset),
+            (-offset, offset),
+            (offset, offset),
+        ] {
+            let _ = border.paint(
+                point(px(x + dx), px(y + dy)),
+                px(line_height),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        let _ = line.paint(
+            point(px(x), px(y)),
+            px(line_height),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
         );
     }
-    stack
-        .child(
-            div()
-                .text_size(px(font_size))
-                .text_color(rgba(color_to_rgba(color)))
-                .child(text.to_owned()),
-        )
-        .into_any_element()
 }
 
 /// 解析 `"x1,y1;x2,y2;..."` 形式的百分比坐标（至少 2 个点，最多 [`CURVE_MAX_POINTS`] 个）。
@@ -495,8 +554,7 @@ impl Render for OverlayView {
             Vec::new()
         };
 
-        // 文字与图片用绝对定位的子元素渲染（百分比相对整块叠加层），
-        // 几何图形仍走 canvas 的 paint_overlay。
+        // 普通文字与图片保留布局元素；描边文字和几何图形在同一个 canvas 绘制。
         let mut extras: Vec<AnyElement> = Vec::new();
         for shape in &shapes {
             match shape {
@@ -518,46 +576,6 @@ impl Render for OverlayView {
                             .text_size(px(*font_size))
                             .text_color(rgba(color_to_rgba(*color)))
                             .child(text.clone())
-                            .into_any_element(),
-                    );
-                }
-                OverlayShape::OutlinedText {
-                    x,
-                    y,
-                    size: font_size,
-                    text,
-                    color,
-                } => {
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    extras.push(
-                        div()
-                            .absolute()
-                            .left(relative(*x / 100.0))
-                            .top(relative(*y / 100.0))
-                            .child(outlined_text(text, *font_size, *color))
-                            .into_any_element(),
-                    );
-                }
-                OverlayShape::OutlinedCenteredText {
-                    y,
-                    size: font_size,
-                    text,
-                    color,
-                } => {
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    extras.push(
-                        div()
-                            .absolute()
-                            .left(relative(0.0))
-                            .top(relative(*y / 100.0))
-                            .w_full()
-                            .flex()
-                            .justify_center()
-                            .child(outlined_text(text, *font_size, *color))
                             .into_any_element(),
                     );
                 }
@@ -594,8 +612,8 @@ impl Render for OverlayView {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        paint_overlay(bounds, &paint_shapes, window);
+                    move |bounds, _, window, cx| {
+                        paint_overlay(bounds, &paint_shapes, window, cx);
                     },
                 )
                 .size_full(),
@@ -604,7 +622,12 @@ impl Render for OverlayView {
     }
 }
 
-fn paint_overlay(bounds: Bounds<Pixels>, shapes: &[OverlayShape], window: &mut Window) {
+fn paint_overlay(
+    bounds: Bounds<Pixels>,
+    shapes: &[OverlayShape],
+    window: &mut Window,
+    cx: &mut App,
+) {
     let origin_x = f32::from(bounds.origin.x);
     let origin_y = f32::from(bounds.origin.y);
     let width = f32::from(bounds.size.width).max(1.0);
@@ -693,12 +716,43 @@ fn paint_overlay(bounds: Bounds<Pixels>, shapes: &[OverlayShape], window: &mut W
                 let radius_px = height * (*radius / 100.0).clamp(0.0, 1.0);
                 paint_circle(center.0, center.1, radius_px, *filled, *color, window);
             }
-            // 文字与图片在 OverlayView::render 中用绝对定位元素绘制。
+            // 描边文字在下一轮统一绘制，保证文字始终覆盖几何图形。
             OverlayShape::Text { .. }
             | OverlayShape::OutlinedText { .. }
             | OverlayShape::OutlinedCenteredText { .. }
+            | OverlayShape::OutlinedFooterText { .. }
             | OverlayShape::Image { .. } => {}
         }
+    }
+    for shape in shapes {
+        let (x, y, font_size, text, color, centered, bottom) = match shape {
+            OverlayShape::OutlinedText {
+                x,
+                y,
+                size,
+                text,
+                color,
+            } => (*x, *y, *size, text, *color, false, false),
+            OverlayShape::OutlinedCenteredText {
+                y,
+                size,
+                text,
+                color,
+            } => (50.0, *y, *size, text, *color, true, false),
+            OverlayShape::OutlinedFooterText {
+                x,
+                bottom,
+                size,
+                text,
+                color,
+            } => (*x, 100.0 - *bottom, *size, text, *color, true, true),
+            _ => continue,
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let anchor = overlay_point(x, y, origin_x, origin_y, width, height);
+        paint_outlined_text(text, font_size, color, anchor, centered, bottom, window, cx);
     }
 }
 
@@ -754,6 +808,17 @@ fn paint_rect(left: f32, top: f32, right: f32, bottom: f32, color: u32, window: 
 }
 
 fn paint_polyline(points: &[(f32, f32)], thickness: f32, color: u32, window: &mut Window) {
+    let outline = (color_to_rgba(color) & 0xFF) << 24;
+    paint_polyline_stroke(
+        points,
+        thickness + 2.0 / window.scale_factor().max(1.0),
+        outline,
+        window,
+    );
+    paint_polyline_stroke(points, thickness, color, window);
+}
+
+fn paint_polyline_stroke(points: &[(f32, f32)], thickness: f32, color: u32, window: &mut Window) {
     let Some(first) = points.first() else {
         return;
     };
@@ -802,36 +867,19 @@ fn paint_circle(
         return;
     }
 
-    // 空心圆：用一圈分段梯形近似圆环。
-    let ring_thickness = (radius * 0.12).clamp(1.5, 8.0);
-    let inner_radius = (radius - ring_thickness).max(radius * 0.2);
-    for index in 0..CIRCLE_SEGMENTS {
-        let start = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
-        let end = std::f32::consts::TAU * (index + 1) as f32 / CIRCLE_SEGMENTS as f32;
-        let (sin_start, cos_start) = start.sin_cos();
-        let (sin_end, cos_end) = end.sin_cos();
-        let mut builder = PathBuilder::fill();
-        builder.move_to(point(
-            px(center_x + radius * cos_start),
-            px(center_y + radius * sin_start),
-        ));
-        builder.line_to(point(
-            px(center_x + radius * cos_end),
-            px(center_y + radius * sin_end),
-        ));
-        builder.line_to(point(
-            px(center_x + inner_radius * cos_end),
-            px(center_y + inner_radius * sin_end),
-        ));
-        builder.line_to(point(
-            px(center_x + inner_radius * cos_start),
-            px(center_y + inner_radius * sin_start),
-        ));
-        builder.close();
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, overlay_background(color));
-        }
-    }
+    let ring_thickness = (radius * 0.12).clamp(1.5, 8.0).min(radius);
+    let line_radius = radius - ring_thickness / 2.0;
+    let mut points = (0..=CIRCLE_SEGMENTS)
+        .map(|index| {
+            let angle = std::f32::consts::TAU * index as f32 / CIRCLE_SEGMENTS as f32;
+            (
+                center_x + line_radius * angle.cos(),
+                center_y + line_radius * angle.sin(),
+            )
+        })
+        .collect::<Vec<_>>();
+    points[CIRCLE_SEGMENTS] = points[0];
+    paint_polyline(&points, ring_thickness, color, window);
 }
 
 #[cfg(windows)]
