@@ -3630,56 +3630,10 @@ impl Editor {
             NodeKind::TargetFinder {
                 address,
                 offsets,
-                mode,
                 radius,
+                ..
             } => {
-                let mode_id = node.id;
                 detail = detail
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(5.0 * zoom))
-                            .child(
-                                button(
-                                    format!("target-mode-radius-{}", node.id),
-                                    if *mode == TargetFinderMode::Radius {
-                                        "自身范围 ✓"
-                                    } else {
-                                        "自身范围"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.set_target_finder_mode(
-                                            mode_id,
-                                            TargetFinderMode::Radius,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            )
-                            .child(
-                                button(
-                                    format!("target-mode-trail-{}", node.id),
-                                    if *mode == TargetFinderMode::Trail {
-                                        "轨迹围圈 ✓"
-                                    } else {
-                                        "轨迹围圈"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.set_target_finder_mode(
-                                            mode_id,
-                                            TargetFinderMode::Trail,
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            ),
-                    )
                     .child(self.address_field_row(
                         node.id,
                         NodeField::TargetAddress,
@@ -3692,20 +3646,17 @@ impl Editor {
                         "偏移",
                         offsets,
                         cx,
-                    ));
-                if *mode == TargetFinderMode::Radius {
-                    detail = detail.child(self.slider_field_row(
+                    ))
+                    .child(self.slider_field_row(
                         node,
                         NodeField::TargetRadius,
-                        "范围",
+                        "初筛 ±",
                         *radius,
                         0.5,
-                        500.0,
+                        10_000.0,
                         &format!("{radius:.1}"),
                         cx,
-                    ));
-                }
-                detail = detail
+                    ))
                     .child(self.target_finder_controls(node, cx))
                     .child(self.target_finder_result_view(node, active));
             }
@@ -5086,26 +5037,6 @@ impl Editor {
             .into_any_element()
     }
 
-    fn set_target_finder_mode(&mut self, id: u64, mode: TargetFinderMode, cx: &mut Context<Self>) {
-        let Some(node) = self.graph.node_mut(id) else {
-            return;
-        };
-        let NodeKind::TargetFinder {
-            mode: current_mode, ..
-        } = &mut node.kind
-        else {
-            return;
-        };
-        *current_mode = mode;
-        self.status = match mode {
-            TargetFinderMode::Radius => "目标坐标查找模式：自身范围",
-            TargetFinderMode::Trail => "目标坐标查找模式：轨迹围圈",
-        }
-        .to_owned();
-        self.sync_runtime_graph();
-        cx.notify();
-    }
-
     fn target_finder_controls(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
         let node_id = node.id;
         let mut controls = div().flex().flex_col().gap(px(5.0)).child(
@@ -5158,19 +5089,12 @@ impl Editor {
             );
         }
         controls
-            .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
-                match self.graph.node(node.id).map(|node| &node.kind) {
-                    Some(NodeKind::TargetFinder {
-                        mode: TargetFinderMode::Radius,
-                        ..
-                    }) => "全量浮点扫描后，搜索自身范围内的连续 XYZ",
-                    Some(NodeKind::TargetFinder {
-                        mode: TargetFinderMode::Trail,
-                        ..
-                    }) => "全量扫描后：+记录，-删除上一点，同时-/+搜索圈内坐标",
-                    _ => "",
-                },
-            ))
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(rgb(COLOR_MUTED))
+                    .child("轨迹围圈：+记录，-删除，同时-/+搜索"),
+            )
             .into_any_element()
     }
 
@@ -5683,8 +5607,9 @@ impl Editor {
     fn poll_target_preview_keys(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
-            let mut plus_down = false;
-            let mut minus_down = false;
+            let mut plus_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
+            let mut minus_down =
+                unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
             loop {
                 executor.timer(std::time::Duration::from_millis(40)).await;
                 let keep_polling = this
@@ -5700,10 +5625,10 @@ impl Editor {
                         let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
                         let minus =
                             unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                        if plus && !plus_down {
+                        if plus && !minus && !plus_down {
                             this.select_target_preview(true, cx);
                         }
-                        if minus && !minus_down {
+                        if minus && !plus && !minus_down {
                             this.select_target_preview(false, cx);
                         }
                         plus_down = plus;
@@ -5758,8 +5683,8 @@ impl Editor {
             cx.notify();
             return;
         }
-        let Some((mode, radius)) = self.graph.node(node_id).and_then(|node| match node.kind {
-            NodeKind::TargetFinder { mode, radius, .. } => Some((mode, radius)),
+        let Some(radius) = self.graph.node(node_id).and_then(|node| match node.kind {
+            NodeKind::TargetFinder { radius, .. } => Some(radius),
             _ => None,
         }) else {
             self.status = "找目标坐标节点不存在".to_owned();
@@ -5836,15 +5761,19 @@ impl Editor {
             let speech_cancel = Arc::clone(&worker_cancel);
             std::thread::spawn(move || {
                 if !speech_cancel.load(Ordering::Acquire) {
-                    voice::announce_blocking("开始找目标坐标，正在扫描全部单浮点地址，请稍候");
+                    voice::announce_blocking(
+                        "正在按自身坐标范围查找，完成后请沿目标周围记录轨迹点",
+                    );
                 }
             });
-            let mut scan = match crate::hack::UnknownFloatScan::scan(
-                pid,
-                Arc::clone(&worker_cancel),
+            let scan = match crate::target_scan::TargetCoordinateScan::scan(
+                handle.0,
+                initial_position,
+                radius,
+                &worker_cancel,
                 |count| {
                     overlay.set_shapes(target_world_shapes(
-                        &format!("全部单浮点扫描中：{count}"),
+                        &format!("自身 XYZ ±{radius:.1} 初筛中 · {count} 个候选地址"),
                         Some(initial_position),
                         &[],
                         None,
@@ -5866,99 +5795,58 @@ impl Editor {
             if worker_cancel.load(Ordering::Acquire) {
                 return;
             }
-            let scanned_float_count = scan.candidate_count();
-
-            let (points, region, status) = match mode {
-                TargetFinderMode::Radius => {
-                    let region = crate::hack::TargetCoordinateRegion::Radius {
-                        center: [initial_position[0], initial_position[1]],
-                        radius,
-                    };
-                    (
-                        vec![initial_position],
-                        region,
-                        "正在搜索自身范围内的目标坐标",
-                    )
+            let candidate_count = scan.candidate_count();
+            let mut points = Vec::<[f32; 3]>::new();
+            let record_status =
+                format!("初筛 {candidate_count} 个候选 · +记录 · -删除上一点 · 同时-/+搜索");
+            let mut plus_was_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
+            let mut minus_was_down =
+                unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+            let player = loop {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return;
                 }
-                TargetFinderMode::Trail => {
-                    let mut points = Vec::<[f32; 3]>::new();
-                    let record_status = format!(
-                        "扫描完成 · {scanned_float_count} 个浮点地址 · +记录 · -删除上一点 · 同时-/+搜索"
-                    );
-                    let mut plus_was_down =
-                        unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                    let mut minus_was_down =
-                        unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                    loop {
-                        if worker_cancel.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let player =
-                            read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
-                                .ok()
-                                .and_then(|values| <[f32; 3]>::try_from(values).ok());
-                        let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                        let minus =
-                            unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                        if plus && minus {
-                            if points.len() >= 3 {
-                                let polygon =
-                                    points.iter().map(|point| [point[0], point[1]]).collect();
-                                break (
-                                    points,
-                                    crate::hack::TargetCoordinateRegion::Polygon {
-                                        points: polygon,
-                                    },
-                                    "正在按轨迹围圈搜索目标坐标",
-                                );
-                            }
-                            overlay.set_shapes(target_world_shapes(
-                                "至少记录 3 个点后才能搜索",
-                                player,
-                                &points,
-                                None,
-                                pid,
-                                handle.0,
-                                matrix_spec.0,
-                                &matrix_spec.1,
-                            ));
-                        } else {
-                            if plus
-                                && !plus_was_down
-                                && let Some(player) = player
-                                && points.len() < 128
-                            {
-                                points.push(player);
-                            }
-                            if minus && !minus_was_down {
-                                points.pop();
-                            }
-                            overlay.set_shapes(target_world_shapes(
-                                &record_status,
-                                player,
-                                &points,
-                                None,
-                                pid,
-                                handle.0,
-                                matrix_spec.0,
-                                &matrix_spec.1,
-                            ));
-                        }
-                        plus_was_down = plus;
-                        minus_was_down = minus;
-                        std::thread::sleep(std::time::Duration::from_millis(45));
+                let player = read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
+                    .ok()
+                    .and_then(|values| <[f32; 3]>::try_from(values).ok())
+                    .filter(|position| position.iter().all(|value| value.is_finite()));
+                let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
+                let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+                let mut status = record_status.clone();
+                if plus && minus {
+                    match crate::target_scan::validate_trail(&points) {
+                        Ok(()) => break player,
+                        Err(error) => status = error,
+                    }
+                } else {
+                    if plus
+                        && !plus_was_down
+                        && let Some(player) = player
+                    {
+                        points.push(player);
+                    }
+                    if minus && !minus_was_down {
+                        points.pop();
                     }
                 }
+                overlay.set_shapes(target_world_shapes(
+                    &status,
+                    player,
+                    &points,
+                    None,
+                    pid,
+                    handle.0,
+                    matrix_spec.0,
+                    &matrix_spec.1,
+                ));
+                plus_was_down = plus;
+                minus_was_down = minus;
+                std::thread::sleep(std::time::Duration::from_millis(45));
             };
 
-            let status = if matches!(mode, TargetFinderMode::Radius) {
-                format!("扫描完成 · {scanned_float_count} 个浮点地址 · {status}")
-            } else {
-                status.to_owned()
-            };
             overlay.set_shapes(target_world_shapes(
-                &status,
-                Some(initial_position),
+                "正在按轨迹围圈筛选候选地址",
+                player,
                 &points,
                 None,
                 pid,
@@ -5966,7 +5854,7 @@ impl Editor {
                 matrix_spec.0,
                 &matrix_spec.1,
             ));
-            let candidates = match scan.search_target_coordinates(&region) {
+            let candidates = match scan.search_polygon(handle.0, &points, &worker_cancel) {
                 Ok(candidates) => candidates,
                 Err(error) => {
                     if !worker_cancel.load(Ordering::Acquire) {
@@ -5993,7 +5881,7 @@ impl Editor {
             preview_ready: false,
             cancel,
         });
-        self.status = "目标坐标查找已启动：正在执行全量单浮点扫描".to_owned();
+        self.status = "目标坐标查找已启动：正在按自身坐标范围初筛".to_owned();
         self.poll_target_lookup(cx);
         cx.notify();
     }
@@ -7778,8 +7666,8 @@ impl Editor {
                 NodeKind::TargetFinder {
                     address: 0,
                     offsets: String::new(),
-                    mode: TargetFinderMode::Radius,
-                    radius: 20.0,
+                    mode: TargetFinderMode::Trail,
+                    radius: 500.0,
                 },
             ),
             (

@@ -14,6 +14,7 @@ mod model;
 mod overlay;
 mod runtime;
 mod shell;
+mod target_scan;
 mod ui_dialog;
 mod voice;
 

@@ -220,7 +220,7 @@ const MATRIX_OUT: Port = Port {
 #[serde(rename_all = "snake_case")]
 pub enum TargetFinderMode {
     #[default]
-    Radius,
+    #[serde(alias = "radius")]
     Trail,
 }
 
@@ -706,7 +706,6 @@ impl NodeKind {
             } => Some(format!(
                 "0x{address:X} ; {offsets} ; {} ; {radius:.1}",
                 match mode {
-                    TargetFinderMode::Radius => "radius",
                     TargetFinderMode::Trail => "trail",
                 }
             )),
@@ -811,7 +810,7 @@ impl NodeKind {
             Self::ReadMemory { .. } => "地址 ; 偏移链 ; 字节数 ; 类型",
             Self::WorldToScreen { .. } => "方框像素宽, 方框像素高",
             Self::MatrixFinder { .. } => "可编辑的矩阵地址、偏移链和读取结果",
-            Self::TargetFinder { .. } => "自身范围或轨迹围圈搜索目标 XYZ",
+            Self::TargetFinder { .. } => "自身坐标范围初筛后，以轨迹围圈筛选目标 XYZ",
             Self::WriteMemory { .. } => "地址 ; 偏移链 ; 类型 ; 写入值",
             Self::BoxOverlay { .. } => "X, Y, 宽, 高, 颜色（百分比）",
             Self::Crosshair { .. } => "尺寸, 颜色",
@@ -868,7 +867,6 @@ impl NodeKind {
             } => format!(
                 "{} · {radius:.1} · 0x{address:X} [{offsets}]",
                 match mode {
-                    TargetFinderMode::Radius => "自身范围",
                     TargetFinderMode::Trail => "轨迹围圈",
                 }
             ),
@@ -1052,12 +1050,12 @@ impl NodeKind {
                 let Ok(next_radius) = parts[3].parse::<f32>() else {
                     return false;
                 };
+                if !next_radius.is_finite() {
+                    return false;
+                }
                 *address = next_address;
                 *offsets = parts[1].to_owned();
-                *mode = match parts[2] {
-                    "trail" => TargetFinderMode::Trail,
-                    _ => TargetFinderMode::Radius,
-                };
+                *mode = TargetFinderMode::Trail;
                 *radius = next_radius.clamp(0.5, 10_000.0);
                 true
             }
@@ -1667,6 +1665,27 @@ pub fn port_color(kind: PortKind) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_radius_target_finder_loads_as_trail() {
+        let mut target: super::NodeKind = serde_json::from_str(
+            r#"{"type":"target_finder","address":0,"offsets":"","mode":"radius","radius":20}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            target,
+            super::NodeKind::TargetFinder {
+                mode: super::TargetFinderMode::Trail,
+                radius: 20.0,
+                ..
+            }
+        ));
+        assert!(target.apply_property("0x1234 ; ; radius ; 50"));
+        assert!(target.property_text().unwrap().contains("trail ; 50.0"));
+        assert!(!target.apply_property("0x1234 ; ; trail ; NaN"));
+        let json = serde_json::to_value(target).unwrap();
+        assert_eq!(json["mode"], "trail");
+    }
+
     use super::*;
 
     #[test]
