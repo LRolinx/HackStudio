@@ -14,7 +14,6 @@ use windows::Win32::{
 
 const CHUNK_BYTES: usize = 1024 * 1024;
 const PAGE_BYTES: usize = 4096;
-const MAX_CANDIDATES: usize = 8 * 1024 * 1024;
 const CANCELLED: &str = "目标坐标查找已停止";
 
 // Only matching XYZ start addresses survive the initial pass; no float snapshot.
@@ -141,9 +140,6 @@ impl TargetCoordinateScan {
                     if xyz.iter().zip(center).all(|(value, origin)| {
                         value.is_finite() && (*value - origin).abs() <= range
                     }) {
-                        if scan.addresses.len() >= MAX_CANDIDATES {
-                            return Err("范围内候选过多，请缩小初筛范围后重试".to_owned());
-                        }
                         scan.addresses
                             .try_reserve(1)
                             .map_err(|error| format!("保存目标候选地址失败：{error}"))?;
@@ -352,6 +348,37 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].distance <= pair[1].distance)
         );
+    }
+
+    #[test]
+    fn more_than_eight_million_candidates_can_continue_to_trail_search() {
+        let count = 8 * 1024 * 1024 + 1;
+        let memory = TestMemory::new(count * 12);
+        let center = [456_123.25, -567_234.5, 678_345.75];
+        for index in 0..count {
+            memory.put(index * 12, center);
+        }
+        let handle = unsafe { GetCurrentProcess() };
+        let cancel = AtomicBool::new(false);
+        let scan = TargetCoordinateScan::scan(handle, center, 0.5, &cancel, |_| {}).unwrap();
+        assert!(scan.candidate_count() >= count);
+        let last_address = memory.base as usize + (count - 1) * 12;
+        assert!(scan.addresses.binary_search(&last_address).is_ok());
+
+        // Move one of the saved candidates into a new enclosure before filtering.
+        let moved = [center[0] + 100.0, center[1] + 100.0, center[2]];
+        memory.put((count - 1) * 12, moved);
+        let trail = [
+            [moved[0] - 1.0, moved[1] - 1.0, moved[2]],
+            [moved[0] + 1.0, moved[1] - 1.0, moved[2]],
+            [moved[0] + 1.0, moved[1] + 1.0, moved[2]],
+            [moved[0] - 1.0, moved[1] + 1.0, moved[2]],
+        ];
+        let found = scan.search_polygon(handle, &trail, &cancel).unwrap();
+        assert!(found.iter().any(|candidate| {
+            candidate.address == last_address && candidate.coordinate == moved
+        }));
+        assert!(!found.iter().any(|candidate| candidate.coordinate == center));
     }
 
     #[test]

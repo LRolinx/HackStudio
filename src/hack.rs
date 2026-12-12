@@ -1072,7 +1072,6 @@ impl UnknownFloatScan {
         &mut self,
         region: &TargetCoordinateRegion,
     ) -> Result<Vec<TargetCoordinateCandidate>, String> {
-        const TARGET_CANDIDATE_LIMIT: usize = 20_000;
         if self.is_cancelled() {
             return Err(MATRIX_LOOKUP_CANCELLED.to_owned());
         }
@@ -1127,9 +1126,6 @@ impl UnknownFloatScan {
         let mut candidates = Vec::new();
         let mut buffer = vec![0u8; UNKNOWN_FLOAT_SCAN_CHUNK + 8];
         for region_data in &self.regions {
-            if candidates.len() >= TARGET_CANDIDATE_LIMIT {
-                break;
-            }
             visit_float_windows(
                 self.handle,
                 region_data.base,
@@ -1138,9 +1134,6 @@ impl UnknownFloatScan {
                 &mut buffer,
                 &self.cancel,
                 |address, bytes| {
-                    if candidates.len() >= TARGET_CANDIDATE_LIMIT {
-                        return;
-                    }
                     let float_index = (address - region_data.base) / 4;
                     if region_data
                         .active
@@ -2516,6 +2509,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn target_coordinate_results_are_not_truncated_at_twenty_thousand() {
+        let count = 20_001;
+        let values = [1234.0f32.to_bits(), 5678.0f32.to_bits(), 90.0f32.to_bits()].repeat(count);
+        let mut scan = scan_fixture(&values);
+        let found = scan
+            .search_target_coordinates(&TargetCoordinateRegion::Radius {
+                center: [1234.0, 5678.0],
+                radius: 0.1,
+            })
+            .unwrap();
+        assert_eq!(found.len(), count);
+        assert_eq!(
+            found.last().unwrap().address,
+            values.as_ptr() as usize + (count - 1) * 12
+        );
     }
 
     #[test]
