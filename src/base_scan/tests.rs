@@ -84,7 +84,32 @@ fn paths_survive_process_restart_and_drop_transient_matches() {
             assert_eq!(preview(pid, &stable).unwrap(), target);
             assert!(preview(pid, &temporary).is_err());
         }
-        let found = run(pid, &settings, stage == "second", &Progress::default()).unwrap();
+        let found = if stage == "first" {
+            run(pid, &settings, &Progress::default()).unwrap()
+        } else {
+            use super::rescan::{Criterion, DataType, Filter, rescan};
+            let mut filter = Filter {
+                criterion: Criterion::Address(target),
+                kind: DataType::Int,
+                root_range: None,
+                prefix: vec![],
+                suffix: vec![],
+            };
+            let apply = |f: &Filter| rescan(pid, &settings.paths, f, &Progress::default()).unwrap();
+            let found = apply(&filter);
+            filter.criterion = Criterion::Unreadable;
+            assert!(apply(&filter).contains(&temporary));
+            filter.criterion = Criterion::Readable;
+            assert!(!apply(&filter).contains(&temporary));
+            filter.criterion = Criterion::Value(DataType::Int.parse("42").unwrap());
+            filter.prefix = vec![WORD];
+            filter.suffix = vec![WORD];
+            filter.root_range = Some((root, root));
+            assert_eq!(apply(&filter), vec![stable.clone()]);
+            filter.suffix = vec![WORD + 1];
+            assert!(apply(&filter).is_empty());
+            found
+        };
         assert!(found.contains(&stable));
         assert_eq!(found.contains(&temporary), stage == "first");
         settings.paths = found.into();
@@ -103,14 +128,11 @@ fn static_target_needs_no_dereference_and_cancellation_stops_scan() {
         ..Default::default()
     };
     let progress = Progress::default();
-    let found = run(pid, &settings, false, &progress).unwrap();
+    let found = run(pid, &settings, &progress).unwrap();
     assert_eq!(found.len(), 1);
     assert!(found[0].offsets.is_empty());
     assert_eq!(preview(pid, &found[0]).unwrap(), address);
     assert_eq!(progress.scanned.load(Ordering::Relaxed), 0);
     progress.cancel.store(true, Ordering::Relaxed);
-    assert_eq!(
-        run(pid, &settings, false, &progress).unwrap_err(),
-        CANCELLED
-    );
+    assert_eq!(run(pid, &settings, &progress).unwrap_err(), CANCELLED);
 }

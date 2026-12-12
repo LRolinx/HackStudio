@@ -1,3 +1,4 @@
+pub mod rescan;
 use crate::hack::{self, ModuleInfo};
 use crate::model::{BaseFinderSettings, BasePath};
 #[cfg(test)]
@@ -276,7 +277,6 @@ fn scan(
 pub fn run(
     pid: u32,
     settings: &BaseFinderSettings,
-    refine: bool,
     progress: &Progress,
 ) -> Result<Vec<BasePath>, String> {
     progress.check()?;
@@ -295,19 +295,12 @@ pub fn run(
     if modules.is_empty() {
         return Err("无法获取进程模块列表".into());
     }
-    let mut paths = if refine {
-        settings.paths.as_ref().clone()
-    } else {
-        scan(handle.0, &modules, target, settings, progress)?
-    };
+    let mut paths = scan(handle.0, &modules, target, settings, progress)?;
     // A live process can move during a pass. Re-read each chain from the module.
     let mut checked = 0;
     for i in 0..paths.len() {
         progress.check()?;
         let path = &paths[i];
-        if refine {
-            progress.scanned.fetch_add(1, Ordering::Relaxed);
-        }
         if let Some(module) = modules
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(&path.module))
@@ -320,12 +313,7 @@ pub fn run(
     }
     paths.truncate(checked);
     if paths.is_empty() {
-        return Err(if refine {
-            "没有匹配新地址的路径，已保留原候选"
-        } else {
-            "未找到路径，可增大层数或偏移"
-        }
-        .into());
+        return Err("未找到路径，可增大层数或偏移".into());
     }
     Ok(paths)
 }

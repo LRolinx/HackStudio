@@ -682,7 +682,11 @@ impl Drop for UnknownFloatScan {
     }
 }
 
-fn read_process_bytes(handle: HANDLE, address: usize, size: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_process_bytes(
+    handle: HANDLE,
+    address: usize,
+    size: usize,
+) -> Result<Vec<u8>, String> {
     if size == 0 {
         return Err("读取长度不能为 0".to_string());
     }

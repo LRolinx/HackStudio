@@ -725,7 +725,7 @@ pub const NODE_SCHEMA_PROMPT: &str = "\
 - process：查找进程 {\"name\":\"进程名.exe\"}。输入 flow，输出 next、process。\n\
 - game_window：获取游戏窗口，无 props。输入 flow、process；输出 next、window。window 包含客户端位置、宽高和桌面尺寸。\n\
 - handle_dispatch：句柄分发 {\"outputs\":4}，输出数量可在界面添加或减少。输入 process；输出 process、process_2、process_3…，都透传同一个句柄。\n\
-- base_finder：找基址 {\"address\":\"0x0\",\"max_depth\":3,\"max_offset\":\"0x400\"}。输入 flow、process，输出 next、base。先手动查找并核对采用，切换对局后可用新地址复筛。base 可接坐标或矩阵查找节点的 base，替代原绝对地址和偏移，或接 read_memory 的 base（地址 0，偏移留空）。\n\
+- base_finder：找基址 {\"address\":\"0x0\",\"max_depth\":3,\"max_offset\":\"0x400\"}。输入 flow、process，输出 next、base。查找完成后在指针列表选择并采用路径。重新扫描列表只过滤已有路径，可按地址、数值、可访问性、基址范围和首尾偏移复筛，支持延时、重复及撤销。base 可接坐标或矩阵查找节点的 base，替代原绝对地址和偏移，或接 read_memory 的 base（地址 0，偏移留空）。\n\
 - module：获取模块基址 {\"module\":\"模块名.dll\"}。输入 flow、process，输出 next、base。\n\
 - read_memory：读取内存链 {\"address\":\"0x70A478\",\"offsets\":\"0x164, 0x220\",\"size\":12,\"value_type\":\"f32\"}。\
 输入 flow、base，输出 next、value。value_type 可用 u8/u16/u32/u64/f32/f64/bytes。\n\

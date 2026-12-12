@@ -10,6 +10,7 @@ use crate::runtime::{RuntimeHandle, stop as stop_runtime};
 use crate::shell::SIDEBAR_WIDTH;
 use crate::voice;
 mod base_finder;
+mod pointer_list;
 mod self_finder;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -1575,6 +1576,7 @@ pub struct Editor {
     target_calibration: Option<TargetCalibrationState>,
     self_calibration: Option<SelfCalibrationState>,
     base_job: Option<base_finder::BaseJob>,
+    pointer_list: Option<pointer_list::PointerList>,
     finder_hotkey_watch: bool,
     process_picker_open: bool,
     process_picker_node: Option<u64>,
@@ -1716,6 +1718,7 @@ impl Editor {
             target_calibration: None,
             self_calibration: None,
             base_job: None,
+            pointer_list: None,
             finder_hotkey_watch: false,
             process_picker_open: false,
             process_picker_node: None,
@@ -3007,6 +3010,13 @@ impl Editor {
     ) {
         let key = event.keystroke.key.to_ascii_lowercase();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if self.pointer_list.is_some() {
+            if key == "escape" {
+                self.close_pointer_layer(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.ai_settings_open {
             if key == "escape" {
                 self.ai_settings_open = false;
@@ -6294,6 +6304,7 @@ impl Editor {
     }
 
     fn stop_finder_sessions(&mut self, cx: &mut Context<Self>) {
+        self.pointer_list = None;
         self.base_job = None;
         if self.self_calibration.is_some() {
             self.stop_self_finder(cx);
@@ -10893,14 +10904,21 @@ impl Render for Editor {
             .when(self.process_picker_open, |root| {
                 root.child(self.render_process_picker(cx))
             })
+            .when(self.pointer_list.is_some(), |root| {
+                root.child(self.render_pointer_list(width, height + HEADER_HEIGHT, cx))
+            })
             .capture_action::<Up>(cx.listener(|this, _: &Up, _, cx| {
-                if this.palette_open {
+                if this.move_pointer_row(-1, cx) {
+                    cx.stop_propagation();
+                } else if this.palette_open {
                     this.menu_move(-1, cx);
                     cx.stop_propagation();
                 }
             }))
             .capture_action::<Down>(cx.listener(|this, _: &Down, _, cx| {
-                if this.palette_open {
+                if this.move_pointer_row(1, cx) {
+                    cx.stop_propagation();
+                } else if this.palette_open {
                     this.menu_move(1, cx);
                     cx.stop_propagation();
                 }
@@ -10912,7 +10930,10 @@ impl Render for Editor {
                 }
             }))
             .capture_action::<Escape>(cx.listener(|this, _: &Escape, window, cx| {
-                if this.process_picker_open {
+                if this.pointer_list.is_some() {
+                    this.close_pointer_layer(window, cx);
+                    cx.stop_propagation();
+                } else if this.process_picker_open {
                     this.close_process_picker(window, cx);
                     cx.stop_propagation();
                 } else if this.palette_open {

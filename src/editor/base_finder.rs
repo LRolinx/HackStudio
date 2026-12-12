@@ -5,7 +5,6 @@ use crate::model::{BaseFinderSettings, BasePath};
 pub(super) struct BaseJob {
     node: u64,
     progress: Arc<Progress>,
-    refine: bool,
 }
 
 impl Drop for BaseJob {
@@ -18,30 +17,37 @@ impl Drop for BaseJob {
 enum Action {
     Import(u64),
     Scan,
-    Refine,
+    List,
     Stop,
-    Previous,
-    Next,
     Apply,
 }
 
-fn replace_paths(
+pub(super) fn replace_paths(
     settings: &mut BaseFinderSettings,
     process: String,
-    paths: Vec<BasePath>,
+    paths: impl Into<Arc<Vec<BasePath>>>,
     refine: bool,
 ) {
-    let kept = if refine {
+    let paths = paths.into();
+    if Arc::ptr_eq(&settings.paths, &paths) {
+        return;
+    }
+    let retained_index = |i: usize| {
         settings
-            .applied
-            .and_then(|i| settings.paths.get(i))
+            .paths
+            .get(i)
             .and_then(|path| paths.iter().position(|p| p == path))
-    } else {
-        None
     };
-    settings.applied = kept;
-    settings.cursor = kept.unwrap_or(0);
-    settings.paths = Arc::new(paths);
+    if refine {
+        settings.applied = settings.applied.and_then(retained_index);
+        settings.cursor = retained_index(settings.cursor)
+            .or(settings.applied)
+            .unwrap_or(0);
+    } else {
+        settings.applied = None;
+        settings.cursor = 0;
+    }
+    settings.paths = paths;
     settings.process = process;
 }
 
@@ -108,16 +114,12 @@ impl Editor {
             |text: String, color| div().text_size(px(10.0)).text_color(rgb(color)).child(text);
         if let Some(job) = self.base_job.as_ref().filter(|job| job.node == id) {
             let count = job.progress.scanned.load(Ordering::Relaxed);
-            let message = if job.refine {
-                format!("正在复筛 · {count} / {}", settings.paths.len())
-            } else {
-                format!(
-                    "第 {} 层 · {} MiB · {} 条路径",
-                    job.progress.level.load(Ordering::Relaxed),
-                    count / (1024 * 1024),
-                    job.progress.matches.load(Ordering::Relaxed)
-                )
-            };
+            let message = format!(
+                "第 {} 层 · {} MiB · {} 条路径",
+                job.progress.level.load(Ordering::Relaxed),
+                count / (1024 * 1024),
+                job.progress.matches.load(Ordering::Relaxed)
+            );
             return view
                 .child(info(message, COLOR_ACCENT))
                 .child(self.base_button(id, "stop", "停止查找", Action::Stop, cx))
@@ -161,8 +163,7 @@ impl Editor {
             cx,
         ));
         if !settings.paths.is_empty() {
-            actions =
-                actions.child(self.base_button(id, "refine", "按新地址复筛", Action::Refine, cx));
+            actions = actions.child(self.base_button(id, "list", "指针列表", Action::List, cx));
         }
         view = view.child(actions);
         let Some(path) = settings.paths.get(settings.cursor) else {
@@ -206,15 +207,6 @@ impl Editor {
                 },
                 COLOR_ACCENT,
             ));
-        if settings.paths.len() > 1 {
-            view = view.child(
-                div()
-                    .flex()
-                    .gap(px(5.0))
-                    .child(self.base_button(id, "prev", "上一条", Action::Previous, cx))
-                    .child(self.base_button(id, "next", "下一条", Action::Next, cx)),
-            );
-        }
         let live = self
             .runtime
             .as_ref()
@@ -223,7 +215,7 @@ impl Editor {
             .map(usize::from_le_bytes);
         if let Some(address) = live {
             view = view.child(info(format!("运行地址 0x{address:X}"), COLOR_RUNNING));
-        } else if self.selected == Some(id) {
+        } else if self.selected == Some(id) && self.pointer_list.is_none() {
             let resolved = self
                 .graph
                 .process_name(id)
@@ -258,19 +250,9 @@ impl Editor {
                 settings.address = address;
                 format!("已取回地址 0x{address:X}")
             }
-            Action::Previous | Action::Next => {
-                let n = settings.paths.len();
-                if n == 0 {
-                    return Err("没有候选路径".into());
-                }
-                settings.cursor = (settings.cursor % n
-                    + if matches!(action, Action::Next) {
-                        1
-                    } else {
-                        n - 1
-                    })
-                    % n;
-                format!("查看第 {} 条路径", settings.cursor + 1)
+            Action::List => {
+                self.open_pointer_list(id, cx);
+                return Ok("已打开指针列表".into());
             }
             Action::Apply => {
                 let path = settings.paths.get(settings.cursor).ok_or("没有候选路径")?;
@@ -281,7 +263,7 @@ impl Editor {
                 settings.applied = Some(settings.cursor);
                 format!("已采用第 {} 条路径 · 0x{resolved:X}", settings.cursor + 1)
             }
-            Action::Scan | Action::Refine => {
+            Action::Scan => {
                 if self.base_job.is_some() {
                     return Err("已有基址查找正在进行".into());
                 }
@@ -294,20 +276,11 @@ impl Editor {
                 if settings.address == 0 {
                     return Err("请填写本局地址".into());
                 }
-                let refine = matches!(action, Action::Refine);
-                if refine && !settings.process.eq_ignore_ascii_case(&process) {
-                    return Err("进程名称已变，请重新查找".into());
-                }
                 let pid = crate::hack::find_pid_by_name(&process)
                     .ok_or_else(|| format!("未找到进程 {process}"))?;
                 let snapshot = settings.clone();
-                self.start_base_scan(id, pid, process, snapshot, refine, cx);
-                return Ok(if refine {
-                    "正在复筛基址路径"
-                } else {
-                    "正在查找基址"
-                }
-                .into());
+                self.start_base_scan(id, pid, process, snapshot, cx);
+                return Ok("正在查找基址".into());
             }
             Action::Stop => unreachable!(),
         };
@@ -321,20 +294,18 @@ impl Editor {
         pid: u32,
         name: String,
         snapshot: BaseFinderSettings,
-        refine: bool,
         cx: &mut Context<Self>,
     ) {
         let progress = Arc::new(Progress::default());
         self.base_job = Some(BaseJob {
             node: id,
             progress: progress.clone(),
-            refine,
         });
         let worker = progress.clone();
         let request = snapshot.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(base_scan::run(pid, &request, refine, &worker));
+            let _ = tx.send(base_scan::run(pid, &request, &worker));
         });
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -369,8 +340,9 @@ impl Editor {
                                 if let Some(NodeKind::BaseFinder { settings }) =
                                     this.graph.node_mut(id).map(|n| &mut n.kind)
                                 {
-                                    replace_paths(settings, name.clone(), paths, refine);
+                                    replace_paths(settings, name.clone(), paths, false);
                                 }
+                                this.open_pointer_list(id, cx);
                                 this.status = format!("基址查找完成 · {count} 条路径");
                                 this.sync_runtime_graph();
                                 voice::key_feedback();
