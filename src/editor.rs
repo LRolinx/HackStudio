@@ -409,6 +409,14 @@ fn wait_for_fresh_key_press(virtual_key: i32, cancel: &AtomicBool) -> bool {
     }
 }
 
+fn target_finder_add_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_ADD as i32) | GetAsyncKeyState(0xBB) }) as u16 & 0x8000 != 0
+}
+
+fn target_finder_subtract_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) | GetAsyncKeyState(0xBD) }) as u16 & 0x8000 != 0
+}
+
 fn read_chain_f32_values(
     handle: windows::Win32::Foundation::HANDLE,
     address: usize,
@@ -553,6 +561,16 @@ fn target_world_shapes(
             y2: pair[1].1.1,
             thickness: 1.5,
             color: 0xCCF6A65D,
+        });
+    }
+    if candidate.is_none()
+        && let Some((index, [x, y, z])) = points.iter().enumerate().next_back()
+    {
+        shapes.push(OverlayShape::OutlinedCenteredText {
+            y: 8.7,
+            size: 13.0,
+            text: format!("最近轨迹点 #{} · X {x:.2}  Y {y:.2}  Z {z:.2}", index + 1),
+            color: 0xFFF6A65D,
         });
     }
     if projected.len() >= 3 {
@@ -5093,7 +5111,7 @@ impl Editor {
                 div()
                     .text_size(px(9.0))
                     .text_color(rgb(COLOR_MUTED))
-                    .child("轨迹围圈：+记录，-删除，同时-/+搜索"),
+                    .child("+记录 · -删除 · 同时按下开始围圈搜索"),
             )
             .into_any_element()
     }
@@ -5607,11 +5625,10 @@ impl Editor {
     fn poll_target_preview_keys(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
-            let mut plus_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-            let mut minus_down =
-                unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+            let mut plus_down = target_finder_add_down();
+            let mut minus_down = target_finder_subtract_down();
             loop {
-                executor.timer(std::time::Duration::from_millis(40)).await;
+                executor.timer(std::time::Duration::from_millis(16)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
                         let previewing = this
@@ -5622,9 +5639,8 @@ impl Editor {
                             return false;
                         }
                         this.update_target_preview(cx);
-                        let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                        let minus =
-                            unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+                        let plus = target_finder_add_down();
+                        let minus = target_finder_subtract_down();
                         if plus && !minus && !plus_down {
                             this.select_target_preview(true, cx);
                         }
@@ -5746,6 +5762,15 @@ impl Editor {
             self.stop_target_finder(cx);
         }
 
+        self.overlay
+            .set_shapes(vec![OverlayShape::OutlinedCenteredText {
+                y: 2.0,
+                size: 16.0,
+                text: "正在准备自身坐标范围初筛".to_owned(),
+                color: 0xFFF6A65D,
+            }]);
+        self.overlay.set_enabled(true);
+
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let overlay = Arc::clone(&self.overlay);
@@ -5799,9 +5824,8 @@ impl Editor {
             let mut points = Vec::<[f32; 3]>::new();
             let record_status =
                 format!("初筛 {candidate_count} 个候选 · +记录 · -删除上一点 · 同时-/+搜索");
-            let mut plus_was_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-            let mut minus_was_down =
-                unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+            let mut plus_was_down = false;
+            let mut minus_was_down = false;
             let player = loop {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
@@ -5810,8 +5834,8 @@ impl Editor {
                     .ok()
                     .and_then(|values| <[f32; 3]>::try_from(values).ok())
                     .filter(|position| position.iter().all(|value| value.is_finite()));
-                let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
+                let plus = target_finder_add_down();
+                let minus = target_finder_subtract_down();
                 let mut status = record_status.clone();
                 if plus && minus {
                     match crate::target_scan::validate_trail(&points) {
@@ -5841,7 +5865,7 @@ impl Editor {
                 ));
                 plus_was_down = plus;
                 minus_was_down = minus;
-                std::thread::sleep(std::time::Duration::from_millis(45));
+                std::thread::sleep(std::time::Duration::from_millis(12));
             };
 
             overlay.set_shapes(target_world_shapes(
