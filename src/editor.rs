@@ -7869,10 +7869,11 @@ impl Editor {
         ]
     }
 
-    fn menu_categories() -> [&'static str; 6] {
+    fn menu_categories() -> [&'static str; 7] {
         [
             "最近",
             "流程",
+            "工具类",
             "进程与模块",
             "内存",
             "绘制图形",
@@ -7883,6 +7884,7 @@ impl Editor {
     fn menu_category_color(category: &str) -> u32 {
         match category {
             "流程" => 0x59C98E,
+            "工具类" => 0xF6A65D,
             "进程与模块" => 0x6DA9F8,
             "内存" => 0x34D4E5,
             "绘制图形" => 0xE8C46A,
@@ -9867,7 +9869,8 @@ impl HasPosition for ScrollWheelEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_color, set_f32_field, shift_address_value};
+    use super::{Editor, parse_color, set_f32_field, shift_address_value};
+    use std::collections::HashSet;
 
     #[test]
     fn color_parser_accepts_hex_and_rejects_out_of_range() {
@@ -9890,5 +9893,19 @@ mod tests {
         assert_eq!(shift_address_value(0x1000, 4, 1), 0x1004);
         assert_eq!(shift_address_value(0x1000, 8, -1), 0x0FF8);
         assert_eq!(shift_address_value(0, 4, -1), 0);
+    }
+
+    #[test]
+    fn context_menu_lists_every_catalog_category() {
+        let categories = Editor::menu_categories()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        assert!(categories.contains("工具类"));
+        for (category, _, label, _) in Editor::node_menu_catalog() {
+            assert!(
+                categories.contains(category),
+                "右键菜单缺少分类 {category}，节点：{label}"
+            );
+        }
     }
 }
