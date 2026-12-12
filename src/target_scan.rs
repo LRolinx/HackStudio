@@ -189,6 +189,14 @@ impl TargetCoordinateScan {
     ) -> Result<Vec<TargetCoordinateCandidate>, String> {
         check_cancel(cancel)?;
         validate_trail(points)?;
+        let min_height = points
+            .iter()
+            .map(|point| point[2])
+            .fold(f32::INFINITY, f32::min);
+        let max_height = points
+            .iter()
+            .map(|point| point[2])
+            .fold(f32::NEG_INFINITY, f32::max);
         let center = [
             points.iter().map(|point| point[0] as f64).sum::<f64>() / points.len() as f64,
             points.iter().map(|point| point[1] as f64).sum::<f64>() / points.len() as f64,
@@ -215,6 +223,7 @@ impl TargetCoordinateScan {
                     if next < end
                         && self.addresses[next] == address
                         && xyz.iter().all(|value| value.is_finite())
+                        && (min_height..=max_height).contains(&xyz[2])
                         && point_in_trail([xyz[0], xyz[1]], points)
                     {
                         candidates.push(TargetCoordinateCandidate {
@@ -236,7 +245,10 @@ impl TargetCoordinateScan {
                 .then_with(|| left.address.cmp(&right.address))
         });
         if candidates.is_empty() {
-            return Err("轨迹圈内没有候选，请调整初筛范围或围圈位置后重新查找".to_owned());
+            return Err(
+                "轨迹圈内及标记点高度范围内没有候选，请调整初筛范围、围圈位置或标记点高度后重新查找"
+                    .to_owned(),
+            );
         }
         Ok(candidates)
     }

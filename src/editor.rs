@@ -5865,10 +5865,10 @@ impl Editor {
                                     state.preview_ready = true;
                                 }
                                 this.status = if let Some(error) = search_error {
-                                    format!("轨迹围圈筛选失败：{error}")
+                                    format!("轨迹和高度筛选失败：{error}")
                                 } else {
                                     format!(
-                                        "轨迹筛选完成 · 剩余候选地址：{candidate_count} 个 · 按住 / 再松开 * 进入选择"
+                                        "轨迹和高度筛选完成 · 剩余候选地址：{candidate_count} 个 · 按住 / 再松开 * 进入选择"
                                     )
                                 };
                                 if start_preview {
@@ -5984,9 +5984,9 @@ impl Editor {
         });
         if let Some(state) = self.target_calibration.as_mut() {
             state.phase = TargetFinderPhase::RecordTrail;
-            state.message = Some("正在按轨迹围圈筛选候选地址".to_owned());
+            state.message = Some("正在按轨迹和高度范围筛选候选地址".to_owned());
         }
-        self.status = "正在按轨迹围圈筛选候选地址".to_owned();
+        self.status = "正在按轨迹和高度范围筛选候选地址".to_owned();
         self.update_target_preview(cx);
         self.poll_target_lookup(cx);
         cx.notify();
@@ -6944,7 +6944,7 @@ impl Editor {
 
             let scan = Arc::new(scan);
             overlay.set_shapes(target_world_shapes(
-                "正在按轨迹围圈筛选候选地址",
+                "正在按轨迹和高度范围筛选候选地址",
                 &overlay_process_file,
                 scanned_float_count,
                 candidate_count,
