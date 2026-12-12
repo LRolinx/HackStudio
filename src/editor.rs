@@ -242,10 +242,71 @@ const MATRIX_PLAYER_POSITION_EPSILON: f32 = 0.05;
 const MATRIX_PLAYER_STATIONARY_MS: u64 = 2_500;
 
 enum MatrixJobResult {
+    PrepareReady,
     ManualReady(usize),
-    ManualFiltered { count: usize, changed: bool },
+    ManualFiltered {
+        count: usize,
+        changed: bool,
+    },
     Scanned(Vec<crate::hack::MatrixCandidate>),
-    Filtered(Vec<crate::hack::MatrixCandidate>),
+    Filtered {
+        candidates: Vec<crate::hack::MatrixCandidate>,
+        history: Vec<Vec<crate::hack::MatrixCandidate>>,
+    },
+    ValidationBack(Vec<crate::hack::MatrixCandidate>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixFlowAction {
+    Next,
+    Previous,
+}
+
+struct MatrixFlowKeys {
+    divide: bool,
+    multiply: bool,
+}
+
+impl MatrixFlowKeys {
+    fn current() -> Self {
+        Self {
+            divide: target_finder_divide_down(),
+            multiply: target_finder_multiply_down(),
+        }
+    }
+
+    fn update(&mut self, divide: bool, multiply: bool) -> Option<MatrixFlowAction> {
+        let action = if divide && self.multiply && !multiply {
+            Some(MatrixFlowAction::Next)
+        } else if multiply && self.divide && !divide {
+            Some(MatrixFlowAction::Previous)
+        } else {
+            None
+        };
+        self.divide = divide;
+        self.multiply = multiply;
+        action
+    }
+
+    fn poll(&mut self) -> Option<MatrixFlowAction> {
+        self.update(target_finder_divide_down(), target_finder_multiply_down())
+    }
+}
+
+fn matrix_flow_help(mut shapes: Vec<OverlayShape>, detail: &str) -> Vec<OverlayShape> {
+    shapes.push(OverlayShape::OutlinedCenteredText {
+        y: 8.7,
+        size: 13.0,
+        text: detail.to_owned(),
+        color: 0xFFFFD34D,
+    });
+    shapes.push(OverlayShape::OutlinedCenteredText {
+        y: 10.7,
+        size: 13.0,
+        text: "小键盘：按住 / 再松 * 下一步 · 按住 * 再松 / 上一步".to_owned(),
+        color: 0xFFFFD34D,
+    });
+    shapes
 }
 
 fn matrix_count_text(label: &str, count: usize) -> OverlayShape {
@@ -395,22 +456,6 @@ fn announce_matrix_lookup_failure(
     ]);
     voice::announce_blocking("矩阵地址失败，筛选已中止");
     voice::play_blocking(VoicePrompt::MatrixRetry);
-}
-
-fn wait_for_fresh_key_press(virtual_key: i32, cancel: &AtomicBool) -> bool {
-    let mut released = false;
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        let down = unsafe { GetAsyncKeyState(virtual_key) } as u16 & 0x8000 != 0;
-        if !down {
-            released = true;
-        } else if released {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
 }
 
 fn target_finder_add_down() -> bool {
@@ -920,6 +965,11 @@ struct MatrixCalibrationState {
     preview_index: usize,
     preview_ready: bool,
     quad_validation_started: bool,
+    manual_job: Option<MatrixLookupJob>,
+    manual_resume: mpsc::Sender<()>,
+    quad_history: Vec<Vec<crate::hack::MatrixCandidate>>,
+    validation_start: usize,
+    flow_generation: u64,
     cancel: Arc<AtomicBool>,
 }
 
@@ -5490,9 +5540,9 @@ impl Editor {
                 format!("matrix-autofind-{}", node.id),
                 if let Some(job) = self.matrix_job.as_ref() {
                     match job.stage {
-                        MatrixJobStage::Prepare => "等待小键盘±开始扫描…",
+                        MatrixJobStage::Prepare => "等待下一步开始扫描…",
                         MatrixJobStage::Manual => "等待手动筛选：+变化 / -未变化",
-                        MatrixJobStage::Validate => "逐象限验证 · 按 + 确认…",
+                        MatrixJobStage::Validate => "逐象限验证 · 下一步确认…",
                     }
                 } else if let Some(state) = self.matrix_calibration.as_ref() {
                     if state.preview_ready {
@@ -5500,7 +5550,7 @@ impl Editor {
                     } else if state.quad_validation_started {
                         "正在四角验证…"
                     } else {
-                        "等待移动并按小键盘±"
+                        "等待移动后进入下一步"
                     }
                 } else {
                     "自动筛选地址"
@@ -5547,12 +5597,12 @@ impl Editor {
             .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
                 if let Some(job) = self.matrix_job.as_ref() {
                     match job.stage {
-                        MatrixJobStage::Prepare => "同时按小键盘 - 和 + 开始单浮点扫描".to_owned(),
+                        MatrixJobStage::Prepare => "按住 / 再松 * 开始扫描".to_owned(),
                         MatrixJobStage::Manual => {
-                            "按 +/- 继续筛选；需要生成候选时同时按 -/+".to_owned()
+                            "松 +/- 筛选；/再松* 下一步；*再松/ 上一步".to_owned()
                         }
                         MatrixJobStage::Validate => {
-                            "每个象限对准后按小键盘 + 读取并过滤".to_owned()
+                            "对准后 /再松* 确认；*再松/ 返回上一象限".to_owned()
                         }
                     }
                 } else if let Some(state) = self.matrix_calibration.as_ref() {
@@ -5569,7 +5619,7 @@ impl Editor {
                         )
                     } else {
                         format!(
-                            "筛选到 {} 个地址，移动并按小键盘±开始验证",
+                            "筛选到 {} 个地址，移动稳定后 /再松* 验证；*再松/ 返回筛选",
                             state.candidates.len()
                         )
                     }
@@ -7133,122 +7183,60 @@ impl Editor {
         self.sync_runtime_graph();
         self.overlay.update_graph(&self.graph);
         let overlay = Arc::clone(&self.overlay);
-        overlay.set_shapes(matrix_status_shapes(
-            "准备扫描 · 同时按小键盘 - 和 +",
-            None,
-            Some(camera_position),
+        overlay.set_shapes(matrix_flow_help(
+            matrix_status_shapes("等待开始初筛", None, Some(camera_position)),
+            "准备好后进入下一步",
         ));
         overlay.set_enabled(true);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
+        let (manual_resume, resume_receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let speech_cancel = Arc::clone(&worker_cancel);
-            let speech = std::thread::spawn(move || {
-                if !speech_cancel.load(Ordering::Acquire) {
-                    voice::announce_blocking(
-                        "请先站在选定位置并保持角色不动。同时按下小键盘减号和加号，开始单浮点扫描",
-                    );
-                }
-            });
-            loop {
+            'prepare: loop {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                if plus && minus {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            let _ = speech.join();
-            if worker_cancel.load(Ordering::Acquire) {
-                return;
-            }
-            overlay.set_shapes(matrix_status_shapes(
-                "正在扫描目标进程的单浮点地址",
-                None,
-                Some(camera_position),
-            ));
-            let mut scan = match crate::hack::UnknownFloatScan::scan(
-                pid,
-                Arc::clone(&worker_cancel),
-                |count| {
-                    overlay.set_shapes(matrix_progress_shapes(
-                        "未知初始单浮点地址",
-                        count,
-                        None,
-                        Some(camera_position),
-                    ));
-                },
-            ) {
-                Ok(scan) => scan,
-                Err(error) => {
+                overlay.set_shapes(matrix_flow_help(
+                    matrix_status_shapes("等待开始初筛", None, Some(camera_position)),
+                    "准备好后进入下一步；当前为第一步",
+                ));
+                let _ = sender.send(Ok(MatrixJobResult::PrepareReady));
+                let mut keys = MatrixFlowKeys::current();
+                loop {
                     if worker_cancel.load(Ordering::Acquire) {
                         return;
                     }
-                    announce_matrix_lookup_failure(&overlay, &error, camera_position);
-                    let _ = sender.send(Err(error));
-                    return;
+                    match keys.poll() {
+                        Some(MatrixFlowAction::Next) => break,
+                        Some(MatrixFlowAction::Previous) => {
+                            overlay.set_shapes(matrix_flow_help(
+                                matrix_status_shapes("已在第一步", None, Some(camera_position)),
+                                "准备好后进入下一步",
+                            ));
+                        }
+                        None => {}
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
                 }
-            };
-            let mut float_count = scan.candidate_count();
-            if scan.is_cancelled() {
-                return;
-            }
-            overlay.set_shapes(matrix_progress_shapes(
-                "未知初始单浮点地址",
-                float_count,
-                None,
-                Some(camera_position),
-            ));
-            voice::announce_blocking(
-                "初始扫描完成。转动视角后按加号筛选变化地址；停止并保持静止后按减号筛选未变化地址。需要生成矩阵候选时，同时按下小键盘减号和加号，四角验证会继续过滤无关地址",
-            );
-            if worker_cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let _ = sender.send(Ok(MatrixJobResult::ManualReady(float_count)));
-            let mut plus_was_down = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-            let mut minus_was_down =
-                unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                if worker_cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                let plus_started = plus && !plus_was_down;
-                let minus_started = minus && !minus_was_down;
-                plus_was_down = plus;
-                minus_was_down = minus;
-                if plus && minus {
-                    break;
-                }
-                let changed = plus_started;
-                let unchanged = minus_started;
-                if !changed && !unchanged {
-                    continue;
-                }
-                overlay.set_shapes(matrix_progress_shapes(
-                    if changed {
-                        "正在筛选变化地址 · 请继续转动视角"
-                    } else {
-                        "正在筛选未变化地址 · 请保持静止"
-                    },
-                    float_count,
+                overlay.set_shapes(matrix_status_shapes(
+                    "正在扫描目标进程的单浮点地址",
                     None,
                     Some(camera_position),
                 ));
-                let filtered = if changed {
-                    scan.filter_changed_values(MATRIX_MANUAL_SAMPLE_MS)
-                } else {
-                    scan.filter_unchanged_values(MATRIX_MANUAL_SAMPLE_MS)
-                };
-                float_count = match filtered {
-                    Ok(count) => count,
+                let mut scan = match crate::hack::UnknownFloatScan::scan(
+                    pid,
+                    Arc::clone(&worker_cancel),
+                    |count| {
+                        overlay.set_shapes(matrix_progress_shapes(
+                            "未知初始单浮点地址",
+                            count,
+                            None,
+                            Some(camera_position),
+                        ));
+                    },
+                ) {
+                    Ok(scan) => scan,
                     Err(error) => {
                         if worker_cancel.load(Ordering::Acquire) {
                             return;
@@ -7258,49 +7246,138 @@ impl Editor {
                         return;
                     }
                 };
-                overlay.set_shapes(matrix_progress_shapes(
-                    "等待手动筛选 · 同时按 -/+ 可生成候选",
-                    float_count,
-                    None,
-                    Some(camera_position),
+                let mut float_count = scan.candidate_count();
+                if scan.is_cancelled() {
+                    return;
+                }
+                let _ = sender.send(Ok(MatrixJobResult::ManualReady(float_count)));
+                let mut keys = MatrixFlowKeys::current();
+                let mut plus_down = target_finder_add_down();
+                let mut minus_down = target_finder_subtract_down();
+                overlay.set_shapes(matrix_flow_help(
+                    matrix_progress_shapes("手动筛选", float_count, None, Some(camera_position)),
+                    "松 + 筛选变化 · 松 - 筛选未变化",
                 ));
-                let _ = sender.send(Ok(MatrixJobResult::ManualFiltered {
-                    count: float_count,
-                    changed,
-                }));
-            }
-            overlay.set_shapes(matrix_progress_shapes(
-                "正在生成矩阵候选，请保持原地",
-                float_count,
-                None,
-                Some(camera_position),
-            ));
-            voice::announce_blocking("收到生成候选指令，正在生成矩阵候选，请保持原地");
-            let candidates = match scan.matrix_candidates(camera_position) {
-                Ok(candidates) => candidates,
-                Err(error) => {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
                     if worker_cancel.load(Ordering::Acquire) {
                         return;
                     }
-                    announce_matrix_lookup_failure(&overlay, &error, camera_position);
-                    let _ = sender.send(Err(error));
-                    return;
+                    let action = keys.poll();
+                    let plus = target_finder_add_down();
+                    let minus = target_finder_subtract_down();
+                    let changed = plus_down && !plus;
+                    let unchanged = minus_down && !minus;
+                    plus_down = plus;
+                    minus_down = minus;
+                    match action {
+                        Some(MatrixFlowAction::Previous) => continue 'prepare,
+                        Some(MatrixFlowAction::Next) => {
+                            overlay.set_shapes(matrix_progress_shapes(
+                                "正在生成矩阵候选",
+                                float_count,
+                                None,
+                                Some(camera_position),
+                            ));
+                            let candidates = match scan.matrix_candidates(camera_position) {
+                                Ok(candidates) => candidates,
+                                Err(error) => {
+                                    if worker_cancel.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    announce_matrix_lookup_failure(
+                                        &overlay,
+                                        &error,
+                                        camera_position,
+                                    );
+                                    let _ = sender.send(Err(error));
+                                    return;
+                                }
+                            };
+                            if worker_cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
+                            loop {
+                                if worker_cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                match resume_receiver
+                                    .recv_timeout(std::time::Duration::from_millis(40))
+                                {
+                                    Ok(()) => break,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                }
+                            }
+                            keys = MatrixFlowKeys::current();
+                            plus_down = target_finder_add_down();
+                            minus_down = target_finder_subtract_down();
+                            let _ = sender.send(Ok(MatrixJobResult::ManualReady(float_count)));
+                            overlay.set_shapes(matrix_flow_help(
+                                matrix_progress_shapes(
+                                    "手动筛选",
+                                    float_count,
+                                    None,
+                                    Some(camera_position),
+                                ),
+                                "松 + 筛选变化 · 松 - 筛选未变化",
+                            ));
+                        }
+                        None if !keys.divide && !keys.multiply && (changed || unchanged) => {
+                            overlay.set_shapes(matrix_progress_shapes(
+                                if changed {
+                                    "正在筛选变化地址 · 请转动视角"
+                                } else {
+                                    "正在筛选未变化地址 · 请保持静止"
+                                },
+                                float_count,
+                                None,
+                                Some(camera_position),
+                            ));
+                            let filtered = if changed {
+                                scan.filter_changed_values(MATRIX_MANUAL_SAMPLE_MS)
+                            } else {
+                                scan.filter_unchanged_values(MATRIX_MANUAL_SAMPLE_MS)
+                            };
+                            float_count = match filtered {
+                                Ok(count) => count,
+                                Err(error) => {
+                                    if worker_cancel.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    announce_matrix_lookup_failure(
+                                        &overlay,
+                                        &error,
+                                        camera_position,
+                                    );
+                                    let _ = sender.send(Err(error));
+                                    return;
+                                }
+                            };
+                            keys = MatrixFlowKeys::current();
+                            plus_down = target_finder_add_down();
+                            minus_down = target_finder_subtract_down();
+                            overlay.set_shapes(matrix_flow_help(
+                                matrix_progress_shapes(
+                                    "手动筛选",
+                                    float_count,
+                                    None,
+                                    Some(camera_position),
+                                ),
+                                "松 + 筛选变化 · 松 - 筛选未变化",
+                            ));
+                            let _ = sender.send(Ok(MatrixJobResult::ManualFiltered {
+                                count: float_count,
+                                changed,
+                            }));
+                        }
+                        _ => {}
+                    }
                 }
-            };
-            overlay.set_shapes(matrix_progress_shapes(
-                "可验证矩阵地址",
-                candidates.len(),
-                candidates.first().map(|candidate| candidate.matrix_address),
-                Some(camera_position),
-            ));
-            voice::announce_blocking(
-                "矩阵候选已生成。请移动到新位置，等坐标稳定后看向原站立位置，同时按小键盘减号和加号开始验证",
-            );
-            if worker_cancel.load(Ordering::Acquire) {
-                return;
             }
-            let _ = sender.send(Ok(MatrixJobResult::Scanned(candidates)));
         });
+
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
             stage: MatrixJobStage::Prepare,
@@ -7316,15 +7393,43 @@ impl Editor {
             preview_index: 0,
             preview_ready: false,
             quad_validation_started: false,
+            manual_job: None,
+            manual_resume,
+            quad_history: Vec::new(),
+            validation_start: 0,
+            flow_generation: 0,
             cancel,
         });
-        self.status = format!("等待同时按小键盘 - 和 + 开始扫描 {name}");
+        self.status = format!("等待准备，按住小键盘 / 再松开 * 开始扫描 {name}");
+        self.poll_matrix_lookup(cx);
+        cx.notify();
+    }
+
+    fn resume_matrix_manual_filter(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.matrix_calibration.as_mut() else {
+            return;
+        };
+        let Some(job) = state.manual_job.take() else {
+            return;
+        };
+        if let Some(active) = self.matrix_job.take() {
+            active.cancel.store(true, Ordering::Release);
+        }
+        state.flow_generation = state.flow_generation.wrapping_add(1);
+        state.preview_ready = false;
+        state.quad_validation_started = false;
+        state.validation_start = 0;
+        state.quad_history.clear();
+        state.candidates.clear();
+        let _ = state.manual_resume.send(());
+        self.matrix_job = Some(job);
+        self.status = "已返回手动筛选，保留原浮点候选".to_owned();
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
 
     fn start_quad_validation(&mut self, cx: &mut Context<Self>) {
-        let Some((camera_node, pid, original_position, candidates, cancel)) =
+        let Some((camera_node, pid, original_position, candidates, mut history, start)) =
             self.matrix_calibration.as_ref().and_then(|state| {
                 (!state.preview_ready && !state.quad_validation_started).then(|| {
                     (
@@ -7332,7 +7437,8 @@ impl Editor {
                         state.pid,
                         state.original_position,
                         state.candidates.clone(),
-                        Arc::clone(&state.cancel),
+                        state.quad_history.clone(),
+                        state.validation_start,
                     )
                 })
             })
@@ -7347,321 +7453,191 @@ impl Editor {
                 return;
             }
         };
+        if history.is_empty() {
+            history.push(candidates);
+        }
+        let start = start.min(3).min(history.len() - 1);
+        history.truncate(start + 1);
         if let Some(state) = self.matrix_calibration.as_mut() {
             state.quad_validation_started = true;
             state.current_position = Some(current_position);
+            state.flow_generation = state.flow_generation.wrapping_add(1);
         }
         let overlay = Arc::clone(&self.overlay);
-        overlay.set_shapes(matrix_quad_guide_shapes(
-            "四角验证 · 将原站位放入当前象限",
-            candidates.len(),
-            candidates.first().map(|candidate| candidate.matrix_address),
-            Some(current_position),
-            current_matrix_guide_rect(pid),
-        ));
         overlay.set_enabled(true);
+        let cancel = Arc::new(AtomicBool::new(false));
         let job_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut remaining = candidates;
-            voice::announce_blocking(
-                "开始四角验证。请将原站立位置依次放入屏幕四个象限，对准后按小键盘加号确认",
-            );
-            for (instruction, quadrant) in [
-                (
-                    "开始左上角验证。请把原先站位坐标放到屏幕左上象限，准备好后按小键盘加号确认",
-                    crate::hack::ScreenQuadrant::LeftTop,
-                ),
-                (
-                    "左上角验证完成。开始右上角验证，请把原先站位坐标放到屏幕右上象限，准备好后按加号确认",
-                    crate::hack::ScreenQuadrant::RightTop,
-                ),
-                (
-                    "右上角验证完成。开始右下角验证，请把原先站位坐标放到屏幕右下象限，准备好后按加号确认",
-                    crate::hack::ScreenQuadrant::RightBottom,
-                ),
-                (
-                    "右下角验证完成。开始左下角验证，请把原先站位坐标放到屏幕左下象限，准备好后按加号确认",
-                    crate::hack::ScreenQuadrant::LeftBottom,
-                ),
-            ] {
+            let quadrants = [
+                ("左上", crate::hack::ScreenQuadrant::LeftTop),
+                ("右上", crate::hack::ScreenQuadrant::RightTop),
+                ("右下", crate::hack::ScreenQuadrant::RightBottom),
+                ("左下", crate::hack::ScreenQuadrant::LeftBottom),
+            ];
+            let mut index = start;
+            let mut keys = MatrixFlowKeys::current();
+            let mut retry_notice = None::<String>;
+            'quadrants: loop {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                overlay.set_shapes(matrix_quad_guide_shapes(
-                    "准备好后按小键盘 + 确认",
-                    remaining.len(),
-                    remaining.first().map(|candidate| candidate.matrix_address),
-                    Some(current_position),
-                    current_matrix_guide_rect(pid),
+                let (name, quadrant) = quadrants[index];
+                let remaining = &history[index];
+                overlay.set_shapes(matrix_flow_help(
+                    matrix_quad_guide_shapes(
+                        &format!(
+                            "四角验证 {}/4 · {name}{}",
+                            index + 1,
+                            retry_notice
+                                .as_ref()
+                                .map(|text| format!(" · {text}"))
+                                .unwrap_or_default()
+                        ),
+                        remaining.len(),
+                        remaining.first().map(|candidate| candidate.matrix_address),
+                        Some(current_position),
+                        current_matrix_guide_rect(pid),
+                    ),
+                    "将原站位放入当前象限，再进入下一步确认",
                 ));
-                let speech = std::thread::spawn(move || {
-                    voice::announce_blocking(instruction);
-                });
-                if !wait_for_fresh_key_press(VK_ADD as i32, &cancel) {
-                    return;
+                let instruction = format!(
+                    "请把原先站位放到{name}象限。准备好后，按住小键盘除号，再松开乘号确认。按住乘号再松开除号返回上一步"
+                );
+                std::thread::spawn(move || voice::announce_blocking(&instruction));
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match keys.poll() {
+                        Some(MatrixFlowAction::Next) => break,
+                        Some(MatrixFlowAction::Previous) => {
+                            if index == 0 {
+                                let _ = sender
+                                    .send(Ok(MatrixJobResult::ValidationBack(history[0].clone())));
+                                return;
+                            }
+                            index -= 1;
+                            history.truncate(index + 1);
+                            retry_notice = None;
+                            continue 'quadrants;
+                        }
+                        None => {}
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
                 }
                 let filtered = crate::hack::filter_matrix_candidates(
                     pid,
-                    &remaining,
+                    remaining,
                     original_position,
                     quadrant,
                     &cancel,
                 );
-                let _ = speech.join();
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
                 match filtered {
-                    Ok(next) if !next.is_empty() => remaining = next,
+                    Ok(next) if !next.is_empty() => {
+                        history.push(next);
+                        index += 1;
+                        retry_notice = None;
+                    }
                     Ok(_) => {
-                        let error = "四角筛选后没有剩余候选地址".to_owned();
-                        announce_matrix_lookup_failure(&overlay, &error, current_position);
-                        let _ = sender.send(Err(error));
-                        return;
+                        retry_notice = Some("本轮无候选，请重新对准或返回上一步".to_owned());
+                        keys = MatrixFlowKeys::current();
+                        continue;
                     }
                     Err(error) => {
-                        let error = format!("四角验证失败：{error}");
-                        announce_matrix_lookup_failure(&overlay, &error, current_position);
-                        let _ = sender.send(Err(error));
+                        let _ = sender.send(Err(format!("四角验证失败：{error}")));
                         return;
                     }
                 }
-                overlay.set_shapes(matrix_quad_guide_shapes(
-                    "剩余候选地址",
-                    remaining.len(),
-                    remaining.first().map(|candidate| candidate.matrix_address),
-                    Some(current_position),
-                    current_matrix_guide_rect(pid),
-                ));
+                if index == 4 {
+                    let candidates = history.last().cloned().unwrap_or_default();
+                    let _ = sender.send(Ok(MatrixJobResult::Filtered {
+                        candidates,
+                        history,
+                    }));
+                    return;
+                }
+                keys = MatrixFlowKeys::current();
             }
-            if remaining.is_empty() {
-                let error = "四角筛选后没有剩余候选地址".to_owned();
-                announce_matrix_lookup_failure(&overlay, &error, current_position);
-                let _ = sender.send(Err(error));
-                return;
-            }
-            voice::announce_blocking(
-                "左下角验证完成。四角验证结束。开始绘制原站立点，请观察圆圈位置，小键盘加减切换地址",
-            );
-            if cancel.load(Ordering::Acquire) {
-                return;
-            }
-            let _ = sender.send(Ok(MatrixJobResult::Filtered(remaining)));
         });
         self.matrix_job = Some(MatrixLookupJob {
             receiver,
             stage: MatrixJobStage::Validate,
             cancel: job_cancel,
         });
-        self.status = "逐象限验证：对准后按小键盘 + 确认".to_owned();
+        self.status = "四角验证：准备好后进入下一步确认".to_owned();
         self.poll_matrix_lookup(cx);
         cx.notify();
     }
 
     fn wait_for_player_move_and_start_manual_validation(&mut self, cx: &mut Context<Self>) {
-        let Some(cancel) = self
+        let Some((cancel, generation)) = self
             .matrix_calibration
             .as_ref()
-            .map(|state| Arc::clone(&state.cancel))
+            .map(|state| (Arc::clone(&state.cancel), state.flow_generation))
         else {
             return;
         };
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this,cx| {
             let executor = cx.background_executor().clone();
-            let mut last_position: Option<[f32; 3]> = None;
+            let mut keys = MatrixFlowKeys::current();
+            let mut last_position: Option<[f32;3]> = None;
             let mut stationary_since = None;
-            let mut moved_from_original = false;
             let mut ready_prompted = false;
-            let mut both_keys_were_down = false;
-            let mut readiness_voice: Option<Receiver<()>> = None;
+            let mut last_sample = std::time::Instant::now()-std::time::Duration::from_secs(1);
             loop {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                executor.timer(std::time::Duration::from_millis(250)).await;
-                let sample = this
-                    .update(cx, |this, cx| {
-                        let Some((camera_node, pid, count, address)) =
-                            this.matrix_calibration.as_ref().and_then(|state| {
-                                (!state.preview_ready && !state.quad_validation_started).then_some((
-                                    state.camera_node,
-                                    state.pid,
-                                    state.candidates.len(),
-                                    state
-                                        .candidates
-                                        .first()
-                                        .map(|candidate| candidate.matrix_address),
-                                ))
-                            })
-                        else {
-                            return None;
-                        };
-                        let position = this.read_camera_position(camera_node, pid);
-                        if let Ok(current) = &position {
-                            if let Some(state) = this.matrix_calibration.as_mut() {
-                                state.current_position = Some(*current);
-                            }
+                executor.timer(std::time::Duration::from_millis(16)).await;
+                if cancel.load(Ordering::Acquire) { break; }
+                let action = keys.poll();
+                if action == Some(MatrixFlowAction::Previous) {
+                    let _ = this.update(cx, |this,cx| {
+                        if this.matrix_calibration.as_ref().is_some_and(|state| state.flow_generation == generation) {
+                            this.resume_matrix_manual_filter(cx);
                         }
-                        this.overlay.set_shapes(matrix_progress_shapes(
-                            if ready_prompted {
-                                "坐标稳定 · 等待小键盘±"
-                            } else if moved_from_original {
-                                "检测到移动 · 等待坐标稳定"
-                            } else {
-                                "等待移动到新位置"
-                            },
-                            count,
-                            address,
-                            position.as_ref().ok().copied(),
-                        ));
-                        if let Err(error) = &position {
-                            this.status = format!("读取玩家坐标失败：{error}");
-                            cx.notify();
-                        }
-                        Some(position)
-                    })
-                    .ok()
-                    .flatten();
-                let Some(sample) = sample else {
-                    break;
-                };
-                let current = match sample {
-                    Ok(current) => current,
-                    Err(_) => {
-                        last_position = None;
-                        stationary_since = None;
-                        moved_from_original = false;
-                        ready_prompted = false;
-                        both_keys_were_down = false;
-                        continue;
-                    }
-                };
-                let original = this
-                    .update(cx, |this, _| {
-                        this.matrix_calibration
-                            .as_ref()
-                            .map(|state| state.original_position)
-                    })
-                    .ok()
-                    .flatten();
-                let Some(original) = original else {
-                    break;
-                };
-                let moved_distance = (current[0] - original[0])
-                    .hypot(current[1] - original[1])
-                    .hypot(current[2] - original[2]);
-                moved_from_original = moved_distance > MATRIX_PLAYER_MOVE_THRESHOLD;
-                if !moved_from_original {
-                    last_position = Some(current);
-                    stationary_since = None;
-                    ready_prompted = false;
-                    both_keys_were_down = false;
-                    continue;
-                }
-
-                let coordinates_changed = last_position.is_none_or(|previous| {
-                    (current[0] - previous[0]).abs() > MATRIX_PLAYER_POSITION_EPSILON
-                        || (current[1] - previous[1]).abs() > MATRIX_PLAYER_POSITION_EPSILON
-                        || (current[2] - previous[2]).abs() > MATRIX_PLAYER_POSITION_EPSILON
-                });
-                last_position = Some(current);
-                if coordinates_changed {
-                    stationary_since = Some(std::time::Instant::now());
-                    ready_prompted = false;
-                    both_keys_were_down = false;
-                    continue;
-                }
-                let stationary_long_enough = stationary_since.is_some_and(|since| {
-                    since.elapsed()
-                        >= std::time::Duration::from_millis(MATRIX_PLAYER_STATIONARY_MS)
-                });
-                if !stationary_long_enough {
-                    continue;
-                }
-                if !ready_prompted && readiness_voice.is_none() {
-                    this.update(cx, |this, cx| {
-                        this.status =
-                            "坐标已稳定：看向原站立位置，同时按小键盘 - 和 + 开始四角验证"
-                                .to_owned();
-                        if let Some(state) = this.matrix_calibration.as_ref() {
-                            this.overlay.set_shapes(matrix_progress_shapes(
-                                "坐标稳定 · 等待小键盘±",
-                                state.candidates.len(),
-                                state
-                                    .candidates
-                                    .first()
-                                    .map(|candidate| candidate.matrix_address),
-                                state.current_position,
-                            ));
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                    let (voice_sender, voice_receiver) = mpsc::channel();
-                    std::thread::spawn(move || {
-                        voice::announce_blocking(
-                            "检测到玩家停止移动，准备就绪。请将视角看向原来筛选时的站立位置，同时按下小键盘减号和加号进入四角验证",
-                        );
-                        let _ = voice_sender.send(());
                     });
-                    readiness_voice = Some(voice_receiver);
-                    ready_prompted = true;
-                    continue;
+                    break;
                 }
-
-                let voice_result = readiness_voice
-                    .as_ref()
-                    .map(|receiver| receiver.try_recv());
-                if let Some(result) = voice_result {
-                    match result {
-                        Ok(()) => {
-                            readiness_voice = None;
-                            let plus =
-                                unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                            let minus = unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16
-                                & 0x8000
-                                != 0;
-                            both_keys_were_down = plus && minus;
-                            if !ready_prompted {
-                                continue;
-                            }
-                        }
-                        Err(TryRecvError::Empty) => continue,
-                        Err(TryRecvError::Disconnected) => {
-                            readiness_voice = None;
-                            ready_prompted = false;
-                            continue;
-                        }
+                if last_sample.elapsed()<std::time::Duration::from_millis(100) && action.is_none() { continue; }
+                last_sample = std::time::Instant::now();
+                let sample = this.update(cx, |this,_| {
+                    let state = this.matrix_calibration.as_ref().filter(|state| state.flow_generation == generation && !state.preview_ready && !state.quad_validation_started)?;
+                    let (camera_node,pid,original,count,address) = (state.camera_node,state.pid,state.original_position,state.candidates.len(),state.candidates.first().map(|c|c.matrix_address));
+                    let position = this.read_camera_position(camera_node,pid).ok();
+                    if let Some(state)=this.matrix_calibration.as_mut() { state.current_position = position; }
+                    Some((original,count,address,position))
+                }).ok().flatten();
+                let Some((original,count,address,position))=sample else { break; };
+                let moved = position.is_some_and(|current| (current[0]-original[0]).hypot(current[1]-original[1]).hypot(current[2]-original[2])>MATRIX_PLAYER_MOVE_THRESHOLD);
+                if let Some(current)=position {
+                    let changed = last_position.is_none_or(|previous| current.iter().zip(previous).any(|(value,old)| (*value-old).abs()>MATRIX_PLAYER_POSITION_EPSILON));
+                    if !moved { stationary_since=None; ready_prompted=false; }
+                    else if changed { stationary_since=Some(std::time::Instant::now()); ready_prompted=false; }
+                    last_position=Some(current);
+                } else {
+                    last_position=None; stationary_since=None; ready_prompted=false;
+                }
+                let ready=moved && stationary_since.is_some_and(|since| since.elapsed()>=std::time::Duration::from_millis(MATRIX_PLAYER_STATIONARY_MS));
+                if ready && !ready_prompted {
+                    std::thread::spawn(|| voice::announce_blocking("坐标已稳定。看向原站立位置，按住小键盘除号，再松开乘号进入四角验证。按住乘号再松开除号返回手动筛选"));
+                    ready_prompted=true;
+                }
+                let started = this.update(cx, |this,cx| {
+                    if !this.matrix_calibration.as_ref().is_some_and(|state| state.flow_generation==generation) { return true; }
+                    this.overlay.set_shapes(matrix_flow_help(matrix_progress_shapes(
+                        if position.is_none() { "玩家坐标读取失败" } else if ready { "坐标稳定 · 准备验证" } else if moved { "等待坐标稳定" } else { "等待移动到新位置" },count,address,position),
+                        "看向原站位后下一步开始验证 · 上一步返回手动筛选"));
+                    if ready && action==Some(MatrixFlowAction::Next) {
+                        this.start_quad_validation(cx);
+                        return this.matrix_calibration.as_ref().is_some_and(|state|state.quad_validation_started);
                     }
-                }
-                if !ready_prompted {
-                    continue;
-                }
-
-                let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                let minus =
-                    unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                let both_keys_down = plus && minus;
-                if both_keys_down && !both_keys_were_down {
-                    let started = this
-                        .update(cx, |this, cx| {
-                            this.start_quad_validation(cx);
-                            this.matrix_calibration
-                                .as_ref()
-                                .is_some_and(|state| state.quad_validation_started)
-                        })
-                        .unwrap_or(false);
-                    if started {
-                        break;
-                    }
-                    both_keys_were_down = true;
-                    continue;
-                }
-                both_keys_were_down = both_keys_down;
+                    false
+                }).unwrap_or(true);
+                if started { break; }
             }
-        })
-        .detach();
+        }).detach();
     }
 
     fn poll_matrix_lookup(&mut self, cx: &mut Context<Self>) {
@@ -7677,6 +7653,12 @@ impl Editor {
                             return this.matrix_job.is_some();
                         };
                         match result {
+                            Ok(MatrixJobResult::PrepareReady) => {
+                                if let Some(job) = this.matrix_job.as_mut() { job.stage = MatrixJobStage::Prepare; }
+                                this.status = "等待准备，按住小键盘 / 再松开 * 开始扫描".to_owned();
+                                cx.notify();
+                                return true;
+                            }
                             Ok(MatrixJobResult::ManualReady(count)) => {
                                 if let Some(job) = this.matrix_job.as_mut() {
                                     job.stage = MatrixJobStage::Manual;
@@ -7686,15 +7668,15 @@ impl Editor {
                                     .as_ref()
                                     .and_then(|state| state.current_position);
                                 this.status = format!(
-                                    "初始扫描完成：{count} 个地址。转动后按 +，保持静止后按 -，或同时按 -/+ 生成候选"
+                                    "手动筛选：{count} 个地址。松 + 筛变化，松 - 筛未变化；下一步生成候选，上一步返回待命"
                                 );
                                 if let Some(position) = position {
-                                    this.overlay.set_shapes(matrix_progress_shapes(
-                                        "等待手动筛选 · 同时按 -/+ 可生成候选",
+                                    this.overlay.set_shapes(matrix_flow_help(matrix_progress_shapes(
+                                        "手动筛选",
                                         count,
                                         None,
                                         Some(position),
-                                    ));
+                                    ), "松 + 筛选变化 · 松 - 筛选未变化"));
                                 }
                                 cx.notify();
                                 return true;
@@ -7705,22 +7687,22 @@ impl Editor {
                                     .as_ref()
                                     .and_then(|state| state.current_position);
                                 this.status = format!(
-                                    "{}筛选完成：{count} 个地址，可继续按 + / - 或同时按 -/+ 生成候选",
+                                    "{}筛选完成：{count} 个地址，下一步生成候选，上一步返回待命",
                                     if changed { "变化" } else { "未变化" }
                                 );
                                 if let Some(position) = position {
-                                    this.overlay.set_shapes(matrix_progress_shapes(
-                                        "等待手动筛选 · 同时按 -/+ 可生成候选",
+                                    this.overlay.set_shapes(matrix_flow_help(matrix_progress_shapes(
+                                        "手动筛选",
                                         count,
                                         None,
                                         Some(position),
-                                    ));
+                                    ), "松 + 筛选变化 · 松 - 筛选未变化"));
                                 }
                                 cx.notify();
                                 return true;
                             }
                             Ok(MatrixJobResult::Scanned(candidates)) => {
-                                this.matrix_job = None;
+                                let manual_job = this.matrix_job.take();
                                 if candidates.is_empty() {
                                     this.matrix_calibration = None;
                                     this.status = "矩阵地址失败：没有剩余候选地址".to_owned();
@@ -7735,12 +7717,30 @@ impl Editor {
                                 }
                                 let count = candidates.len();
                                 if let Some(state) = this.matrix_calibration.as_mut() {
+                                    state.manual_job = manual_job;
                                     state.candidates = candidates;
                                     state.preview_ready = false;
+                                    state.quad_validation_started = false;
+                                    state.quad_history.clear();
+                                    state.validation_start = 0;
+                                    state.flow_generation = state.flow_generation.wrapping_add(1);
                                 }
                                 this.status = format!(
-                                    "筛选到 {count} 个地址：移动到新位置，坐标稳定后按小键盘 - 和 + 开始验证"
+                                    "筛选到 {count} 个地址：移动并稳定后进入下一步验证，或上一步返回手动筛选"
                                 );
+                                this.wait_for_player_move_and_start_manual_validation(cx);
+                            }
+                            Ok(MatrixJobResult::ValidationBack(candidates)) => {
+                                this.matrix_job = None;
+                                if let Some(state) = this.matrix_calibration.as_mut() {
+                                    state.candidates = candidates;
+                                    state.quad_history.clear();
+                                    state.validation_start = 0;
+                                    state.quad_validation_started = false;
+                                    state.preview_ready = false;
+                                    state.flow_generation = state.flow_generation.wrapping_add(1);
+                                }
+                                this.status = "已返回等待验证，上一步可返回手动筛选".to_owned();
                                 this.wait_for_player_move_and_start_manual_validation(cx);
                             }
                             Err(error) => {
@@ -7748,7 +7748,7 @@ impl Editor {
                                 this.matrix_calibration = None;
                                 this.status = format!("矩阵地址失败：{error}");
                             }
-                            Ok(MatrixJobResult::Filtered(candidates)) => {
+                            Ok(MatrixJobResult::Filtered { candidates, history }) => {
                                 this.matrix_job = None;
                                 if candidates.is_empty() {
                                     this.matrix_calibration = None;
@@ -7765,6 +7765,7 @@ impl Editor {
                                 let count = candidates.len();
                                 if let Some(state) = this.matrix_calibration.as_mut() {
                                     state.candidates = candidates;
+                                    state.quad_history = history;
                                     state.preview_index = 0;
                                     state.preview_ready = true;
                                     if let Some(candidate) = state.candidates.first().cloned() {
@@ -7773,7 +7774,7 @@ impl Editor {
                                     }
                                 }
                                 this.status = format!(
-                                    "四角验证完成：剩余 {count} 个地址，小键盘 +/- 切换绘制"
+                                    "四角验证完成：{count} 个地址，松 +/- 切换；下一步确认，上一步返回最后一轮验证"
                                 );
                                 this.start_matrix_preview(cx);
                             }
@@ -7842,6 +7843,46 @@ impl Editor {
         self.poll_matrix_preview_keys(cx);
     }
 
+    fn matrix_preview_flow(&mut self, action: MatrixFlowAction, cx: &mut Context<Self>) {
+        if action == MatrixFlowAction::Previous {
+            if let Some(state) = self.matrix_calibration.as_mut() {
+                state.preview_ready = false;
+                state.quad_validation_started = false;
+                state.validation_start = 3;
+            }
+            self.start_quad_validation(cx);
+            if self.matrix_job.is_none() {
+                if let Some(state) = self.matrix_calibration.as_mut() {
+                    state.preview_ready = true;
+                }
+                self.update_matrix_preview(cx);
+            }
+        } else {
+            let candidate = self.matrix_calibration.as_ref().and_then(|state| {
+                state
+                    .candidates
+                    .get(state.preview_index)
+                    .cloned()
+                    .map(|candidate| (state.target_node, candidate))
+            });
+            if let Some((target, candidate)) = candidate {
+                let address = candidate.matrix_address;
+                if let Err(error) = self.apply_matrix_candidate(target, candidate) {
+                    self.status = error;
+                    cx.notify();
+                    return;
+                }
+                if let Some(state) = self.matrix_calibration.take() {
+                    state.cancel.store(true, Ordering::Release);
+                }
+                self.overlay.set_shapes(Vec::new());
+                self.overlay.set_enabled(false);
+                self.status = format!("已确认相机矩阵地址 0x{address:X}");
+            }
+        }
+        cx.notify();
+    }
+
     fn select_matrix_preview(&mut self, next: bool, cx: &mut Context<Self>) {
         let Some((target_node, candidate, index, count)) = self
             .matrix_calibration
@@ -7908,8 +7949,16 @@ impl Editor {
             .and_then(|state| state.candidates.get(state.preview_index))
             .map(|candidate| candidate.matrix_address);
         let guide = current_matrix_guide_rect(pid);
-        let mut shapes =
-            matrix_quad_guide_shapes("剩余地址", count, current_address, player_position, guide);
+        let mut shapes = matrix_flow_help(
+            matrix_quad_guide_shapes(
+                "矩阵预览 · 剩余地址",
+                count,
+                current_address,
+                player_position,
+                guide,
+            ),
+            "松 -/+ 切换候选 · 下一步确认地址 · 上一步返回最后一轮验证",
+        );
         match candidate {
             Some(candidate) => {
                 match crate::hack::project_matrix_candidate(pid, &candidate, original_position) {
@@ -7969,12 +8018,13 @@ impl Editor {
     }
 
     fn poll_matrix_preview_keys(&mut self, cx: &mut Context<Self>) {
+        let mut keys = MatrixFlowKeys::current();
+        let mut plus_down = target_finder_add_down();
+        let mut minus_down = target_finder_subtract_down();
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
-            let mut plus_down = false;
-            let mut minus_down = false;
             loop {
-                executor.timer(std::time::Duration::from_millis(40)).await;
+                executor.timer(std::time::Duration::from_millis(16)).await;
                 let keep_polling = this
                     .update(cx, |this, cx| {
                         let previewing = this
@@ -7982,20 +8032,25 @@ impl Editor {
                             .as_ref()
                             .is_some_and(|state| state.preview_ready);
                         if !previewing {
-                            this.overlay.set_shapes(Vec::new());
-                            this.overlay.set_enabled(false);
                             return false;
                         }
-                        this.update_matrix_preview(cx);
-                        let plus = unsafe { GetAsyncKeyState(VK_ADD as i32) } as u16 & 0x8000 != 0;
-                        let minus =
-                            unsafe { GetAsyncKeyState(VK_SUBTRACT as i32) } as u16 & 0x8000 != 0;
-                        if plus && !plus_down {
+                        let action = keys.poll();
+                        let plus = target_finder_add_down();
+                        let minus = target_finder_subtract_down();
+                        if let Some(action) = action {
+                            this.matrix_preview_flow(action, cx);
+                            return this
+                                .matrix_calibration
+                                .as_ref()
+                                .is_some_and(|state| state.preview_ready);
+                        }
+                        if !keys.divide && !keys.multiply && plus_down && !plus {
                             this.select_matrix_preview(true, cx);
                         }
-                        if minus && !minus_down {
+                        if !keys.divide && !keys.multiply && minus_down && !minus {
                             this.select_matrix_preview(false, cx);
                         }
+                        this.update_matrix_preview(cx);
                         plus_down = plus;
                         minus_down = minus;
                         true
@@ -11004,6 +11059,45 @@ mod tests {
     use super::{Editor, parse_color, resolve_value_source, set_f32_field, shift_address_value};
     use crate::model::{Edge, Graph, NodeKind, ValueType};
     use std::collections::HashSet;
+
+    #[test]
+    fn matrix_flow_chords_fire_on_release_once() {
+        use super::{MatrixFlowAction, MatrixFlowKeys};
+        let mut keys = MatrixFlowKeys {
+            divide: false,
+            multiply: false,
+        };
+        assert_eq!(keys.update(true, false), None);
+        assert_eq!(keys.update(true, true), None);
+        assert_eq!(keys.update(true, false), Some(MatrixFlowAction::Next));
+        assert_eq!(keys.update(false, false), None);
+        assert_eq!(keys.update(false, true), None);
+        assert_eq!(keys.update(true, true), None);
+        assert_eq!(keys.update(false, true), Some(MatrixFlowAction::Previous));
+        assert_eq!(keys.update(false, false), None);
+    }
+
+    #[test]
+    fn matrix_flow_stage_entry_and_simultaneous_release_do_not_advance() {
+        use super::MatrixFlowKeys;
+        let mut next_entry = MatrixFlowKeys {
+            divide: true,
+            multiply: false,
+        };
+        assert_eq!(next_entry.update(false, false), None);
+        let mut previous_entry = MatrixFlowKeys {
+            divide: false,
+            multiply: true,
+        };
+        assert_eq!(previous_entry.update(false, false), None);
+        let mut keys = MatrixFlowKeys {
+            divide: true,
+            multiply: true,
+        };
+        assert_eq!(keys.update(false, false), None);
+        assert_eq!(keys.update(true, false), None);
+        assert_eq!(keys.update(false, false), None);
+    }
 
     #[test]
     fn target_overlay_step_ignores_status_keywords_and_separates_header_rows() {
