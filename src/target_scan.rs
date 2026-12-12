@@ -56,7 +56,13 @@ fn trail_center_fallback(points: &[[f32; 3]]) -> [f32; 3] {
     })
 }
 
-fn trail_intersection_center(points: &[[f32; 3]]) -> [f32; 3] {
+pub struct TargetTrailGeometry {
+    pub center: [f32; 3],
+    pub diagonals: Vec<([f32; 3], [f32; 3])>,
+}
+
+pub fn trail_geometry(points: &[[f32; 3]]) -> Result<TargetTrailGeometry, String> {
+    validate_trail(points)?;
     let mut opposite_lines = Vec::<([f64; 3], [f64; 3])>::new();
     if points.len() % 2 == 0 {
         let half = points.len() / 2;
@@ -108,12 +114,20 @@ fn trail_intersection_center(points: &[[f32; 3]]) -> [f32; 3] {
         }
     }
 
-    if intersections.is_empty() {
-        return trail_center_fallback(points);
-    }
-    std::array::from_fn(|axis| {
-        (intersections.iter().map(|point| point[axis]).sum::<f64>() / intersections.len() as f64)
-            as f32
+    let center = if intersections.is_empty() {
+        trail_center_fallback(points)
+    } else {
+        std::array::from_fn(|axis| {
+            (intersections.iter().map(|point| point[axis]).sum::<f64>()
+                / intersections.len() as f64) as f32
+        })
+    };
+    Ok(TargetTrailGeometry {
+        center,
+        diagonals: opposite_lines
+            .into_iter()
+            .map(|(a, b)| (a.map(|v| v as f32), b.map(|v| v as f32)))
+            .collect(),
     })
 }
 
@@ -272,6 +286,10 @@ impl TargetCoordinateScan {
         self.addresses.len()
     }
 
+    pub fn center_range(&self) -> f32 {
+        self.center_range
+    }
+
     pub fn exclude_address(&mut self, address: usize) {
         self.addresses.retain(|candidate| *candidate != address);
     }
@@ -287,8 +305,7 @@ impl TargetCoordinateScan {
         cancel: &AtomicBool,
     ) -> Result<Vec<TargetCoordinateCandidate>, String> {
         check_cancel(cancel)?;
-        validate_trail(points)?;
-        let center = trail_intersection_center(points);
+        let center = trail_geometry(points)?.center;
         let mut candidates = Vec::new();
         let mut first = 0;
         while first < self.addresses.len() {
@@ -311,10 +328,8 @@ impl TargetCoordinateScan {
                     if next < end
                         && self.addresses[next] == address
                         && xyz.iter().all(|value| value.is_finite())
-                        && xyz
-                            .iter()
-                            .zip(center)
-                            .all(|(value, origin)| (*value - origin).abs() <= self.center_range)
+                        && (xyz[0] - center[0]).hypot(xyz[1] - center[1]) <= self.center_range
+                        && (xyz[2] - center[2]).abs() <= self.center_range
                         && point_in_trail([xyz[0], xyz[1]], points)
                     {
                         candidates.push(TargetCoordinateCandidate {
@@ -426,6 +441,41 @@ mod tests {
         fn drop(&mut self) {
             unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE).unwrap() };
         }
+    }
+
+    #[test]
+    fn center_circle_filter_uses_diagonal_intersection_and_height() {
+        let trail = [
+            [-4.0, -4.0, 2.0],
+            [4.0, -4.0, 2.0],
+            [4.0, 4.0, 6.0],
+            [-4.0, 4.0, 6.0],
+        ];
+        let geometry = trail_geometry(&trail).unwrap();
+        assert_eq!(geometry.center, [0.0, 0.0, 4.0]);
+        assert_eq!(geometry.diagonals.len(), 2);
+        let memory = TestMemory::new(PAGE_BYTES);
+        let inside = memory.put(0, [1.0, 1.0, 4.0]);
+        let boundary = memory.put(32, [2.0, 0.0, 6.0]);
+        let square_corner = memory.put(64, [1.8, 1.8, 4.0]);
+        let above = memory.put(96, [0.0, 0.0, 6.1]);
+        let scan = TargetCoordinateScan {
+            addresses: vec![inside, boundary, square_corner, above],
+            scanned_float_count: 4,
+            center_range: 2.0,
+        };
+        let found = scan
+            .search_polygon(
+                unsafe { GetCurrentProcess() },
+                &trail,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let addresses = found
+            .iter()
+            .map(|candidate| candidate.address)
+            .collect::<Vec<_>>();
+        assert_eq!(addresses, vec![inside, boundary]);
     }
 
     #[test]

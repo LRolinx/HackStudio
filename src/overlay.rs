@@ -5,7 +5,7 @@ use gpui::{
 };
 use std::path::PathBuf;
 use std::sync::{
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
     atomic::{AtomicIsize, AtomicU64, Ordering},
 };
 use std::time::Duration;
@@ -90,10 +90,6 @@ fn outlined_text(text: &str, font_size: f32, color: u32) -> AnyElement {
     let offset = (font_size / 12.0).clamp(1.0, 2.0);
     let mut stack = div().relative().text_size(px(font_size));
     for (x, y) in [
-        (-offset, 0.0),
-        (offset, 0.0),
-        (0.0, -offset),
-        (0.0, offset),
         (-offset, -offset),
         (offset, -offset),
         (-offset, offset),
@@ -218,6 +214,7 @@ pub struct OverlayScene {
 
 pub struct SharedOverlay {
     scene: RwLock<OverlayScene>,
+    frame_source: RwLock<Option<Arc<Mutex<Box<dyn FnMut() -> Vec<OverlayShape> + Send>>>>>,
     revision: AtomicU64,
     window_handle: AtomicIsize,
 }
@@ -230,21 +227,44 @@ impl SharedOverlay {
                 enabled: false,
                 shapes,
             }),
+            frame_source: RwLock::new(None),
             revision: AtomicU64::new(1),
             window_handle: AtomicIsize::new(0),
         })
     }
 
     pub fn update_graph(&self, graph: &Graph) {
-        self.set_shapes(overlay_shapes(graph));
+        if !self.animated() {
+            self.set_shapes(overlay_shapes(graph));
+        }
     }
 
     pub fn set_shapes(&self, shapes: Vec<OverlayShape>) {
+        let was_live = self
+            .frame_source
+            .write()
+            .expect("overlay source poisoned")
+            .take()
+            .is_some();
         let mut scene = self.scene.write().expect("overlay scene poisoned");
-        if scene.shapes != shapes {
+        if was_live || scene.shapes != shapes {
             scene.shapes = shapes;
             self.revision.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Sample live coordinates immediately before an overlay frame is rendered.
+    pub fn set_frame_source(&self, source: impl FnMut() -> Vec<OverlayShape> + Send + 'static) {
+        *self.frame_source.write().expect("overlay source poisoned") =
+            Some(Arc::new(Mutex::new(Box::new(source))));
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn animated(&self) -> bool {
+        self.frame_source
+            .read()
+            .expect("overlay source poisoned")
+            .is_some()
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -252,9 +272,9 @@ impl SharedOverlay {
         if scene.enabled != enabled {
             scene.enabled = enabled;
             self.revision.fetch_add(1, Ordering::Release);
+            drop(scene);
+            self.set_window_visible(enabled);
         }
-        drop(scene);
-        self.set_window_visible(enabled);
     }
 
     fn attach_window(&self, hwnd: isize) {
@@ -291,6 +311,14 @@ impl SharedOverlay {
     }
 
     pub fn shapes(&self) -> Vec<OverlayShape> {
+        let source = self
+            .frame_source
+            .read()
+            .expect("overlay source poisoned")
+            .clone();
+        if let Some(source) = source {
+            return source.lock().expect("overlay frame poisoned")();
+        }
         self.scene
             .read()
             .expect("overlay scene poisoned")
@@ -456,8 +484,11 @@ impl OverlayView {
 }
 
 impl Render for OverlayView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.shared.enabled();
+        if enabled && self.shared.animated() {
+            window.request_animation_frame();
+        }
         let shapes = if enabled {
             self.shared.shapes()
         } else {
@@ -847,6 +878,30 @@ pub fn configure_overlay_window(_window: &Window, _shared: &SharedOverlay) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_frames_read_latest_values_and_static_scene_replaces_source() {
+        let shared = SharedOverlay::new(&Graph::demo());
+        let counter = Arc::new(AtomicU64::new(1));
+        let source_counter = Arc::clone(&counter);
+        shared.set_frame_source(move || {
+            vec![OverlayShape::Text {
+                x: 0.0,
+                y: 0.0,
+                size: 12.0,
+                text: source_counter.load(Ordering::Acquire).to_string(),
+                color: 0xFFFFFFFF,
+            }]
+        });
+        assert!(shared.animated());
+        assert!(matches!(&shared.shapes()[0],OverlayShape::Text { text,.. } if text == "1"));
+        counter.store(2, Ordering::Release);
+        shared.update_graph(&Graph::demo());
+        assert!(matches!(&shared.shapes()[0],OverlayShape::Text { text,.. } if text == "2"));
+        shared.set_shapes(Vec::new());
+        assert!(!shared.animated());
+        assert!(shared.shapes().is_empty());
+    }
 
     #[test]
     fn graph_nodes_are_projected_to_overlay_shapes() {

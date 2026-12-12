@@ -574,56 +574,55 @@ fn target_finder_count_text(
     }
 }
 
-fn target_finder_keyboard_help(phase: TargetFinderPhase) -> [OverlayShape; 2] {
-    let (first, second) = match phase {
-        TargetFinderPhase::AwaitInitialScan => (
-            "待命：小键盘按住 / 再松 * 开始初筛",
-            "准备好后再按；初筛完成会进入轨迹记录",
-        ),
-        TargetFinderPhase::RecordTrail => (
-            "小键盘：松开 + 记录 · 松开 - 撤销",
-            "按住 / 再松开 * 筛选 / 下一流程 · 按住 * 再松开 / 上一步",
-        ),
-        TargetFinderPhase::BulkFilter => (
-            "小键盘：松 -/+ 切换 · 松 / 锁/解上半 · 松 * 锁/解下半",
-            "按 / 再松 - 移上半 · 按 / 再松 + 移下半 · /再松*前进 · *再松/返回",
-        ),
-        TargetFinderPhase::Selection => (
-            "小键盘：松 -/+ 切换 · 松 / 锁/解上半 · 松 * 锁/解下半",
-            "按住 / 再松 * 完成 · 按住 * 再松 / 返回批量筛选",
-        ),
-    };
-    [
-        OverlayShape::OutlinedCenteredText {
-            y: 12.4,
-            size: 13.0,
-            text: first.to_owned(),
-            color: 0xFFF6A65D,
-        },
-        OverlayShape::OutlinedCenteredText {
-            y: 14.2,
-            size: 13.0,
-            text: second.to_owned(),
-            color: 0xFFF6A65D,
-        },
-    ]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetOverlayStep {
+    Ready,
+    InitialScan,
+    RecordTrail,
+    CenterFilter,
+    BulkFilter,
+    Selection,
 }
 
-fn target_finder_scan_keyboard_help() -> [OverlayShape; 2] {
-    [
-        OverlayShape::OutlinedCenteredText {
-            y: 12.4,
-            size: 13.0,
-            text: "初筛中请等待 · 小键盘松开 + 记录 · 松开 - 撤销".to_owned(),
-            color: 0xFFF6A65D,
-        },
-        OverlayShape::OutlinedCenteredText {
-            y: 14.2,
-            size: 13.0,
-            text: "按住 / 再松开 * 筛选 / 下一流程 · 按住 * 再松开 / 上一步".to_owned(),
-            color: 0xFFF6A65D,
-        },
-    ]
+impl TargetOverlayStep {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Ready => "步骤 1/6 · 等待准备",
+            Self::InitialScan => "步骤 2/6 · 坐标初筛",
+            Self::RecordTrail => "步骤 3/6 · 记录轨迹",
+            Self::CenterFilter => "步骤 4/6 · 中心范围过滤",
+            Self::BulkFilter => "步骤 5/6 · 批量筛选",
+            Self::Selection => "步骤 6/6 · 选择地址",
+        }
+    }
+
+    fn help(self) -> [&'static str; 2] {
+        match self {
+            Self::Ready => ["小键盘：按住 / 再松 * 开始初筛", ""],
+            Self::InitialScan | Self::CenterFilter => ["正在过滤地址，完成后自动进入下一步", ""],
+            Self::RecordTrail => [
+                "小键盘：松 + 记录 · 松 - 撤销",
+                "按住 / 再松 * 过滤中心范围",
+            ],
+            Self::BulkFilter => [
+                "小键盘：松 -/+ 切换 · 松 / 锁/解上半 · 松 * 锁/解下半",
+                "按 / 再松 - 移上半 · 按 / 再松 + 移下半 · /再松*前进 · *再松/返回",
+            ],
+            Self::Selection => [
+                "小键盘：松 -/+ 选择地址",
+                "按住 / 再松 * 完成 · 按住 * 再松 / 返回批量筛选",
+            ],
+        }
+    }
+}
+
+fn target_header_line(y: f32, size: f32, text: impl Into<String>, color: u32) -> OverlayShape {
+    OverlayShape::OutlinedCenteredText {
+        y,
+        size,
+        text: text.into(),
+        color,
+    }
 }
 
 fn target_finder_notice_shapes(
@@ -632,18 +631,99 @@ fn target_finder_notice_shapes(
     remaining: usize,
 ) -> Vec<OverlayShape> {
     vec![
-        OverlayShape::OutlinedCenteredText {
-            y: 2.0,
-            size: 16.0,
-            text: message.into(),
-            color: 0xFFFF5C6C,
-        },
+        target_header_line(2.0, 16.0, "目标查找已停止", 0xFFFF5C6C),
+        target_header_line(4.2, 14.0, message, 0xFFFF5C6C),
         target_finder_count_text(scanned_float_count, remaining, None),
-        target_finder_keyboard_help(TargetFinderPhase::RecordTrail)[0].clone(),
     ]
 }
 
+struct TargetWorldGuide {
+    geometry: crate::target_scan::TargetTrailGeometry,
+    ring: Vec<[f32; 3]>,
+    radius: f32,
+}
+
+#[derive(Clone)]
+struct TargetWorkerOverlay {
+    pid: u32,
+    process_file: String,
+    handle: Arc<TargetProcessHandle>,
+    camera_spec: (usize, Vec<usize>),
+    matrix_spec: (usize, Vec<usize>),
+    scanned: Arc<AtomicUsize>,
+    remaining: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl TargetWorkerOverlay {
+    fn publish(
+        &self,
+        overlay: &SharedOverlay,
+        step: TargetOverlayStep,
+        status: String,
+        points: Vec<[f32; 3]>,
+    ) {
+        if self.cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let source = self.clone();
+        let mut projection_cache = TargetProjectionCache::default();
+        overlay.set_frame_source(move || {
+            if source.cancel.load(Ordering::Acquire) {
+                return Vec::new();
+            }
+            let player = (step == TargetOverlayStep::RecordTrail)
+                .then(|| {
+                    read_chain_f32_values(
+                        source.handle.raw(),
+                        source.camera_spec.0,
+                        &source.camera_spec.1,
+                        3,
+                    )
+                    .ok()
+                    .and_then(|values| <[f32; 3]>::try_from(values).ok())
+                })
+                .flatten();
+            target_world_shapes(
+                step,
+                &status,
+                &source.process_file,
+                source.scanned.load(Ordering::Acquire),
+                source.remaining.load(Ordering::Acquire),
+                player,
+                &points,
+                None,
+                None,
+                source.pid,
+                &mut projection_cache,
+                source.handle.raw(),
+                source.matrix_spec.0,
+                &source.matrix_spec.1,
+            )
+        });
+    }
+}
+
+impl TargetWorldGuide {
+    fn new(points: &[[f32; 3]], radius: f32) -> Option<Self> {
+        let geometry = crate::target_scan::trail_geometry(points).ok()?;
+        let [x, y, z] = geometry.center;
+        let ring = (0..=64)
+            .map(|index| {
+                let angle = index as f32 * std::f32::consts::TAU / 64.0;
+                [x + radius * angle.cos(), y + radius * angle.sin(), z]
+            })
+            .collect();
+        Some(Self {
+            geometry,
+            ring,
+            radius,
+        })
+    }
+}
+
 fn target_world_shapes(
+    step: TargetOverlayStep,
     status: &str,
     process_file: &str,
     scanned_float_count: usize,
@@ -651,6 +731,7 @@ fn target_world_shapes(
     player_position: Option<[f32; 3]>,
     points: &[[f32; 3]],
     candidate: Option<&crate::hack::TargetCoordinateCandidate>,
+    guide: Option<&TargetWorldGuide>,
     pid: u32,
     projection_cache: &mut TargetProjectionCache,
     handle: windows::Win32::Foundation::HANDLE,
@@ -658,51 +739,47 @@ fn target_world_shapes(
     matrix_offsets: &[usize],
 ) -> Vec<OverlayShape> {
     let mut shapes = vec![
-        OverlayShape::OutlinedCenteredText {
-            y: 2.0,
-            size: 16.0,
-            text: status.to_owned(),
-            color: 0xFFF6A65D,
-        },
-        OverlayShape::OutlinedCenteredText {
-            y: 4.3,
-            size: 15.0,
-            text: format!("进程文件：{process_file}"),
-            color: 0xFFF6A65D,
-        },
-        target_finder_count_text(scanned_float_count, remaining_address_count, candidate),
-        OverlayShape::OutlinedCenteredText {
-            y: 8.5,
-            size: 15.0,
-            text: match player_position {
-                Some([x, y, z]) => {
-                    format!(
-                        "自身坐标：X {x:.2}  Y {y:.2}  Z {z:.2} · 记录 {} 点",
-                        points.len()
-                    )
-                }
-                None => "自身坐标读取失败".to_owned(),
-            },
-            color: if player_position.is_some() {
-                0xFFF6A65D
-            } else {
-                0xFFFF5C6C
-            },
-        },
+        target_header_line(2.0, 16.0, step.title(), 0xFFF6A65D),
+        target_header_line(4.2, 14.0, status, 0xFFF6A65D),
+        target_header_line(
+            6.2,
+            14.0,
+            format!(
+                "进程：{process_file} · 已扫描 {scanned_float_count} · 剩余 {remaining_address_count}"
+            ),
+            0xFFF6A65D,
+        ),
     ];
-    shapes.extend(if status.contains("等待准备") {
-        target_finder_keyboard_help(TargetFinderPhase::AwaitInitialScan).to_vec()
-    } else if status.contains("初筛中") {
-        target_finder_scan_keyboard_help().to_vec()
-    } else if status.contains("批量筛选") {
-        target_finder_keyboard_help(TargetFinderPhase::BulkFilter).to_vec()
-    } else if status.contains("选择流程") {
-        target_finder_keyboard_help(TargetFinderPhase::Selection).to_vec()
-    } else if status.contains("坐标预览") {
-        target_finder_keyboard_help(TargetFinderPhase::Selection).to_vec()
-    } else {
-        target_finder_keyboard_help(TargetFinderPhase::RecordTrail).to_vec()
-    });
+    let detail = match step {
+        TargetOverlayStep::RecordTrail => match player_position {
+            Some([x, y, z]) => format!(
+                "已记录 {} 点 · 自身 XYZ {x:.2}, {y:.2}, {z:.2}",
+                points.len()
+            ),
+            None => "自身坐标读取失败".to_owned(),
+        },
+        TargetOverlayStep::BulkFilter | TargetOverlayStep::Selection => guide
+            .map(|guide| {
+                let [x, y, z] = guide.geometry.center;
+                format!("中心 XYZ {x:.2}, {y:.2}, {z:.2} · 半径 {:.1}", guide.radius)
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    shapes.push(target_header_line(8.3, 13.0, detail, 0xFFF6A65D));
+    for (index, help) in step.help().iter().enumerate() {
+        shapes.push(target_header_line(
+            10.5 + index as f32 * 2.0,
+            13.0,
+            *help,
+            0xFFF6A65D,
+        ));
+    }
+
+    if points.is_empty() && candidate.is_none() {
+        return shapes;
+    }
+
     let matrix = read_chain_f32_values(handle, matrix_address, matrix_offsets, 16)
         .ok()
         .and_then(|values| <[f32; 16]>::try_from(values).ok());
@@ -720,49 +797,69 @@ fn target_world_shapes(
             (window.client_top + screen_y) / window.screen_height * 100.0,
         ))
     };
+    let line = |a: (f32, f32), b: (f32, f32), color| OverlayShape::Line {
+        x1: a.0,
+        y1: a.1,
+        x2: b.0,
+        y2: b.1,
+        thickness: 1.5,
+        color,
+    };
     let projected = points
         .iter()
-        .enumerate()
-        .filter_map(|(index, point)| project(*point).map(|position| (index, position)))
+        .map(|point| project(*point))
         .collect::<Vec<_>>();
     for pair in projected.windows(2) {
-        shapes.push(OverlayShape::Line {
-            x1: pair[0].1.0,
-            y1: pair[0].1.1,
-            x2: pair[1].1.0,
-            y2: pair[1].1.1,
-            thickness: 1.5,
-            color: 0xCCF6A65D,
-        });
+        if let (Some(a), Some(b)) = (pair[0], pair[1]) {
+            shapes.push(line(a, b, 0xCCF6A65D));
+        }
     }
-    if candidate.is_none()
-        && let Some((index, [x, y, z])) = points.iter().enumerate().next_back()
+    if projected.len() >= 3
+        && let (Some(first), Some(last)) = (projected[0], projected[projected.len() - 1])
     {
-        shapes.push(OverlayShape::OutlinedCenteredText {
-            y: 8.7,
-            size: 13.0,
-            text: format!("最近轨迹点 #{} · X {x:.2}  Y {y:.2}  Z {z:.2}", index + 1),
-            color: 0xFFF6A65D,
-        });
+        shapes.push(line(last, first, 0x88F6A65D));
     }
-    if projected.len() >= 3 {
-        let first = projected[0].1;
-        let last = projected[projected.len() - 1].1;
-        shapes.push(OverlayShape::Line {
-            x1: last.0,
-            y1: last.1,
-            x2: first.0,
-            y2: first.1,
-            thickness: 1.5,
-            color: 0x88F6A65D,
-        });
+    if matches!(
+        step,
+        TargetOverlayStep::BulkFilter | TargetOverlayStep::Selection
+    ) && let Some(guide) = guide
+    {
+        for &(a, b) in &guide.geometry.diagonals {
+            if let (Some(a), Some(b)) = (project(a), project(b)) {
+                shapes.push(line(a, b, 0xFFFF5C6C));
+            }
+        }
+        let projected_ring = guide
+            .ring
+            .iter()
+            .map(|point| project(*point))
+            .collect::<Vec<_>>();
+        for pair in projected_ring.windows(2) {
+            if let (Some(a), Some(b)) = (pair[0], pair[1]) {
+                shapes.push(line(a, b, 0xFFFF5C6C));
+            }
+        }
+        if let Some((x, y)) = project(guide.geometry.center) {
+            shapes.push(OverlayShape::FillRect {
+                x: x - 0.15,
+                y: y - 0.15,
+                width: 0.3,
+                height: 0.3,
+                color: 0xFFFF5C6C,
+            });
+        }
     }
     let label_stride = points.len().div_ceil(24).max(1);
     let last_index = points.len().saturating_sub(1);
-    for (index, (x, y)) in projected {
+    for (index, position) in projected.into_iter().enumerate() {
+        let Some((x, y)) =
+            position.filter(|(x, y)| (0.0..=100.0).contains(x) && (0.0..=100.0).contains(y))
+        else {
+            continue;
+        };
         shapes.push(OverlayShape::FillRect {
-            x: (x - 0.25).clamp(0.0, 99.5),
-            y: (y - 0.25).clamp(0.0, 99.5),
+            x: x - 0.25,
+            y: y - 0.25,
             width: 0.5,
             height: 0.5,
             color: 0xFFF6A65D,
@@ -802,12 +899,12 @@ fn target_world_shapes(
                 color: 0xFF5BD6C4,
             });
         } else {
-            shapes.push(OverlayShape::OutlinedCenteredText {
-                y: 8.7,
-                size: 13.0,
-                text: format!("0x{:X} 不在当前视野内", candidate.address),
-                color: 0xFFFFA94D,
-            });
+            shapes.push(target_header_line(
+                14.5,
+                13.0,
+                format!("0x{:X} 不在当前视野内", candidate.address),
+                0xFFFFA94D,
+            ));
         }
     }
     shapes
@@ -1068,8 +1165,7 @@ struct TargetCalibrationState {
     process_file: String,
     camera_spec: (usize, Vec<usize>),
     matrix_spec: (usize, Vec<usize>),
-    preview_handle: TargetProcessHandle,
-    projection_cache: TargetProjectionCache,
+    preview_handle: Arc<TargetProcessHandle>,
     points: Vec<[f32; 3]>,
     candidates: Vec<crate::hack::TargetCoordinateCandidate>,
     scanned_float_count: usize,
@@ -6361,154 +6457,126 @@ impl Editor {
     }
 
     fn update_target_preview(&mut self, _cx: &mut Context<Self>) {
-        let Some((
-            pid,
-            process_file,
-            handle,
-            camera_spec,
-            matrix_spec,
-            mut projection_cache,
-            scanned_float_count,
-            points,
-            phase,
-            message,
-            candidate,
-            index,
-            count,
-            locked_halves,
-            freeze_error,
-        )) = self.target_calibration.as_ref().and_then(|state| {
-            state.preview_ready.then_some((
-                state.pid,
-                state.process_file.clone(),
-                state.preview_handle.raw(),
-                state.camera_spec.clone(),
-                state.matrix_spec.clone(),
-                state.projection_cache,
-                state.scanned_float_count,
-                state.points.clone(),
-                state.phase,
-                state.message.clone(),
-                (state.phase != TargetFinderPhase::RecordTrail)
-                    .then(|| state.candidates.get(state.preview_index).cloned())
-                    .flatten(),
-                state.preview_index,
-                state.candidates.len(),
-                state.locked_halves,
-                state
-                    .freeze_worker
-                    .as_ref()
-                    .and_then(|worker| worker.error.lock().ok()?.clone()),
-            ))
-        })
+        let Some(state) = self
+            .target_calibration
+            .as_ref()
+            .filter(|state| state.preview_ready)
         else {
-            self.overlay.set_shapes(Vec::new());
-            self.overlay.set_enabled(false);
             return;
         };
-        let player = read_chain_f32_values(handle, camera_spec.0, &camera_spec.1, 3)
-            .ok()
-            .and_then(|values| <[f32; 3]>::try_from(values).ok());
-        let mut candidate = candidate;
-        let target_error = candidate.as_mut().and_then(|candidate| {
-            let live = read_chain_f32_values(handle, candidate.address, &[], 3)
-                .ok()
-                .and_then(|values| <[f32; 3]>::try_from(values).ok())
-                .filter(|coordinate| coordinate.iter().all(|value| value.is_finite()));
-            match live {
-                Some(coordinate) => {
-                    candidate.coordinate = coordinate;
-                    None
-                }
-                None => Some(format!("目标地址 0x{:X} 实时读取失败", candidate.address)),
+        let pid = state.pid;
+        let process_file = state.process_file.clone();
+        let handle = Arc::clone(&state.preview_handle);
+        let camera_spec = state.camera_spec.clone();
+        let matrix_spec = state.matrix_spec.clone();
+        let points = state.points.clone();
+        let phase = state.phase;
+        let count = state.candidates.len();
+        let index = state.preview_index;
+        let mut candidate = matches!(
+            phase,
+            TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection
+        )
+        .then(|| state.candidates.get(index).cloned())
+        .flatten();
+        let scanned_float_count = state.scanned_float_count;
+        let freeze_error = state
+            .freeze_worker
+            .as_ref()
+            .map(|worker| Arc::clone(&worker.error));
+        let mut projection_cache = TargetProjectionCache::default();
+        let guide = state
+            .scan
+            .as_ref()
+            .and_then(|scan| TargetWorldGuide::new(&points, scan.center_range()));
+        let step = if self.target_job.is_some() {
+            TargetOverlayStep::CenterFilter
+        } else {
+            match phase {
+                TargetFinderPhase::AwaitInitialScan => TargetOverlayStep::Ready,
+                TargetFinderPhase::RecordTrail => TargetOverlayStep::RecordTrail,
+                TargetFinderPhase::BulkFilter => TargetOverlayStep::BulkFilter,
+                TargetFinderPhase::Selection => TargetOverlayStep::Selection,
             }
-        });
-        if let (Some(candidate), Some(state)) =
-            (candidate.as_ref(), self.target_calibration.as_mut())
-            && let Some(saved) = state.candidates.get_mut(index)
-        {
-            saved.coordinate = candidate.coordinate;
-        }
-        let status = match phase {
-            TargetFinderPhase::AwaitInitialScan => {
-                message.unwrap_or_else(|| "等待准备 · 按住小键盘 / 再松开 * 开始初筛".to_owned())
-            }
-            TargetFinderPhase::RecordTrail => {
-                message.unwrap_or_else(|| format!("轨迹记录 · 已记录 {} 点", points.len()))
-            }
-            TargetFinderPhase::BulkFilter => {
-                if let Some(message) = message {
-                    message
-                } else if count == 0 {
-                    "批量筛选 · 当前没有候选地址".to_owned()
+        };
+        let status = state.message.clone().unwrap_or_else(|| match step {
+            TargetOverlayStep::Ready => "准备好后开始".to_owned(),
+            TargetOverlayStep::RecordTrail => "围绕目标记录标记点".to_owned(),
+            TargetOverlayStep::BulkFilter | TargetOverlayStep::Selection => {
+                if count == 0 {
+                    "当前没有候选地址".to_owned()
                 } else {
-                    let locked = match locked_halves {
+                    let locked = match state.locked_halves {
                         [true, false] => " · 已锁定上半",
                         [false, true] => " · 已锁定下半",
                         [true, true] => " · 已锁定两半",
                         [false, false] => "",
                     };
-                    format!(
-                        "批量筛选 · 当前 {}/{} · Z {:.2}{locked}",
-                        index + 1,
-                        count,
-                        candidate
-                            .as_ref()
-                            .map_or(0.0, |candidate| candidate.coordinate[2]),
-                    )
+                    format!("当前 {}/{}{locked}", index + 1, count)
                 }
             }
-            TargetFinderPhase::Selection => {
-                if let Some(message) = message {
-                    message
-                } else if count == 0 {
-                    "选择流程 · 当前没有候选地址".to_owned()
-                } else {
-                    format!(
-                        "选择流程 · 当前 {}/{} · Z {:.2}",
-                        index + 1,
-                        count,
-                        candidate
-                            .as_ref()
-                            .map_or(0.0, |candidate| candidate.coordinate[2]),
-                    )
-                }
+            _ => "正在过滤候选地址".to_owned(),
+        });
+        let mut source = move || {
+            let player = (step == TargetOverlayStep::RecordTrail)
+                .then(|| {
+                    read_chain_f32_values(handle.raw(), camera_spec.0, &camera_spec.1, 3)
+                        .ok()
+                        .and_then(|values| <[f32; 3]>::try_from(values).ok())
+                })
+                .flatten();
+            let target_error =
+                candidate.as_mut().and_then(|candidate| {
+                    match read_chain_f32_values(handle.raw(), candidate.address, &[], 3)
+                        .ok()
+                        .and_then(|values| <[f32; 3]>::try_from(values).ok())
+                        .filter(|xyz| xyz.iter().all(|v| v.is_finite()))
+                    {
+                        Some(xyz) => {
+                            candidate.coordinate = xyz;
+                            None
+                        }
+                        None => Some(format!("目标地址 0x{:X} 实时读取失败", candidate.address)),
+                    }
+                });
+            let mut shapes = target_world_shapes(
+                step,
+                &status,
+                &process_file,
+                scanned_float_count,
+                count,
+                player,
+                &points,
+                candidate.as_ref(),
+                guide.as_ref(),
+                pid,
+                &mut projection_cache,
+                handle.raw(),
+                matrix_spec.0,
+                &matrix_spec.1,
+            );
+            let freeze_error = freeze_error
+                .as_ref()
+                .and_then(|error| error.lock().ok()?.clone());
+            let errors = [target_error, freeze_error]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            if !errors.is_empty() {
+                shapes.push(target_header_line(
+                    16.5,
+                    13.0,
+                    errors.join(" · "),
+                    0xFFFF5C6C,
+                ));
             }
+            shapes
         };
-        let mut shapes = target_world_shapes(
-            &status,
-            &process_file,
-            scanned_float_count,
-            count,
-            player,
-            &points,
-            candidate.as_ref(),
-            pid,
-            &mut projection_cache,
-            handle,
-            matrix_spec.0,
-            &matrix_spec.1,
-        );
-        if let Some(state) = self.target_calibration.as_mut() {
-            state.projection_cache = projection_cache;
+        if step == TargetOverlayStep::Ready {
+            self.overlay.set_shapes(source());
+        } else {
+            self.overlay.set_frame_source(source);
         }
-        if let Some(error) = target_error {
-            shapes.push(OverlayShape::OutlinedCenteredText {
-                y: 10.2,
-                size: 13.0,
-                text: error,
-                color: 0xFFFF5C6C,
-            });
-        }
-        if let Some(error) = freeze_error {
-            shapes.push(OverlayShape::OutlinedCenteredText {
-                y: 11.2,
-                size: 13.0,
-                text: error,
-                color: 0xFFFF5C6C,
-            });
-        }
-        self.overlay.set_shapes(shapes);
         self.overlay.set_enabled(true);
     }
 
@@ -6552,41 +6620,33 @@ impl Editor {
                             if multiply_released && suppress_multiply_release {
                                 suppress_multiply_release = false;
                             }
-                            this.update_target_preview(cx);
                         } else {
                             let phase = this.target_calibration.as_ref().map(|state| state.phase);
-                            let mut handled = false;
 
                             if divide && multiply_released {
                                 suppress_divide_release = true;
                                 this.advance_target_finder_flow(cx);
-                                handled = true;
                             } else if multiply && divide_released {
                                 suppress_multiply_release = true;
                                 this.previous_target_finder_flow(cx);
-                                handled = true;
                             } else if divide && minus_released {
                                 suppress_divide_release = true;
                                 this.remove_target_candidate_half(TargetCandidateHalf::Upper, cx);
-                                handled = true;
                             } else if divide && plus_released {
                                 suppress_divide_release = true;
                                 this.remove_target_candidate_half(TargetCandidateHalf::Lower, cx);
-                                handled = true;
                             } else if phase == Some(TargetFinderPhase::RecordTrail)
                                 && !divide
                                 && !multiply
                                 && plus_released
                             {
                                 this.edit_target_trail_point(true, cx);
-                                handled = true;
                             } else if phase == Some(TargetFinderPhase::RecordTrail)
                                 && !divide
                                 && !multiply
                                 && minus_released
                             {
                                 this.edit_target_trail_point(false, cx);
-                                handled = true;
                             } else if matches!(
                                 phase,
                                 Some(TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection)
@@ -6595,7 +6655,6 @@ impl Editor {
                                 && plus_released
                             {
                                 this.select_target_preview(true, cx);
-                                handled = true;
                             } else if matches!(
                                 phase,
                                 Some(TargetFinderPhase::BulkFilter | TargetFinderPhase::Selection)
@@ -6604,7 +6663,6 @@ impl Editor {
                                 && minus_released
                             {
                                 this.select_target_preview(false, cx);
-                                handled = true;
                             } else if divide_released {
                                 if suppress_divide_release {
                                     suppress_divide_release = false;
@@ -6617,7 +6675,6 @@ impl Editor {
                                 ) {
                                     this.lock_target_candidate_half(TargetCandidateHalf::Upper, cx);
                                 }
-                                handled = true;
                             } else if multiply_released {
                                 if suppress_multiply_release {
                                     suppress_multiply_release = false;
@@ -6630,11 +6687,6 @@ impl Editor {
                                 ) {
                                     this.lock_target_candidate_half(TargetCandidateHalf::Lower, cx);
                                 }
-                                handled = true;
-                            }
-
-                            if !handled {
-                                this.update_target_preview(cx);
                             }
                         }
                         plus_down = plus;
@@ -6770,8 +6822,7 @@ impl Editor {
                 process_file,
                 camera_spec,
                 matrix_spec,
-                preview_handle,
-                projection_cache: TargetProjectionCache::default(),
+                preview_handle: Arc::new(preview_handle),
                 points: Vec::new(),
                 candidates: Vec::new(),
                 scanned_float_count: 0,
@@ -6809,27 +6860,8 @@ impl Editor {
         let preview_camera_spec = camera_spec.clone();
         let preview_matrix_spec = matrix_spec.clone();
 
-        let mut initial_shapes = vec![
-            OverlayShape::OutlinedCenteredText {
-                y: 2.0,
-                size: 16.0,
-                text: format!("准备自身 XYZ ±{radius:.1} 范围初筛"),
-                color: 0xFFF6A65D,
-            },
-            OverlayShape::OutlinedCenteredText {
-                y: 4.3,
-                size: 15.0,
-                text: format!("进程文件：{name}"),
-                color: 0xFFF6A65D,
-            },
-            target_finder_count_text(0, 0, None),
-        ];
-        initial_shapes.extend(target_finder_scan_keyboard_help());
-        self.overlay.set_shapes(initial_shapes);
-        self.overlay.set_enabled(true);
-
+        let preview_handle = Arc::new(preview_handle);
         let process_file = name.clone();
-        let overlay_process_file = process_file.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let overlay = Arc::clone(&self.overlay);
@@ -6837,6 +6869,23 @@ impl Editor {
         let candidate_progress = Arc::new(AtomicUsize::new(0));
         let worker_scanned_progress = Arc::clone(&scanned_progress);
         let worker_candidate_progress = Arc::clone(&candidate_progress);
+        let worker_overlay = TargetWorkerOverlay {
+            pid,
+            process_file: process_file.clone(),
+            handle: Arc::clone(&preview_handle),
+            camera_spec: camera_spec.clone(),
+            matrix_spec: matrix_spec.clone(),
+            scanned: Arc::clone(&scanned_progress),
+            remaining: Arc::clone(&candidate_progress),
+            cancel: Arc::clone(&cancel),
+        };
+        worker_overlay.publish(
+            &overlay,
+            TargetOverlayStep::InitialScan,
+            format!("自身 XYZ ±{radius:.1} 范围初筛中"),
+            Vec::new(),
+        );
+        self.overlay.set_enabled(true);
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let handle = match open_owned_process_handle(pid) {
@@ -6846,7 +6895,6 @@ impl Editor {
                     return;
                 }
             };
-            let mut projection_cache = TargetProjectionCache::default();
             let mut camera_chain = Vec::with_capacity(camera_spec.1.len() + 1);
             camera_chain.push(camera_spec.0);
             camera_chain.extend(camera_spec.1.iter().copied());
@@ -6866,29 +6914,15 @@ impl Editor {
                     );
                 }
             });
-            let scan = match crate::target_scan::TargetCoordinateScan::scan(
+            let mut scan = match crate::target_scan::TargetCoordinateScan::scan(
                 handle.0,
                 initial_position,
                 radius,
                 center_range,
                 &worker_cancel,
-                |scanned_count, candidate_count| {
-                    worker_scanned_progress.store(scanned_count, Ordering::Release);
-                    worker_candidate_progress.store(candidate_count, Ordering::Release);
-                    overlay.set_shapes(target_world_shapes(
-                        &format!("自身 XYZ ±{radius:.1} 初筛中"),
-                        &overlay_process_file,
-                        scanned_count,
-                        candidate_count,
-                        Some(initial_position),
-                        &[],
-                        None,
-                        pid,
-                        &mut projection_cache,
-                        handle.0,
-                        matrix_spec.0,
-                        &matrix_spec.1,
-                    ));
+                |scanned, remaining| {
+                    worker_scanned_progress.store(scanned, Ordering::Release);
+                    worker_candidate_progress.store(remaining, Ordering::Release);
                 },
             ) {
                 Ok(scan) => scan,
@@ -6902,27 +6936,25 @@ impl Editor {
             if worker_cancel.load(Ordering::Acquire) {
                 return;
             }
-            let mut scan = scan;
             scan.exclude_address(self_coordinate_address);
             let scanned_float_count = scan.scanned_float_count();
-            let candidate_count = scan.candidate_count();
             worker_scanned_progress.store(scanned_float_count, Ordering::Release);
-            worker_candidate_progress.store(candidate_count, Ordering::Release);
+            worker_candidate_progress.store(scan.candidate_count(), Ordering::Release);
             let mut points = Vec::<[f32; 3]>::new();
-            let record_status =
-                "轨迹记录 · 松开 + 记录 · 松开 - 撤销 · 按住 / 再松开 * 筛选".to_owned();
+            let mut status = "围绕目标记录标记点".to_owned();
+            worker_overlay.publish(
+                &overlay,
+                TargetOverlayStep::RecordTrail,
+                status.clone(),
+                points.clone(),
+            );
             let mut plus_was_down = target_finder_add_down();
             let mut minus_was_down = target_finder_subtract_down();
             let mut multiply_was_down = target_finder_multiply_down();
-            let mut last_overlay_update = std::time::Instant::now();
-            let (player, consume_divide_release) = loop {
+            let consume_divide_release = loop {
                 if worker_cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let player = read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
-                    .ok()
-                    .and_then(|values| <[f32; 3]>::try_from(values).ok())
-                    .filter(|position| position.iter().all(|value| value.is_finite()));
                 let plus = target_finder_add_down();
                 let minus = target_finder_subtract_down();
                 let divide = target_finder_divide_down();
@@ -6930,63 +6962,64 @@ impl Editor {
                 let plus_released = plus_was_down && !plus;
                 let minus_released = minus_was_down && !minus;
                 let multiply_released = multiply_was_down && !multiply;
-                let mut status = record_status.clone();
+                let mut changed = false;
                 if divide && multiply_released {
                     match crate::target_scan::validate_trail(&points) {
-                        Ok(()) => break (player, true),
-                        Err(error) => status = error,
+                        Ok(()) => break true,
+                        Err(error) => {
+                            status = error;
+                            changed = true;
+                        }
                     }
                 } else if !divide && !multiply {
-                    if plus_released && let Some(player) = player {
-                        points.push(player);
+                    if plus_released {
+                        match read_chain_f32_values(handle.0, camera_spec.0, &camera_spec.1, 3)
+                            .ok()
+                            .and_then(|values| <[f32; 3]>::try_from(values).ok())
+                            .filter(|xyz| xyz.iter().all(|v| v.is_finite()))
+                        {
+                            Some(player) => {
+                                points.push(player);
+                                status = "围绕目标记录标记点".to_owned();
+                            }
+                            None => status = "自身坐标读取失败".to_owned(),
+                        }
+                        changed = true;
                     }
                     if minus_released {
                         points.pop();
+                        status = "围绕目标记录标记点".to_owned();
+                        changed = true;
                     }
                 }
-                if last_overlay_update.elapsed() >= std::time::Duration::from_millis(16) {
-                    overlay.set_shapes(target_world_shapes(
-                        &status,
-                        &overlay_process_file,
-                        scanned_float_count,
-                        candidate_count,
-                        player,
-                        &points,
-                        None,
-                        pid,
-                        &mut projection_cache,
-                        handle.0,
-                        matrix_spec.0,
-                        &matrix_spec.1,
-                    ));
-                    last_overlay_update = std::time::Instant::now();
+                if changed {
+                    worker_overlay.publish(
+                        &overlay,
+                        TargetOverlayStep::RecordTrail,
+                        status.clone(),
+                        points.clone(),
+                    );
                 }
                 plus_was_down = plus;
                 minus_was_down = minus;
                 multiply_was_down = multiply;
                 std::thread::sleep(std::time::Duration::from_millis(8));
             };
-
             let scan = Arc::new(scan);
-            overlay.set_shapes(target_world_shapes(
-                "正在按标记点中心范围筛选候选地址",
-                &overlay_process_file,
-                scanned_float_count,
-                candidate_count,
-                player,
-                &points,
-                None,
-                pid,
-                &mut projection_cache,
-                handle.0,
-                matrix_spec.0,
-                &matrix_spec.1,
-            ));
+            worker_overlay.publish(
+                &overlay,
+                TargetOverlayStep::CenterFilter,
+                "正在按标记点中心范围过滤候选地址".to_owned(),
+                points.clone(),
+            );
             let (candidates, search_error) =
                 match scan.search_polygon(handle.0, &points, &worker_cancel) {
                     Ok(candidates) => (candidates, None),
                     Err(error) => (Vec::new(), Some(error)),
                 };
+            if worker_cancel.load(Ordering::Acquire) {
+                return;
+            }
             let _ = sender.send(Ok(TargetLookupOutput {
                 candidates,
                 points,
@@ -7011,7 +7044,6 @@ impl Editor {
             camera_spec: preview_camera_spec,
             matrix_spec: preview_matrix_spec,
             preview_handle,
-            projection_cache: TargetProjectionCache::default(),
             points: Vec::new(),
             candidates: Vec::new(),
             scanned_float_count: 0,
@@ -10972,6 +11004,45 @@ mod tests {
     use super::{Editor, parse_color, resolve_value_source, set_f32_field, shift_address_value};
     use crate::model::{Edge, Graph, NodeKind, ValueType};
     use std::collections::HashSet;
+
+    #[test]
+    fn target_overlay_step_ignores_status_keywords_and_separates_header_rows() {
+        use super::{TargetOverlayStep, TargetProjectionCache, target_world_shapes};
+        use crate::overlay::OverlayShape;
+        let shapes = target_world_shapes(
+            TargetOverlayStep::BulkFilter,
+            "已锁定候选列表上半地址",
+            "game.exe",
+            100,
+            20,
+            None,
+            &[],
+            None,
+            None,
+            0,
+            &mut TargetProjectionCache::default(),
+            windows::Win32::Foundation::HANDLE::default(),
+            0,
+            &[],
+        );
+        let rows = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                OverlayShape::OutlinedCenteredText { y, text, .. } if !text.is_empty() => {
+                    Some((*y, text))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(rows[0].1.contains("步骤 5/6"));
+        assert!(rows.iter().any(|(_, text)| text.contains("锁/解上半")));
+        assert!(
+            !rows
+                .iter()
+                .any(|(_, text)| text.contains("记录") || text.contains("撤销"))
+        );
+        assert!(rows.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 2.0));
+    }
 
     #[test]
     fn color_parser_accepts_hex_and_rejects_out_of_range() {
