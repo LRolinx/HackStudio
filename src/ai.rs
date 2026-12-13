@@ -367,15 +367,18 @@ pub fn start_chat(
 
 /// 测试连接：发一条最短的问候，验证 Key/BaseURL/模型是否可用。
 pub fn start_test(settings: AiSettings) -> AiJob {
-    spawn_job(move || {
-        complete(
-            &settings,
-            &[],
-            "这是一次连接测试，请只回复两个字符：OK",
-            &Graph::new(),
-            None,
-        )
-    })
+    spawn_job(move || test_connection(&settings))
+}
+
+fn test_connection(settings: &AiSettings) -> Result<String, String> {
+    if !settings.is_configured() {
+        return Err("请先在 AI 设置中填写 Base URL、模型和 API Key".to_owned());
+    }
+    request_completion(
+        settings,
+        "Reply with OK.",
+        &[ChatMessage::user("这是一次连接测试，请只回复两个字符：OK")],
+    )
 }
 
 /// 同步执行一次对话补全（内部使用，也在测试连接里调用）。
@@ -1755,6 +1758,14 @@ pub fn auto_layout(graph: &mut Graph) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "使用本机已保存的 AI 配置，可能产生 API 费用"]
+    fn live_saved_connection() {
+        let result = super::test_connection(&super::AiSettings::load());
+        assert!(result.is_ok(), "AI 请求失败");
+        assert!(result.unwrap().trim().eq_ignore_ascii_case("OK"), "未收到 OK");
+    }
+
     use super::*;
 
     #[test]

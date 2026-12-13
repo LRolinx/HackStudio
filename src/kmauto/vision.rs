@@ -462,8 +462,34 @@ fn match_gray_template(screen: &GrayImage, template: &GrayImage) -> Option<(i32,
         return None;
     }
 
+    let gray = template.as_raw()[0];
+    if template.as_raw().iter().all(|&value| value == gray) {
+        // 纯色没有可用于相关性计算的方差，只接受完整相同的矩形。
+        let mut heights = vec![0u32; screen.width() as usize];
+        for (y, row) in screen.rows().enumerate() {
+            let mut run = 0;
+            for (x, (height, pixel)) in heights.iter_mut().zip(row).enumerate() {
+                *height = if pixel[0] == gray { *height + 1 } else { 0 };
+                run = if *height >= template.height() { run + 1 } else { 0 };
+                if run == template.width() {
+                    return Some((
+                        (x as u32 + 1 - run) as i32,
+                        (y as u32 + 1 - template.height()) as i32,
+                        1.0,
+                    ));
+                }
+            }
+        }
+        return None;
+    }
     let screen_area = u64::from(screen.width()) * u64::from(screen.height());
     let template_area = u64::from(template.width()) * u64::from(template.height());
+    // 小模板缩放后可能丢失全部纹理。按实际候选数估算原尺寸匹配成本。
+    let candidates = u64::from(screen.width() - template.width() + 1)
+        * u64::from(screen.height() - template.height() + 1);
+    if candidates <= 60_000_000 / template_area || template_area <= 16 {
+        return best_match(screen, template).map(|(x, y, score)| (x as i32, y as i32, score));
+    }
     let scale_for_template = ((template_area as f64 / 1200.0).sqrt().ceil() as u32).max(1);
     let operations = (screen_area as f64 * template_area as f64 / 60_000_000.0)
         .sqrt()
@@ -1574,6 +1600,24 @@ mod tests {
     use image::{GrayImage, Luma, Rgb, Rgba};
 
     #[test]
+    fn solid_template_requires_a_complete_rectangle() {
+        let mut screen = GrayImage::new(10, 9);
+        let template = GrayImage::from_pixel(4, 3, Luma([93]));
+        image::imageops::replace(&mut screen, &template, 6, 6);
+        assert_eq!(match_gray_template(&screen, &template), Some((6, 6, 1.0)));
+        screen.put_pixel(7, 7, Luma([92]));
+        assert_eq!(match_gray_template(&screen, &template), None);
+    }
+
+    #[test]
+    fn tiny_checkerboard_at_screen_edge() {
+        let mut screen = GrayImage::new(21, 17);
+        let template = GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap();
+        image::imageops::replace(&mut screen, &template, 19, 15);
+        assert_eq!(match_gray_template(&screen, &template), Some((19, 15, 1.0)));
+        assert_eq!(match_gray_template(&GrayImage::new(21, 17), &template), None);
+    }
+    #[test]
     fn screen_preview_render_image_resizes_and_converts_to_bgra() {
         let source = RgbaImage::from_pixel(8, 4, Rgba([10, 20, 30, 255]));
         let rendered = screen_preview_render_image(source, 4).unwrap();
@@ -2569,7 +2613,7 @@ mod tests {
             &[],
         );
         assert!(missing.is_err());
-        // 全常数模板方差为 0，匹配返回 None（与旧 best_match 语义一致）。
+        // 画面中不存在与模板完全相同的纯色区域。
         let constant = GrayImage::from_pixel(8, 8, Luma([9]));
         let path = write_test_png("constant-template", &constant);
         let found = find_image_in_scene(path.to_str().unwrap(), &[], Some(&scene), &[]).unwrap();

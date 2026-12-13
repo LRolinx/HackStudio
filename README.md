@@ -29,6 +29,12 @@ HackStudio 是一个纯 Rust 的 Windows 内存工具与自动化工作台。界
 - 内存后端：保留 64 位地址、多层指针链读写和 Win32 错误信息。
 - KMAuto 支持鼠标、键盘、逻辑、图像处理、CV 识图和系统操作。
 
+### CV 识图
+
+将模板图片接到「图像」输入，待搜索的图像接到「画面」。画面留空时，运行时逐屏截图搜索。将「找到」和「未找到」接到各自的下一步。
+
+识图按灰度匹配。小图标和计算量较小的区域直接按原尺寸搜索，大图先缩小定位再精查。纯色模板只接受整块灰度完全一致的区域，相似度调低也不会放宽这个条件。同一画面内有多个相同纯色区域时，优先返回最靠上、同一行最靠左的位置。
+
 
 ## 界面预览
 
@@ -262,7 +268,7 @@ cargo test --release --locked perf_memory -- --ignored --nocapture
 | Google Gemini | Gemini generateContent | `https://generativelanguage.googleapis.com/v1beta` |
 | Ollama 本地 | OpenAI 兼容 | `http://127.0.0.1:11434/v1` |
 
-网络请求由系统自带的 WinHTTP 完成，不依赖额外的网络库；“测试连接”会真实请求一次 API 并显示错误信息。
+网络请求使用系统自带的 WinHTTP。「测试连接」会向当前模型发送一次固定的 OK 测试请求，不附带画布、聊天历史或自定义系统提示。开发时可运行 `cargo test live_saved_connection -- --ignored` 验证已保存的配置，调用可能产生费用。
 
 AI 回复里附带的 ```json 指令块会被解析成节点图操作（`add_node` / `update_node` / `remove_node` / `connect` / `layout` / `run` 等），即使模型只返回普通文字也不会破坏画布；关闭“自动应用”时会先显示待应用改动，确认后才写入。
 
