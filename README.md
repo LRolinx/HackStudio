@@ -106,8 +106,9 @@ cargo test --release --locked perf_memory -- --ignored --nocapture
 - 点击节点里的颜色色块：打开 HDR 风格颜色选择器。
 - 点击“F5 运行”：启动节点流程和绘制；再次点击“F5 停止”结束。
 - `F5`：启动节点流程并开始 GPU 绘制，再次按下停止流程并关闭绘制。
+- 画布中按 `Ctrl+A` 全选，`Ctrl+C` 复制，`Ctrl+V` 在鼠标处粘贴。可以切换到另一个工作区再粘贴。复制分组会带上框内节点，保留所复制节点之间的连线和相对位置。目标工作区已有同类开始节点时跳过该入口及相关连线。
 - `Delete` / `Backspace`：删除所选节点或连线。
-- `F`：适应全部节点。
+- 画布获得焦点时按 `F` 适应全部节点。输入文字时，`F`、空格、退格和删除键只操作文本。
 - `Ctrl+O` / `Ctrl+S`：打开文件、保存当前工作区。
 - `Ctrl+J`：展开 / 收起右侧 AI 聊天面板。
 - `Ctrl+,`：打开 AI 设置弹窗。
@@ -310,6 +311,7 @@ AI 回复里附带的 ```json 指令块会被解析成节点图操作（`add_nod
 src/main.rs      原生窗口与启动
 src/shell.rs     工作区列表、切换和关闭检查
 src/editor/workspace.rs 工作区读写、旧流程导入和视图切换
+src/editor/clipboard.rs 工作区共享节点剪贴板
 src/editor/automation.rs 自动化节点菜单、参数编辑与图像编辑器
 src/canvas_core.rs 画布几何、网格与连线
 src/editor.rs    无限画布、节点、连线和节点内参数编辑

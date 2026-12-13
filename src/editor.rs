@@ -13,6 +13,7 @@ mod workspace;
 pub(crate) use workspace::{WorkspaceEvent, WorkspaceFile};
 mod automation;
 mod base_finder;
+mod clipboard;
 mod pointer_list;
 mod self_finder;
 use automation::import_kmflow;
@@ -2970,9 +2971,41 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
-        if key == "space" {
+        let canvas_focused = self.focus_handle.is_focused(window)
+            && !self.palette_open
+            && !self.process_picker_open
+            && self.color_picker.is_none();
+        if canvas_focused && key == "space" {
             self.space_held = true;
             return;
+        }
+        if command
+            && !event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.alt
+            && canvas_focused
+        {
+            match key.as_str() {
+                "c" => {
+                    self.copy_nodes(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    self.paste_nodes(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "a" => {
+                    self.selected_nodes = self.graph.nodes.iter().map(|n| n.id).collect();
+                    self.selected = self.graph.nodes.first().map(|n| n.id);
+                    self.selected_edge = None;
+                    self.editing_field = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
         if command && key == "," {
             self.open_ai_settings(window, cx);
@@ -2994,18 +3027,18 @@ impl Editor {
             cx.stop_propagation();
             return;
         }
-        if command && key == "0" {
+        if canvas_focused && command && key == "0" {
             self.fit_graph(self.canvas_size.0, self.canvas_size.1);
             cx.notify();
             cx.stop_propagation();
             return;
         }
-        if key == "delete" || key == "backspace" {
+        if canvas_focused && (key == "delete" || key == "backspace") {
             self.delete_selected(cx);
             cx.stop_propagation();
             return;
         }
-        if key == "f" {
+        if canvas_focused && key == "f" && !event.keystroke.modifiers.modified() {
             self.fit_graph(self.canvas_size.0, self.canvas_size.1);
             cx.notify();
             return;
@@ -3016,6 +3049,7 @@ impl Editor {
             self.color_picker = None;
             self.editing_field = None;
             self.drag = None;
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
@@ -3168,7 +3202,8 @@ impl Editor {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.focus_editor(window, cx);
                     let pointer = this.canvas_position(event);
                     this.pointer = pointer;
                     this.palette_open = false;
@@ -3472,7 +3507,8 @@ impl Editor {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus_editor(window, cx);
                     this.handle_node_pointer_down(id, event, false, cx);
                 }),
             )
@@ -3486,7 +3522,8 @@ impl Editor {
                     .bg(rgb(COLOR_CARD))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.focus_editor(window, cx);
                             this.handle_node_pointer_down(id, event, true, cx);
                         }),
                     )
@@ -3705,7 +3742,8 @@ impl Editor {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus_editor(window, cx);
                     // Let the canvas handle panning and wire selection through the group.
                     if this.space_held || this.edge_at(this.canvas_position(event)).is_some() {
                         return;
@@ -3725,7 +3763,8 @@ impl Editor {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.focus_editor(window, cx);
                             this.handle_node_pointer_down(id, event, true, cx);
                         }),
                     )
@@ -3862,7 +3901,8 @@ impl Editor {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus_editor(window, cx);
                     this.handle_node_pointer_down(id, event, false, cx);
                 }),
             )
@@ -3876,7 +3916,8 @@ impl Editor {
                     .bg(rgb(node.kind.accent()))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.focus_editor(window, cx);
                             this.handle_node_pointer_down(id, event, true, cx);
                         }),
                     )
