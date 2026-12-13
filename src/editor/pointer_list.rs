@@ -385,15 +385,19 @@ impl Editor {
             .py(px(12.))
             .child(
                 line()
-                    .child(div().text_size(px(16.)).child("指针扫描器"))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(div().flex_none().text_size(px(16.)).child("指针扫描器"))
                     .child(
                         div()
+                            .min_w(px(0.))
+                            .truncate()
                             .text_color(rgb(COLOR_MUTED))
                             .text_size(px(12.))
                             .child(settings.process.clone()),
                     ),
             )
-            .child(actions);
+            .child(actions.flex_none());
         let mut headings = div()
             .flex()
             .h(px(31.))

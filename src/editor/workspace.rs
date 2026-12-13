@@ -124,69 +124,78 @@ impl Editor {
     pub(super) fn new_graph(&mut self, cx: &mut Context<Self>) {
         cx.emit(WorkspaceEvent::New);
     }
-    pub(super) fn open_graph(&mut self, cx: &mut Context<Self>) {
-        let _dialog = crate::ui_dialog::DialogGuard::new();
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "工作区及旧流程",
-                &["hackspace", "hackflow", "kmflow", "json"],
-            )
-            .pick_file()
-        {
-            cx.emit(WorkspaceEvent::Open(path));
-        }
+    pub(super) fn open_graph(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Task<()> {
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window).add_filter(
+            "工作区及旧流程",
+            &["hackspace", "hackflow", "kmflow", "json"],
+        );
+        cx.spawn(async move |this, cx| {
+            let _guard = crate::ui_dialog::DialogGuard::new();
+            if let Some(file) = dialog.pick_file().await {
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(WorkspaceEvent::Open(file.path().to_owned()))
+                });
+            }
+        })
     }
-    pub(super) fn save_graph(&mut self, cx: &mut Context<Self>) {
-        self.save_graph_with_dialog(cx);
-    }
-    pub(super) fn save_graph_with_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        let path = if let Some(path) = &self.current_path
-            && path
-                .extension()
+    pub(crate) fn save_graph(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<bool> {
+        if let Some(path) = self.current_path.clone().filter(|p| {
+            p.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("hackspace"))
-        {
-            path.clone()
-        } else {
-            let _dialog = crate::ui_dialog::DialogGuard::new();
-            let name = self
-                .graph
-                .name
-                .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
-            let Some(mut path) = rfd::FileDialog::new()
-                .add_filter("HackStudio 工作区", &["hackspace"])
-                .set_file_name(format!("{name}.hackspace"))
-                .save_file()
-            else {
+        }) {
+            return gpui::Task::ready(self.write_workspace(path, cx));
+        }
+        let name = self
+            .graph
+            .name
+            .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .add_filter("HackStudio 工作区", &["hackspace"])
+            .set_file_name(format!("{name}.hackspace"));
+        cx.spawn(async move |this, cx| {
+            let _guard = crate::ui_dialog::DialogGuard::new();
+            let Some(file) = dialog.save_file().await else {
                 return false;
             };
-            if !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("hackspace"))
-            {
-                path.as_mut_os_string().push(".hackspace");
-                if path.exists() {
-                    self.status = "工作区已存在，请更换名称".into();
-                    cx.notify();
-                    return false;
-                }
-            }
-            if crate::app_state::AppState::load()
-                .workspace_paths
-                .iter()
-                .any(|p| {
-                    p == &path
-                        || (path.exists()
-                            && path
-                                .canonicalize()
-                                .is_ok_and(|a| p.canonicalize().ok().as_ref() == Some(&a)))
-                })
-            {
-                self.status = "该工作区已打开，请更换名称".into();
+            this.update(cx, |this, cx| this.save_as(file.path().to_owned(), cx))
+                .unwrap_or(false)
+        })
+    }
+    fn save_as(&mut self, mut path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("hackspace"))
+        {
+            path.as_mut_os_string().push(".hackspace");
+            if path.exists() {
+                self.status = "工作区已存在，请更换名称".into();
                 cx.notify();
                 return false;
             }
-            path
-        };
+        }
+        if crate::app_state::AppState::load()
+            .workspace_paths
+            .iter()
+            .any(|p| {
+                p == &path
+                    || (path.exists()
+                        && path
+                            .canonicalize()
+                            .is_ok_and(|a| p.canonicalize().ok().as_ref() == Some(&a)))
+            })
+        {
+            self.status = "该工作区已打开，请更换名称".into();
+            cx.notify();
+            return false;
+        }
+        self.write_workspace(path, cx)
+    }
+    fn write_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         let data = WorkspaceFile {
             workspace_version: 1,
             note: self.note.clone(),

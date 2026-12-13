@@ -1627,10 +1627,6 @@ impl Editor {
         self.graph != *self.saved_graph || self.note != self.saved_note
     }
 
-    pub(crate) fn save_for_close(&mut self, cx: &mut Context<Self>) -> bool {
-        !self.has_unsaved_changes() || self.save_graph_with_dialog(cx)
-    }
-
     fn sync_runtime_graph(&self) {
         if let Some(runtime) = self.runtime.as_ref() {
             let _ = runtime.update_graph(self.graph.clone());
@@ -3014,12 +3010,12 @@ impl Editor {
             return;
         }
         if command && key == "s" {
-            self.save_graph(cx);
+            self.save_graph(window, cx).detach();
             cx.stop_propagation();
             return;
         }
         if command && key == "o" {
-            self.open_graph(cx);
+            self.open_graph(window, cx).detach();
             cx.stop_propagation();
             return;
         }
@@ -3058,6 +3054,14 @@ impl Editor {
 
     fn render_canvas(&mut self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
         self.canvas_size = (width, height);
+        if let Some(picker) = &mut self.color_picker {
+            picker.left = picker
+                .left
+                .clamp(8.0, (width - PICKER_WIDTH - 8.0).max(8.0));
+            picker.top = picker
+                .top
+                .clamp(8.0, (height - PICKER_HEIGHT - 8.0).max(8.0));
+        }
         if self.pending_initial_fit && width > 200.0 {
             self.fit_graph(width, height);
             self.pending_initial_fit = false;
@@ -3423,9 +3427,6 @@ impl Editor {
             );
         }
 
-        if self.color_picker.is_some() {
-            canvas_layer = canvas_layer.child(self.render_color_picker(cx));
-        }
         canvas_layer = canvas_layer.child(self.render_minimap(width, height));
         canvas_layer
             .child(
@@ -3445,6 +3446,9 @@ impl Editor {
                         self.status
                     )),
             )
+            .when(self.color_picker.is_some(), |layer| {
+                layer.child(self.render_color_picker(cx))
+            })
             .when(self.palette_open, |layer| {
                 layer.child(self.render_context_menu(cx))
             })
@@ -8517,14 +8521,7 @@ impl Editor {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            this.open_color_picker(
-                                node_id,
-                                target,
-                                left.clamp(8.0, (this.canvas_size.0 - 310.0).max(8.0)),
-                                top.clamp(8.0, (this.canvas_size.1 - PICKER_HEIGHT).max(8.0)),
-                                window,
-                                cx,
-                            );
+                            this.open_color_picker(node_id, target, left, top, window, cx);
                             cx.stop_propagation();
                         }),
                     ),
@@ -8543,26 +8540,41 @@ impl Editor {
         cx.notify();
     }
 
-    fn choose_image_path(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
-        let path = {
-            let _dialog = crate::ui_dialog::DialogGuard::new();
-            rfd::FileDialog::new()
-                .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
-                .pick_file()
-        };
-        let Some(path) = path else {
-            return;
-        };
-        let text = path.to_string_lossy().into_owned();
-        if let Some(node) = self.graph.node_mut(id) {
-            if let NodeKind::ImageOverlay { path, .. } = &mut node.kind {
+    fn choose_image_path(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_image(id, window, cx, |kind, text| {
+            if let NodeKind::ImageOverlay { path, .. } = kind {
                 *path = text;
             }
-        }
-        self.overlay.update_graph(&self.graph);
-        self.sync_runtime_graph();
-        self.status = "图片路径已更新".to_owned();
-        cx.notify();
+        });
+    }
+    fn pick_image(
+        &self,
+        id: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+        apply: fn(&mut NodeKind, String),
+    ) {
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "gif", "webp"]);
+        cx.spawn(async move |this, cx| {
+            let _guard = crate::ui_dialog::DialogGuard::new();
+            let Some(file) = dialog.pick_file().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(node) = this.graph.node_mut(id) else {
+                    return;
+                };
+                apply(&mut node.kind, file.path().to_string_lossy().into_owned());
+                this.editing_field = None;
+                this.overlay.update_graph(&this.graph);
+                this.sync_runtime_graph();
+                this.status = "图片路径已更新".to_owned();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn node_color(&self, node_id: u64, target: ColorTarget) -> Option<u32> {
@@ -10250,41 +10262,24 @@ impl Editor {
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .text_color(rgb(COLOR_TEXT))
-                                    .child("AI 设置"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(COLOR_MUTED))
-                                    .child(format!(
-                                        "支持 OpenAI 兼容 / Anthropic / Gemini 等主流 API · 配置保存在 {}",
-                                        AiSettings::settings_path().display()
-                                    )),
-                            ),
+                            .text_size(px(16.0))
+                            .text_color(rgb(COLOR_TEXT))
+                            .child("AI 设置"),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(button("ai-test", "测试连接").on_click(cx.listener(
-                                |this, _, _, cx| this.ai_test_connection(cx),
-                            )))
+                            .child(button("ai-test", "测试连接").on_click(
+                                cx.listener(|this, _, _, cx| this.ai_test_connection(cx)),
+                            ))
                             .child(button("ai-cancel", "取消").on_click(cx.listener(
                                 |this, _, window, cx| this.close_ai_settings(window, cx),
                             )))
-                            .child(
-                                button("ai-save", "保存并关闭").on_click(cx.listener(
-                                    |this, _, window, cx| this.save_ai_settings(window, cx),
-                                )),
-                            ),
+                            .child(button("ai-save", "保存并关闭").on_click(cx.listener(
+                                |this, _, window, cx| this.save_ai_settings(window, cx),
+                            ))),
                     ),
             )
             .child(
@@ -10321,22 +10316,18 @@ impl Editor {
                             .w_full()
                             .flex()
                             .gap(px(10.0))
-                            .child(
-                                div().flex_1().child(self.ai_field_row(
-                                    "模型",
-                                    "例如 deepseek-chat",
-                                    &self.ai_model_input,
-                                    cx,
-                                )),
-                            )
-                            .child(
-                                div().w(px(120.0)).child(self.ai_field_row(
-                                    "温度",
-                                    "0.0 ~ 2.0",
-                                    &self.ai_temp_input,
-                                    cx,
-                                )),
-                            ),
+                            .child(div().flex_1().child(self.ai_field_row(
+                                "模型",
+                                "例如 deepseek-chat",
+                                &self.ai_model_input,
+                                cx,
+                            )))
+                            .child(div().w(px(120.0)).child(self.ai_field_row(
+                                "温度",
+                                "0.0 ~ 2.0",
+                                &self.ai_temp_input,
+                                cx,
+                            ))),
                     )
                     .child(self.ai_field_row(
                         "自定义系统提示（可选）",
@@ -10381,13 +10372,13 @@ impl Editor {
                                     } else {
                                         COLOR_BORDER
                                     }))
-                                    .bg(rgb(if auto_apply {
-                                        0x1D3550
-                                    } else {
-                                        COLOR_CARD
-                                    }))
+                                    .bg(rgb(if auto_apply { 0x1D3550 } else { COLOR_CARD }))
                                     .text_size(px(10.0))
-                                    .text_color(rgb(if auto_apply { 0x9BD1FF } else { COLOR_MUTED }))
+                                    .text_color(rgb(if auto_apply {
+                                        0x9BD1FF
+                                    } else {
+                                        COLOR_MUTED
+                                    }))
                                     .cursor_pointer()
                                     .child(if auto_apply { "已开启" } else { "已关闭" })
                                     .on_mouse_down(
@@ -10408,12 +10399,9 @@ impl Editor {
                     .items_center()
                     .justify_between()
                     .pt(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(9.0))
-                            .text_color(rgb(COLOR_MUTED))
-                            .child("提示：本地 Ollama 不需要 API Key；国内网络可优先选择 DeepSeek / 通义千问"),
-                    )
+                    .child(div().text_size(px(9.0)).text_color(rgb(COLOR_MUTED)).child(
+                        "提示：本地 Ollama 不需要 API Key；国内网络可优先选择 DeepSeek / 通义千问",
+                    ))
                     .child(
                         div()
                             .text_size(px(9.0))
@@ -10698,6 +10686,7 @@ impl Editor {
             .bottom(px(14.0))
             .w(px(map_width))
             .h(px(map_height))
+            .overflow_hidden()
             .rounded(px(8.0))
             .border_1()
             .border_color(rgb(COLOR_BORDER))
@@ -10829,14 +10818,12 @@ impl Render for Editor {
                                 button("new-flow", "新建")
                                     .on_click(cx.listener(|this, _, _, cx| this.new_graph(cx))),
                             )
-                            .child(
-                                button("open-flow", "打开")
-                                    .on_click(cx.listener(|this, _, _, cx| this.open_graph(cx))),
-                            )
-                            .child(
-                                button("save-flow", "保存")
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_graph(cx))),
-                            )
+                            .child(button("open-flow", "打开").on_click(cx.listener(
+                                |this, _, window, cx| this.open_graph(window, cx).detach(),
+                            )))
+                            .child(button("save-flow", "保存").on_click(cx.listener(
+                                |this, _, window, cx| this.save_graph(window, cx).detach(),
+                            )))
                             .child(button("fit-flow", "适应").on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.fit_graph(this.canvas_size.0, this.canvas_size.1);

@@ -167,21 +167,11 @@ impl Editor {
                 .child(
                     button(format!("km-image-{id}"), "选择图片").on_click(cx.listener(
                         move |this, _, window, cx| {
-                            let _dialog = crate::ui_dialog::DialogGuard::new();
-                            if let Some(file) = rfd::FileDialog::new()
-                                .set_parent(window)
-                                .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "webp"])
-                                .pick_file()
-                                && let Some(Node {
-                                    kind: NodeKind::KMAuto(kind),
-                                    ..
-                                }) = this.graph.node_mut(id)
-                            {
-                                edit_path(kind, file.to_string_lossy().into_owned());
-                                this.editing_field = None;
-                                this.sync_runtime_graph();
-                                cx.notify();
-                            }
+                            this.pick_image(id, window, cx, |kind, text| {
+                                if let NodeKind::KMAuto(kind) = kind {
+                                    edit_path(kind, text);
+                                }
+                            });
                         },
                     )),
                 );

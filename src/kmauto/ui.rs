@@ -9215,7 +9215,7 @@ impl Workspace {
             (canvas_width - 48.0).max(360.0),
             (canvas_height - 32.0).max(260.0),
         );
-        let toolbar_height = 104.0;
+        let toolbar_height = if panel.2 < 1000.0 { 142.0 } else { 104.0 };
         let footer_height = 26.0;
         let area = (
             panel.0 + 10.0,
@@ -9826,8 +9826,9 @@ impl Workspace {
             .left(px(10.0))
             .top(px(30.0))
             .w(px((panel.2 - 20.0).max(100.0)))
-            .h(px(34.0))
+            .h(px(area.1 - panel.1 - 70.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(5.0));
         let tools = [
@@ -9995,7 +9996,7 @@ impl Workspace {
         let row_two = div()
             .absolute()
             .left(px(10.0))
-            .top(px(68.0))
+            .top(px(area.1 - panel.1 - 36.0))
             .w(px((panel.2 - 20.0).max(100.0)))
             .h(px(30.0))
             .flex()
@@ -10063,9 +10064,11 @@ impl Workspace {
                     .child(format!("{:.0}%", editor.zoom * 100.0)),
             )
             .child(div().flex_1())
-            .child(div().text_size(px(10.0)).text_color(rgb(0x7C8799)).child(
-                "1-7/字母切换工具 · [ ] 尺寸 · Ctrl+Z 撤销 · 拖动边角裁剪 · Enter 应用 · Esc 取消",
-            ))
+            .when(panel.2 >= 1000.0, |row| {
+                row.child(div().text_size(px(10.0)).text_color(rgb(0x7C8799)).child(
+                    "1-7/字母切换工具 · [ ] 尺寸 · Ctrl+Z 撤销 · 拖动边角裁剪 · Enter 应用 · Esc 取消",
+                ))
+            })
             .child(
                 button("image-editor-cancel", "取消").on_click(
                     cx.listener(|this, _, window, cx| this.cancel_image_editor(window, cx)),

@@ -288,17 +288,25 @@ impl Shell {
             .set_buttons(rfd::MessageButtons::YesNoCancel);
         cx.spawn(async move |this, cx| {
             let close = match prompt.show().await {
-                rfd::MessageDialogResult::Yes => this
-                    .update(cx, |this, cx| {
-                        for tab in &this.tabs {
-                            if !tab.editor.update(cx, |e, cx| e.save_for_close(cx)) {
-                                return false;
+                rfd::MessageDialogResult::Yes => loop {
+                    let next = handle.update(cx, |_, window, cx| {
+                        this.update(cx, |this, cx| {
+                            this.tabs
+                                .iter()
+                                .find(|tab| tab.editor.read(cx).has_unsaved_changes())
+                                .map(|tab| tab.editor.update(cx, |e, cx| e.save_graph(window, cx)))
+                        })
+                    });
+                    match next {
+                        Ok(Ok(Some(task))) => {
+                            if !task.await {
+                                break false;
                             }
-                            this.remember(cx);
                         }
-                        true
-                    })
-                    .unwrap_or(false),
+                        Ok(Ok(None)) => break true,
+                        _ => break false,
+                    }
+                },
                 rfd::MessageDialogResult::No => true,
                 _ => false,
             };
