@@ -618,6 +618,83 @@ fn scroll_direction_label(direction: ScrollDirection) -> &'static str {
 }
 
 impl Editor {
+    fn start_automation_position_capture(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.automation_mouse_capture_node.is_some()
+            || !self.graph.node(id).is_some_and(|node| {
+                matches!(
+                    &node.kind,
+                    NodeKind::KMAuto(kind)
+                        if matches!(kind.as_ref(), Kind::MoveMouseSmooth { .. } | Kind::MoveMouseBezier { .. })
+                )
+            })
+        {
+            return;
+        }
+        self.automation_mouse_capture_node = Some(id);
+        self.status = "请移动鼠标并在目标位置按下任意鼠标键（30 秒内）".to_owned();
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let result = executor
+                .spawn(async {
+                    crate::kmauto::execution::wait_for_next_mouse_press(
+                        std::time::Duration::from_secs(30),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.automation_mouse_capture_node != Some(id) {
+                    return;
+                }
+                this.automation_mouse_capture_node = None;
+                let target_exists = this.graph.node(id).is_some_and(|node| {
+                    matches!(
+                        &node.kind,
+                        NodeKind::KMAuto(kind)
+                            if matches!(kind.as_ref(), Kind::MoveMouseSmooth { .. } | Kind::MoveMouseBezier { .. })
+                    )
+                });
+                if !target_exists {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok((x, y)) => {
+                        if let Some(Node {
+                            kind: NodeKind::KMAuto(kind),
+                            ..
+                        }) = this.graph.node_mut(id)
+                        {
+                            match kind.as_mut() {
+                                Kind::MoveMouseSmooth {
+                                    x: target_x,
+                                    y: target_y,
+                                    ..
+                                }
+                                | Kind::MoveMouseBezier {
+                                    x: target_x,
+                                    y: target_y,
+                                    ..
+                                } => {
+                                    *target_x = x;
+                                    *target_y = y;
+                                }
+                                _ => {}
+                            }
+                        }
+                        this.overlay.update_graph(&this.graph);
+                        this.sync_runtime_graph();
+                        this.status = format!("已记录鼠标位置：{x}, {y}");
+                    }
+                    Err(error) => this.status = error,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_automation_image(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(graph) = self.graph.kmauto_graph() else {
             return;
@@ -681,6 +758,29 @@ impl Editor {
                 &spec.value_text,
                 cx,
             ));
+        }
+
+        if matches!(
+            kind,
+            Kind::MoveMouseSmooth { .. } | Kind::MoveMouseBezier { .. }
+        ) {
+            let capturing = self.automation_mouse_capture_node == Some(id);
+            body = body.child(
+                div().px(px(12.0 * self.zoom)).child(
+                    button(
+                        format!("capture-move-position-{id}"),
+                        if capturing {
+                            "等待下一次鼠标按下…"
+                        } else {
+                            "拾取坐标"
+                        },
+                    )
+                    .disabled(self.automation_mouse_capture_node.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_automation_position_capture(id, cx);
+                    })),
+                ),
+            );
         }
 
         let option = option_label(kind);
