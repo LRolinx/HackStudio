@@ -1915,7 +1915,13 @@ pub fn node_width(kind: &NodeKind) -> f32 {
 
 fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
-        NodeKind::KMAuto(_) => 200.0,
+        NodeKind::KMAuto(kind) => match kind.as_ref() {
+            km::NodeKind::MoveMouseSmooth { .. }
+            | km::NodeKind::MoveMouseBezier { .. }
+            | km::NodeKind::DragMouse { .. } => 220.0,
+            km::NodeKind::CompareValues { .. } => 208.0,
+            _ => 200.0,
+        },
         NodeKind::Start => 132.0,
         NodeKind::Loop { .. } => 160.0,
         NodeKind::FlowDispatch { .. }

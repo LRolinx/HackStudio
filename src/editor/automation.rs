@@ -1,8 +1,470 @@
 use super::*;
 use crate::kmauto::{
-    model::{MatchMoveMode, MouseButton as KmButton, NodeKind as Kind},
+    model::{MatchMoveMode, MouseButton as KmButton, NodeKind as Kind, ScrollDirection},
     ui::Workspace,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliderField {
+    WaitMilliseconds,
+    RandomMinDelay,
+    RandomMaxDelay,
+    MouseX,
+    MouseY,
+    MouseDeltaX,
+    MouseDeltaY,
+    MoveMilliseconds,
+    ScrollAmount,
+    MatchThreshold,
+    ImageLevel,
+    ImageRadius,
+    ImageContrast,
+    ResizeWidth,
+    ResizeHeight,
+    ImageFilterRadius,
+    ImageSharpenAmount,
+    ImageBrightness,
+    AdaptiveBlock,
+    AdaptiveC,
+    MoveMatchMilliseconds,
+    RepeatCount,
+    DragMilliseconds,
+    CompareLeft,
+    CompareRight,
+}
+
+pub(super) struct SliderSpec {
+    pub field: SliderField,
+    pub label: &'static str,
+    pub value: f32,
+    pub minimum: f32,
+    pub maximum: f32,
+    pub value_text: String,
+}
+
+fn slider(
+    field: SliderField,
+    label: &'static str,
+    value: f32,
+    minimum: f32,
+    maximum: f32,
+    value_text: String,
+) -> SliderSpec {
+    SliderSpec {
+        field,
+        label,
+        value,
+        minimum,
+        maximum,
+        value_text,
+    }
+}
+
+pub(super) fn slider_specs(kind: &Kind) -> Vec<SliderSpec> {
+    use SliderField as Field;
+
+    match kind {
+        Kind::Wait { milliseconds } => vec![slider(
+            Field::WaitMilliseconds,
+            "等待 · 毫秒",
+            *milliseconds as f32,
+            0.0,
+            30_000.0,
+            milliseconds.to_string(),
+        )],
+        Kind::RandomWait { min_ms, max_ms } => vec![
+            slider(
+                Field::RandomMinDelay,
+                "最小 · 毫秒",
+                *min_ms as f32,
+                0.0,
+                30_000.0,
+                min_ms.to_string(),
+            ),
+            slider(
+                Field::RandomMaxDelay,
+                "最大 · 毫秒",
+                *max_ms as f32,
+                0.0,
+                30_000.0,
+                max_ms.to_string(),
+            ),
+        ],
+        Kind::MoveMouse { x, y } => mouse_position_sliders(*x, *y),
+        Kind::MoveMouseRelative { delta_x, delta_y } => vec![
+            slider(
+                Field::MouseDeltaX,
+                "水平偏移",
+                *delta_x as f32,
+                -5_000.0,
+                5_000.0,
+                delta_x.to_string(),
+            ),
+            slider(
+                Field::MouseDeltaY,
+                "垂直偏移",
+                *delta_y as f32,
+                -5_000.0,
+                5_000.0,
+                delta_y.to_string(),
+            ),
+        ],
+        Kind::MoveMouseSmooth { x, y, milliseconds }
+        | Kind::MoveMouseBezier { x, y, milliseconds } => {
+            let mut sliders = mouse_position_sliders(*x, *y);
+            sliders.push(slider(
+                Field::MoveMilliseconds,
+                "时长 · 毫秒",
+                *milliseconds as f32,
+                1.0,
+                30_000.0,
+                milliseconds.to_string(),
+            ));
+            sliders
+        }
+        Kind::Scroll { amount, .. } => vec![slider(
+            Field::ScrollAmount,
+            "滚动格数",
+            *amount as f32,
+            1.0,
+            100.0,
+            amount.to_string(),
+        )],
+        Kind::FindImage { threshold, .. } => vec![slider(
+            Field::MatchThreshold,
+            "相似度",
+            *threshold,
+            0.0,
+            1.0,
+            format!("{threshold:.2}"),
+        )],
+        Kind::ImageThreshold { level } => vec![slider(
+            Field::ImageLevel,
+            "二值阈值",
+            f32::from(*level),
+            0.0,
+            255.0,
+            level.to_string(),
+        )],
+        Kind::ImageEdges { threshold } => vec![slider(
+            Field::ImageLevel,
+            "边缘阈值",
+            f32::from(*threshold),
+            0.0,
+            255.0,
+            threshold.to_string(),
+        )],
+        Kind::ImageBlur { radius } => vec![slider(
+            Field::ImageRadius,
+            "模糊半径 · px",
+            f32::from(*radius),
+            1.0,
+            8.0,
+            radius.to_string(),
+        )],
+        Kind::ImageContrast { amount } => vec![slider(
+            Field::ImageContrast,
+            "对比度",
+            f32::from(*amount),
+            -100.0,
+            100.0,
+            amount.to_string(),
+        )],
+        Kind::ImageResize { width, height } => vec![
+            slider(
+                Field::ResizeWidth,
+                "宽度 · px",
+                *width as f32,
+                1.0,
+                4_096.0,
+                width.to_string(),
+            ),
+            slider(
+                Field::ResizeHeight,
+                "高度 · px",
+                *height as f32,
+                1.0,
+                4_096.0,
+                height.to_string(),
+            ),
+        ],
+        Kind::ImageMedianBlur { radius }
+        | Kind::ImageDilate { radius }
+        | Kind::ImageErode { radius } => vec![slider(
+            Field::ImageFilterRadius,
+            "滤波半径 · px",
+            f32::from(*radius),
+            1.0,
+            7.0,
+            radius.to_string(),
+        )],
+        Kind::ImageSharpen { amount } => vec![slider(
+            Field::ImageSharpenAmount,
+            "锐化强度",
+            f32::from(*amount),
+            1.0,
+            100.0,
+            amount.to_string(),
+        )],
+        Kind::ImageBrightness { delta } => vec![slider(
+            Field::ImageBrightness,
+            "亮度增量",
+            f32::from(*delta),
+            -100.0,
+            100.0,
+            format!("{delta:+}"),
+        )],
+        Kind::ImageAdaptiveThreshold { block_size, c } => vec![
+            slider(
+                Field::AdaptiveBlock,
+                "块大小 · 奇数",
+                f32::from(*block_size),
+                3.0,
+                51.0,
+                block_size.to_string(),
+            ),
+            slider(
+                Field::AdaptiveC,
+                "偏移 C",
+                f32::from(*c),
+                -50.0,
+                50.0,
+                format!("{c:+}"),
+            ),
+        ],
+        Kind::ImageMorphology { radius, .. } => vec![slider(
+            Field::ImageFilterRadius,
+            "半径 · px",
+            f32::from(*radius),
+            1.0,
+            7.0,
+            radius.to_string(),
+        )],
+        Kind::MatchMoveSettings { milliseconds, .. } => vec![slider(
+            Field::MoveMatchMilliseconds,
+            "移动时长 · 毫秒",
+            *milliseconds as f32,
+            1.0,
+            30_000.0,
+            milliseconds.to_string(),
+        )],
+        Kind::Repeat { count } => vec![repeat_slider(*count, "重复次数")],
+        Kind::RepeatWhile { max_iterations } => {
+            vec![repeat_slider(*max_iterations, "最大循环次数")]
+        }
+        Kind::DragMouse {
+            x, y, milliseconds, ..
+        } => {
+            let mut sliders = mouse_position_sliders(*x, *y);
+            sliders.push(slider(
+                Field::DragMilliseconds,
+                "拖拽时长 · 毫秒",
+                *milliseconds as f32,
+                1.0,
+                30_000.0,
+                milliseconds.to_string(),
+            ));
+            sliders
+        }
+        Kind::CompareValues { left, right, .. } => vec![
+            slider(
+                Field::CompareLeft,
+                "左值",
+                *left as f32,
+                -1_000.0,
+                1_000.0,
+                left.to_string(),
+            ),
+            slider(
+                Field::CompareRight,
+                "右值",
+                *right as f32,
+                -1_000.0,
+                1_000.0,
+                right.to_string(),
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn mouse_position_sliders(x: i32, y: i32) -> Vec<SliderSpec> {
+    use SliderField as Field;
+
+    vec![
+        slider(
+            Field::MouseX,
+            "X 坐标",
+            x as f32,
+            0.0,
+            7_680.0,
+            x.to_string(),
+        ),
+        slider(
+            Field::MouseY,
+            "Y 坐标",
+            y as f32,
+            0.0,
+            4_320.0,
+            y.to_string(),
+        ),
+    ]
+}
+
+fn repeat_slider(value: u32, label: &'static str) -> SliderSpec {
+    slider(
+        SliderField::RepeatCount,
+        label,
+        value as f32,
+        1.0,
+        1_000.0,
+        value.to_string(),
+    )
+}
+
+pub(super) fn slider_value_text(kind: &Kind, field: SliderField) -> Option<String> {
+    slider_specs(kind)
+        .into_iter()
+        .find(|spec| spec.field == field)
+        .map(|spec| spec.value_text)
+}
+
+pub(super) fn set_slider_value(kind: &mut Kind, field: SliderField, value: f32) -> bool {
+    use SliderField as Field;
+
+    if !value.is_finite() {
+        return false;
+    }
+    let value = if field == Field::MatchThreshold {
+        value
+    } else {
+        value.round()
+    };
+    match (kind, field) {
+        (Kind::Wait { milliseconds }, Field::WaitMilliseconds) => {
+            *milliseconds = value.clamp(0.0, 30_000.0) as u64;
+        }
+        (Kind::MoveMouse { x, .. }, Field::MouseX)
+        | (Kind::MoveMouseSmooth { x, .. }, Field::MouseX)
+        | (Kind::MoveMouseBezier { x, .. }, Field::MouseX)
+        | (Kind::DragMouse { x, .. }, Field::MouseX) => {
+            *x = value.clamp(0.0, 7_680.0) as i32;
+        }
+        (Kind::MoveMouse { y, .. }, Field::MouseY)
+        | (Kind::MoveMouseSmooth { y, .. }, Field::MouseY)
+        | (Kind::MoveMouseBezier { y, .. }, Field::MouseY)
+        | (Kind::DragMouse { y, .. }, Field::MouseY) => {
+            *y = value.clamp(0.0, 4_320.0) as i32;
+        }
+        (Kind::MoveMouseRelative { delta_x, .. }, Field::MouseDeltaX) => {
+            *delta_x = value.clamp(-5_000.0, 5_000.0) as i32;
+        }
+        (Kind::MoveMouseRelative { delta_y, .. }, Field::MouseDeltaY) => {
+            *delta_y = value.clamp(-5_000.0, 5_000.0) as i32;
+        }
+        (
+            Kind::MoveMouseSmooth { milliseconds, .. } | Kind::MoveMouseBezier { milliseconds, .. },
+            Field::MoveMilliseconds,
+        ) => *milliseconds = value.clamp(1.0, 30_000.0) as u64,
+        (Kind::Scroll { amount, .. }, Field::ScrollAmount) => {
+            *amount = value.clamp(1.0, 100.0) as u32;
+        }
+        (Kind::FindImage { threshold, .. }, Field::MatchThreshold) => {
+            *threshold = value.clamp(0.0, 1.0);
+        }
+        (Kind::ImageThreshold { level }, Field::ImageLevel)
+        | (Kind::ImageEdges { threshold: level }, Field::ImageLevel) => {
+            *level = value.clamp(0.0, 255.0) as u8;
+        }
+        (Kind::ImageBlur { radius }, Field::ImageRadius) => {
+            *radius = value.clamp(1.0, 8.0) as u8;
+        }
+        (Kind::ImageContrast { amount }, Field::ImageContrast) => {
+            *amount = value.clamp(-100.0, 100.0) as i16;
+        }
+        (Kind::ImageResize { width, .. }, Field::ResizeWidth) => {
+            *width = value.clamp(1.0, 4_096.0) as u32;
+        }
+        (Kind::ImageResize { height, .. }, Field::ResizeHeight) => {
+            *height = value.clamp(1.0, 4_096.0) as u32;
+        }
+        (
+            Kind::ImageMedianBlur { radius }
+            | Kind::ImageDilate { radius }
+            | Kind::ImageErode { radius }
+            | Kind::ImageMorphology { radius, .. },
+            Field::ImageFilterRadius,
+        ) => *radius = value.clamp(1.0, 7.0) as u8,
+        (Kind::ImageSharpen { amount }, Field::ImageSharpenAmount) => {
+            *amount = value.clamp(1.0, 100.0) as u8;
+        }
+        (Kind::ImageBrightness { delta }, Field::ImageBrightness) => {
+            *delta = value.clamp(-100.0, 100.0) as i16;
+        }
+        (Kind::ImageAdaptiveThreshold { block_size, .. }, Field::AdaptiveBlock) => {
+            *block_size = (value.clamp(3.0, 51.0) as u8) | 1;
+        }
+        (Kind::ImageAdaptiveThreshold { c, .. }, Field::AdaptiveC) => {
+            *c = value.clamp(-50.0, 50.0) as i16;
+        }
+        (Kind::MatchMoveSettings { milliseconds, .. }, Field::MoveMatchMilliseconds) => {
+            *milliseconds = value.clamp(1.0, 30_000.0) as u64;
+        }
+        (Kind::Repeat { count }, Field::RepeatCount)
+        | (
+            Kind::RepeatWhile {
+                max_iterations: count,
+            },
+            Field::RepeatCount,
+        ) => {
+            *count = value.clamp(1.0, 1_000.0) as u32;
+        }
+        (Kind::RandomWait { min_ms, max_ms }, Field::RandomMinDelay) => {
+            *min_ms = (value as u64).min(*max_ms).min(30_000);
+        }
+        (Kind::RandomWait { min_ms, max_ms }, Field::RandomMaxDelay) => {
+            *max_ms = (value as u64).clamp(*min_ms, 30_000);
+        }
+        (Kind::DragMouse { milliseconds, .. }, Field::DragMilliseconds) => {
+            *milliseconds = value.clamp(1.0, 30_000.0) as u64;
+        }
+        (Kind::CompareValues { left, .. }, Field::CompareLeft) => {
+            *left = value.clamp(-1_000.0, 1_000.0) as i32;
+        }
+        (Kind::CompareValues { right, .. }, Field::CompareRight) => {
+            *right = value.clamp(-1_000.0, 1_000.0) as i32;
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub(super) fn edit_slider_value(kind: &mut Kind, field: SliderField, text: &str) -> bool {
+    use SliderField as Field;
+
+    if matches!(field, Field::MouseX | Field::MouseY) {
+        if let Kind::MoveMouse { x, y }
+        | Kind::MoveMouseSmooth { x, y, .. }
+        | Kind::MoveMouseBezier { x, y, .. }
+        | Kind::DragMouse { x, y, .. } = &mut *kind
+        {
+            let Ok(value) = text.trim().parse::<i32>() else {
+                return false;
+            };
+            if field == Field::MouseX {
+                *x = value;
+            } else {
+                *y = value;
+            }
+            return true;
+        }
+    }
+
+    let Ok(value) = text.trim().parse::<f32>() else {
+        return false;
+    };
+    set_slider_value(kind, field, value)
+}
 
 pub(super) fn import_kmflow(path: &std::path::Path) -> Result<Graph, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
@@ -72,25 +534,86 @@ pub(super) fn edit_path(kind: &mut Kind, text: String) -> bool {
     }
 }
 
+pub(super) fn option_label(kind: &Kind) -> Option<String> {
+    Some(match kind {
+        Kind::BooleanValue { value } => format!("值 · {}", if *value { "真" } else { "假" }),
+        Kind::Click { button } => format!("按键 · {}", button.label()),
+        Kind::ClickMatch { button } => format!("按键 · {}", button.label()),
+        Kind::MouseDown { button } => format!("按键 · {}", button.label()),
+        Kind::MouseUp { button } => format!("按键 · {}", button.label()),
+        Kind::IfMouseButtonDown { button } => format!("按键 · {}", button.label()),
+        Kind::DragMouse { button, .. } => format!("按键 · {}", button.label()),
+        Kind::MatchMoveSettings { mode, .. } => format!(
+            "轨迹 · {}",
+            match mode {
+                MatchMoveMode::Straight => "直线",
+                MatchMoveMode::Curve => "曲线",
+            }
+        ),
+        Kind::Scroll { direction, .. } => format!("方向 · {}", scroll_direction_label(*direction)),
+        Kind::CompareValues { operator, .. } => {
+            format!("运算符 · {} {}", operator.symbol(), operator.label())
+        }
+        Kind::ImageFlip { mode } => format!("翻转 · {}", mode.label()),
+        Kind::ImageRotate { degrees } => format!("旋转 · {degrees}°"),
+        Kind::ImageMorphology { mode, .. } => format!("形态 · {}", mode.label()),
+        _ => return None,
+    })
+}
+
 fn cycle_option(kind: &mut Kind) {
     match kind {
         Kind::BooleanValue { value } => *value = !*value,
+        Kind::Click { button }
+        | Kind::ClickMatch { button }
+        | Kind::MouseDown { button }
+        | Kind::MouseUp { button }
+        | Kind::IfMouseButtonDown { button }
+        | Kind::DragMouse { button, .. } => *button = next_mouse_button(*button),
         Kind::MatchMoveSettings { mode, .. } => {
             *mode = match *mode {
                 MatchMoveMode::Straight => MatchMoveMode::Curve,
                 MatchMoveMode::Curve => MatchMoveMode::Straight,
             }
         }
-        Kind::DragMouse { button, .. } => {
-            *button = match *button {
-                KmButton::Left => KmButton::Right,
-                KmButton::Right => KmButton::Middle,
-                KmButton::Middle => KmButton::Back,
-                KmButton::Back => KmButton::Forward,
-                KmButton::Forward => KmButton::Left,
+        Kind::Scroll { direction, .. } => {
+            *direction = match direction {
+                ScrollDirection::Up => ScrollDirection::Down,
+                ScrollDirection::Down => ScrollDirection::Left,
+                ScrollDirection::Left => ScrollDirection::Right,
+                ScrollDirection::Right => ScrollDirection::Up,
             }
         }
+        Kind::CompareValues { operator, .. } => *operator = operator.next(),
+        Kind::ImageFlip { mode } => *mode = mode.next(),
+        Kind::ImageRotate { degrees } => {
+            *degrees = match *degrees {
+                90 => 180,
+                180 => 270,
+                _ => 90,
+            }
+        }
+        Kind::ImageMorphology { mode, .. } => *mode = mode.next(),
         _ => {}
+    }
+}
+
+fn next_mouse_button(button: KmButton) -> KmButton {
+    match button {
+        KmButton::Left => KmButton::Right,
+        KmButton::Right => KmButton::Middle,
+        KmButton::Middle => KmButton::Back,
+        KmButton::Back => KmButton::Forward,
+        KmButton::Forward => KmButton::Left,
+    }
+}
+
+fn scroll_direction_label(direction: ScrollDirection) -> &'static str {
+    match direction {
+        ScrollDirection::Up => "上",
+        ScrollDirection::Down => "下",
+        ScrollDirection::Left => "左",
+        ScrollDirection::Right => "右",
     }
 }
 
@@ -135,31 +658,56 @@ impl Editor {
 
     pub(super) fn automation_detail(
         &self,
-        id: u64,
+        node: &Node,
         kind: &Kind,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id = node.id;
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(6.0 * self.zoom))
             .min_w(px(0.0));
-        if let Some(value) = kind.property_text() {
-            body = body
-                .child(
+
+        let sliders = slider_specs(kind);
+        for spec in sliders.iter() {
+            body = body.child(self.slider_field_row(
+                node,
+                NodeField::AutomationSlider(spec.field),
+                spec.label,
+                spec.value,
+                spec.minimum,
+                spec.maximum,
+                &spec.value_text,
+                cx,
+            ));
+        }
+
+        let option = option_label(kind);
+        if sliders.is_empty() && option.is_none() {
+            if let Some(value) = kind.property_text() {
+                body = body
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(COLOR_MUTED))
+                            .child(kind.property_hint()),
+                    )
+                    .child(self.text_field_row(
+                        id,
+                        NodeField::AutomationProperty,
+                        "参数",
+                        &value,
+                        cx,
+                    ));
+            } else if path(kind).is_none() {
+                body = body.child(
                     div()
-                        .text_size(px(10.0))
+                        .text_size(px(11.0))
                         .text_color(rgb(COLOR_MUTED))
-                        .child(kind.property_hint()),
-                )
-                .child(self.text_field_row(id, NodeField::AutomationProperty, "参数", &value, cx));
-        } else if path(kind).is_none() {
-            body = body.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(COLOR_MUTED))
-                    .child(kind.summary()),
-            );
+                        .child(kind.summary()),
+                );
+            }
         }
         if let Some(path) = path(kind) {
             body = body
@@ -186,12 +734,6 @@ impl Editor {
                 )),
             );
         }
-        let option = match kind {
-            Kind::BooleanValue { value } => Some(if *value { "真" } else { "假" }),
-            Kind::MatchMoveSettings { mode, .. } => Some(mode.label()),
-            Kind::DragMouse { button, .. } => Some(button.label()),
-            _ => None,
-        };
         if let Some(label) = option {
             body = body.child(button(format!("km-mode-{id}"), label).on_click(cx.listener(
                 move |this, _, _, cx| {

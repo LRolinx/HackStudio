@@ -116,10 +116,11 @@ enum DragMode {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeField {
     AutomationProperty,
     AutomationPath,
+    AutomationSlider(automation::SliderField),
     ProcessName,
     ModuleName,
     BaseAddress,
@@ -1782,6 +1783,9 @@ impl Editor {
             (NodeKind::KMAuto(kind), NodeField::AutomationPath) => {
                 automation::edit_path(kind, text)
             }
+            (NodeKind::KMAuto(kind), NodeField::AutomationSlider(field)) => {
+                automation::edit_slider_value(kind, field, &text)
+            }
             (NodeKind::Process { name, .. }, NodeField::ProcessName) => {
                 *name = text.trim().to_owned();
                 true
@@ -2040,6 +2044,9 @@ impl Editor {
             (NodeKind::KMAuto(kind), NodeField::AutomationPath) => {
                 automation::path(kind).unwrap_or_default().to_owned()
             }
+            (NodeKind::KMAuto(kind), NodeField::AutomationSlider(field)) => {
+                automation::slider_value_text(kind, field).unwrap_or_default()
+            }
             (NodeKind::Process { name, .. }, NodeField::ProcessName) => name.clone(),
             (NodeKind::Module { module }, NodeField::ModuleName) => module.clone(),
             (NodeKind::BaseFinder { settings }, NodeField::BaseAddress) => {
@@ -2217,6 +2224,9 @@ impl Editor {
             }
             (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => {
                 *alpha = value.clamp(0.0, 100.0);
+            }
+            (NodeKind::KMAuto(kind), NodeField::AutomationSlider(field)) => {
+                automation::set_slider_value(kind, field, value);
             }
             _ => {}
         }
@@ -5121,7 +5131,7 @@ impl Editor {
                     ));
             }
             NodeKind::KMAuto(kind) => {
-                detail = detail.child(self.automation_detail(node.id, kind, cx));
+                detail = detail.child(self.automation_detail(node, kind, cx));
             }
             NodeKind::Group { title, color, .. } => {
                 detail = detail
@@ -5173,7 +5183,7 @@ impl Editor {
                 .into_any_element()
         } else {
             div()
-                .id(format!("field-{id}-{}", field as usize))
+                .id(format!("field-{id}-{field:?}"))
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
@@ -5312,7 +5322,7 @@ impl Editor {
                 .into_any_element()
         } else {
             div()
-                .id(format!("field-{id}-{}", field as usize))
+                .id(format!("field-{id}-{field:?}"))
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
@@ -5420,7 +5430,7 @@ impl Editor {
             )
             .child(
                 div()
-                    .id(format!("slider-{id}-{}", field as usize))
+                    .id(format!("slider-{id}-{field:?}"))
                     .relative()
                     .w_full()
                     .h(px(12.0 * zoom))
