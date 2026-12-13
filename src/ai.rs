@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use crate::model::{Graph, NODE_WIDTH, NodeKind, TargetFinderMode, ValueType, node_height};
+use crate::model::{Graph, NODE_WIDTH, NodeKind, TargetFinderMode, ValueType};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -1745,14 +1745,16 @@ pub fn auto_layout(graph: &mut Graph) {
         let members = columns.get_mut(&column).expect("列必须存在");
         members.sort_unstable();
         let mut y = 80.0;
+        let mut column_width = NODE_WIDTH;
         for id in members.iter() {
             if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == *id) {
                 node.x = x;
                 node.y = y;
-                y += node_height(&node.kind) + 40.0;
+                column_width = column_width.max(node.width());
+                y += node.height() + 40.0;
             }
         }
-        x += NODE_WIDTH + 90.0;
+        x += column_width + 90.0;
     }
 }
 
@@ -1763,7 +1765,10 @@ mod tests {
     fn live_saved_connection() {
         let result = super::test_connection(&super::AiSettings::load());
         assert!(result.is_ok(), "AI 请求失败");
-        assert!(result.unwrap().trim().eq_ignore_ascii_case("OK"), "未收到 OK");
+        assert!(
+            result.unwrap().trim().eq_ignore_ascii_case("OK"),
+            "未收到 OK"
+        );
     }
 
     use super::*;

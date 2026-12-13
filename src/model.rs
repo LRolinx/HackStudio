@@ -23,6 +23,8 @@ pub struct Graph {
 pub struct Node {
     pub id: u64,
     pub kind: NodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_size: Option<(f32, f32)>,
     pub x: f32,
     pub y: f32,
 }
@@ -46,6 +48,25 @@ pub enum PortKind {
     Value,
 }
 
+impl Node {
+    pub fn width(&self) -> f32 {
+        if let (NodeKind::KMAuto(_), Some((width, _))) = (&self.kind, self.automation_size)
+            && width > 0.
+        {
+            return width.clamp(220., 720.);
+        }
+        node_width(&self.kind)
+    }
+
+    pub fn height(&self) -> f32 {
+        let minimum = node_height(&self.kind);
+        if let (NodeKind::KMAuto(_), Some((_, height))) = (&self.kind, self.automation_size) {
+            return height.clamp(minimum, 1200.);
+        }
+        minimum
+    }
+}
+
 impl PortKind {
     pub fn is_flow(self) -> bool {
         matches!(self, Self::Flow | Self::KMAuto("flow"))
@@ -63,6 +84,16 @@ pub struct Port {
     pub name: Cow<'static, str>,
     pub label: &'static str,
     pub kind: PortKind,
+}
+
+impl Port {
+    pub fn color(&self) -> u32 {
+        if matches!(self.kind, PortKind::KMAuto("flow")) {
+            crate::kmauto::ui::output_port_color(&self.name)
+        } else {
+            port_color(self.kind)
+        }
+    }
 }
 
 const FLOW_IN: Port = Port {
@@ -621,14 +652,14 @@ fn automation_port(name: &'static str, kind: Option<&'static str>) -> Port {
         "flow" => "执行",
         "next" => "下一步",
         "body" => "循环体",
-        "done" => "结束",
+        "done" => "完成",
         "image" => "图像",
         "movement" => "移动设置",
-        "scene" => "场景",
+        "scene" => "画面",
         "boolean" => "布尔值",
         "condition" => "条件",
-        "true" => "真",
-        "false" => "假",
+        "true" => "是",
+        "false" => "否",
         "found" => "找到",
         "not_found" => "未找到",
         "a" => "A",
@@ -1569,6 +1600,41 @@ fn parse_bool_property(value: &str) -> Option<bool> {
 }
 
 impl Graph {
+    pub fn compatible_input(&self, output: PortKind, id: u64) -> Option<String> {
+        self.node(id)?
+            .kind
+            .inputs()
+            .into_iter()
+            .find(|port| {
+                port.kind.accepts(output)
+                    && (port.kind.is_flow()
+                        || !self
+                            .edges
+                            .iter()
+                            .any(|e| e.to == id && e.input == port.name))
+            })
+            .map(|port| port.name.into_owned())
+    }
+
+    pub fn automation_cycle(&self, from: u64, to: u64) -> bool {
+        let mut stack = vec![from];
+        let mut visited = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == to {
+                return true;
+            }
+            if visited.insert(id) {
+                stack.extend(
+                    self.edges
+                        .iter()
+                        .filter(|e| e.to == id && e.input != "flow")
+                        .map(|e| e.from),
+                );
+            }
+        }
+        false
+    }
+
     pub fn from_kmauto(source: km::Graph) -> Result<Self, String> {
         source.validate()?;
         let mut graph = Self {
@@ -1580,6 +1646,7 @@ impl Graph {
                 .into_iter()
                 .map(|n| Node {
                     id: n.id,
+                    automation_size: (n.width > 0. || n.height > 0.).then_some((n.width, n.height)),
                     x: n.x,
                     y: n.y,
                     kind: NodeKind::KMAuto(Box::new(n.kind)),
@@ -1617,8 +1684,8 @@ impl Graph {
                     id: node.id,
                     x: node.x,
                     y: node.y,
-                    width: 0.,
-                    height: 0.,
+                    width: node.automation_size.map_or(0., |size| size.0),
+                    height: node.automation_size.map_or(0., |size| size.1),
                     kind: (**kind).clone(),
                 })
             })
@@ -1651,6 +1718,7 @@ impl Graph {
             format_version: GRAPH_FORMAT_VERSION,
             name: "未命名流程".to_owned(),
             nodes: vec![Node {
+                automation_size: None,
                 id: 1,
                 kind: NodeKind::Start,
                 x: 80.0,
@@ -1667,12 +1735,14 @@ impl Graph {
             name: "透视流程".to_owned(),
             nodes: vec![
                 Node {
+                    automation_size: None,
                     id: 1,
                     kind: NodeKind::Start,
                     x: 40.0,
                     y: 220.0,
                 },
                 Node {
+                    automation_size: None,
                     id: 2,
                     kind: NodeKind::Process {
                         name: "cstrike_win64.exe".to_owned(),
@@ -1682,6 +1752,7 @@ impl Graph {
                     y: 180.0,
                 },
                 Node {
+                    automation_size: None,
                     id: 3,
                     kind: NodeKind::Module {
                         module: "server.dll".to_owned(),
@@ -1690,6 +1761,7 @@ impl Graph {
                     y: 150.0,
                 },
                 Node {
+                    automation_size: None,
                     id: 4,
                     kind: NodeKind::ReadMemory {
                         address: 0x0070A478,
@@ -1702,6 +1774,7 @@ impl Graph {
                     y: 145.0,
                 },
                 Node {
+                    automation_size: None,
                     id: 5,
                     kind: NodeKind::BoxOverlay {
                         x: 42.0,
@@ -1714,6 +1787,7 @@ impl Graph {
                     y: 90.0,
                 },
                 Node {
+                    automation_size: None,
                     id: 6,
                     kind: NodeKind::Crosshair {
                         size: 18.0,
@@ -1723,6 +1797,7 @@ impl Graph {
                     y: 530.0,
                 },
                 Node {
+                    automation_size: None,
                     id: 7,
                     kind: NodeKind::Comment {
                         text: "流程、内存读取与叠加层都由节点图驱动。".to_owned(),
@@ -1799,7 +1874,13 @@ impl Graph {
             .next_id
             .max(self.nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1);
         self.next_id = id + 1;
-        self.nodes.push(Node { id, kind, x, y });
+        self.nodes.push(Node {
+            id,
+            kind,
+            x,
+            y,
+            automation_size: None,
+        });
         id
     }
 
@@ -1916,11 +1997,14 @@ pub fn node_width(kind: &NodeKind) -> f32 {
 fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
         NodeKind::KMAuto(kind) => match kind.as_ref() {
+            km::NodeKind::FindImage { .. } => 446.,
+            km::NodeKind::ImageEdit { .. } => 298.,
+            km::NodeKind::ImageInput { .. } | km::NodeKind::ImageResize { .. } => 280.,
             km::NodeKind::MoveMouseSmooth { .. }
             | km::NodeKind::MoveMouseBezier { .. }
-            | km::NodeKind::DragMouse { .. } => 220.0,
-            km::NodeKind::CompareValues { .. } => 208.0,
-            _ => 200.0,
+            | km::NodeKind::DragMouse { .. } => 258.,
+            km::NodeKind::ImageMorphology { .. } => 286.,
+            other => crate::kmauto::ui::node_base_height(other),
         },
         NodeKind::Start => 132.0,
         NodeKind::Loop { .. } => 160.0,
@@ -1957,9 +2041,10 @@ fn node_base_height(kind: &NodeKind) -> f32 {
 
 pub fn port_color(kind: PortKind) -> u32 {
     match kind {
-        PortKind::KMAuto("flow") => 0x79B8FF,
-        PortKind::KMAuto("image") => 0x4FD1A5,
-        PortKind::KMAuto("boolean") => 0xFFAD5E,
+        PortKind::KMAuto("flow") => 0x4C9AFF,
+        PortKind::KMAuto("image") => 0xF06CC8,
+        PortKind::KMAuto("boolean") => 0x4FD17A,
+        PortKind::KMAuto("movement") => 0xFF8A3D,
         PortKind::KMAuto(_) => 0xBE95FF,
         PortKind::Flow => 0x4C9AFF,
         PortKind::Process => 0xFF8A3D,
@@ -1992,13 +2077,17 @@ mod tests {
 
     #[test]
     fn mixed_workspace_preserves_automation_nodes_edges_and_properties() {
-        let original = super::km::Graph::showcase();
+        let mut original = super::km::Graph::showcase();
+        original.nodes[0].width = 410.;
+        original.nodes[0].height = 430.;
         let mut mixed = super::Graph::from_kmauto(original.clone()).unwrap();
         mixed.add_node(super::NodeKind::Start, 10., 30.);
         let json = serde_json::to_string(&mixed).unwrap();
         let loaded: super::Graph = serde_json::from_str(&json).unwrap();
         loaded.validate().unwrap();
         assert_eq!(mixed, loaded);
+        assert_eq!(loaded.nodes[0].width(), 410.);
+        assert_eq!(loaded.nodes[0].height(), 430.);
         let automation = loaded.kmauto_graph().unwrap();
         assert_eq!(automation.nodes, original.nodes);
         assert_eq!(automation.edges, original.edges);

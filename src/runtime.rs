@@ -206,7 +206,12 @@ impl RuntimeHandle {
         let execution_revision_worker = execution_revision.clone();
         let automation = graph
             .kmauto_graph()
-            .filter(|_| graph.validate().is_ok())
+            .filter(|flow| {
+                flow.nodes
+                    .iter()
+                    .any(|n| matches!(n.kind, km::NodeKind::Start))
+                    && graph.validate().is_ok()
+            })
             .map(|flow| AutomationRun::start(flow, execution_revision.clone()));
         let (graph_tx, graph_rx) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -428,6 +433,9 @@ impl RuntimeHandle {
         let worker = thread::spawn(move || {
             let result = (|| {
                 graph.validate()?;
+                if let Some(flow) = graph.kmauto_graph() {
+                    flow.validate_embedded()?;
+                }
                 let projection = mixed_automation_graph(&graph);
                 let roots = graph.nodes.iter().filter(|node| {
                     matches!(node.kind, NodeKind::Start)
@@ -581,6 +589,22 @@ impl RuntimeHandle {
             .lock()
             .ok()
             .and_then(|reads| reads.get(&node_id).cloned())
+    }
+
+    pub fn sync_cv_results(
+        &self,
+        revision: &mut u64,
+        results: &mut HashMap<u64, automation::CvMatchResult>,
+    ) -> bool {
+        if let Some(run) = &self.automation
+            && let Ok(progress) = run.progress.lock()
+            && progress.cv_revision != *revision
+        {
+            *revision = progress.cv_revision;
+            results.clone_from(&progress.cv_results);
+            return true;
+        }
+        false
     }
 
     pub fn read_revision(&self) -> u64 {
@@ -1416,6 +1440,61 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn mixed_cv_result_survives_short_run_and_is_polled_once() {
+        let root = std::env::temp_dir().join(format!("hackstudio-cv-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let template = image::GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap();
+        let mut scene = image::GrayImage::new(20, 18);
+        image::imageops::replace(&mut scene, &template, 11, 9);
+        let template_path = root.join("template.png");
+        let scene_path = root.join("scene.png");
+        template.save(&template_path).unwrap();
+        scene.save(&scene_path).unwrap();
+        let mut graph = Graph::new();
+        let mut add = |kind| graph.add_node(NodeKind::KMAuto(Box::new(kind)), 0., 0.);
+        let cv = add(km::NodeKind::FindImage {
+            template_path: template_path.to_string_lossy().into_owned(),
+            threshold: 0.99,
+        });
+        let source = add(km::NodeKind::ImageInput {
+            path: scene_path.to_string_lossy().into_owned(),
+        });
+        let found = add(km::NodeKind::Stop);
+        let missed = add(km::NodeKind::Stop);
+        connect_flow(&mut graph, 1, "next", cv);
+        connect_flow(&mut graph, cv, "found", found);
+        connect_flow(&mut graph, cv, "not_found", missed);
+        graph.edges.push(crate::model::Edge {
+            from: source,
+            output: "image".into(),
+            to: cv,
+            input: "scene".into(),
+        });
+        let runtime = RuntimeHandle::start(graph.clone(), SharedOverlay::new(&graph));
+        let before = Instant::now();
+        while runtime.is_running() && before.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_file(template_path).unwrap();
+        std::fs::remove_file(scene_path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(!runtime.is_running(), "{}", runtime.status());
+        let mut revision = 0;
+        let mut results = HashMap::new();
+        assert!(
+            runtime.sync_cv_results(&mut revision, &mut results),
+            "{}",
+            runtime.status()
+        );
+        assert!(results[&cv].matched);
+        assert_eq!(results[&cv].position, Some((12, 10)));
+        assert_eq!(results[&cv].score, Some(1.));
+        assert!(runtime.executed_nodes().contains(&found));
+        assert!(!runtime.executed_nodes().contains(&missed));
+        assert!(!runtime.sync_cv_results(&mut revision, &mut results));
+    }
+
+    #[test]
     fn automation_runs_once_alongside_native_start_and_reports_visited_nodes() {
         let mut graph = Graph::new();
         let start = graph.add_node(NodeKind::KMAuto(Box::new(km::NodeKind::Start)), 0., 0.);
@@ -1471,6 +1550,7 @@ mod tests {
 
     #[test]
     fn mixed_flow_waits_then_writes_and_reads_own_process_memory() {
+        let _exclusive = crate::TEST_EXE_LOCK.lock().unwrap();
         let mut memory = Box::new([7u32; 16]);
         let address = memory.as_mut_ptr() as u64;
         let mut graph = Graph::new();

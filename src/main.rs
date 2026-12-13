@@ -20,6 +20,10 @@ mod target_scan;
 mod ui_dialog;
 mod voice;
 
+// 按名称定位自身的测试不能与启动同名子进程的测试并发。
+#[cfg(test)]
+static TEST_EXE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use gpui::{
     AnyWindowHandle, AppContext, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions, px, size,

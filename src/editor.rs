@@ -3,7 +3,7 @@ use crate::canvas_core::{self, CanvasViewport, PaintEdge as CorePaintEdge};
 use crate::hack::ProcessIcon;
 use crate::model::{
     Edge, Graph, NODE_DIVIDER_HEIGHT, NODE_HEADER_HEIGHT, NODE_PORT_ROW_HEIGHT, NODE_WIDTH, Node,
-    NodeKind, TargetFinderMode, ValueType, node_height, node_width, port_color,
+    NodeKind, TargetFinderMode, ValueType, node_height, node_width,
 };
 use crate::overlay::{OverlayShape, SharedOverlay};
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
@@ -85,7 +85,7 @@ enum DragMode {
         last_x: f32,
         last_y: f32,
     },
-    ResizeGroup {
+    ResizeCard {
         id: u64,
         start: (f32, f32),
         size: (f32, f32),
@@ -1564,6 +1564,10 @@ pub struct Editor {
     canvas_size: (f32, f32),
     automation_image: Option<(Entity<crate::kmauto::ui::Workspace>, Subscription)>,
     automation_mouse_capture_node: Option<u64>,
+    automation_choice: Option<automation::choice::Picker>,
+    automation_previews: automation::preview::Previews,
+    cv_revision: u64,
+    cv_results: HashMap<u64, crate::kmauto::execution::CvMatchResult>,
     drag: Option<DragMode>,
     space_held: bool,
     palette_open: bool,
@@ -1578,6 +1582,7 @@ pub struct Editor {
     color_input: Entity<InputState>,
     _property_subscription: Subscription,
     editing_field: Option<(u64, NodeField)>,
+    automation_edit_before: Option<Box<crate::kmauto::model::NodeKind>>,
     color_picker: Option<ColorPickerState>,
     focus_handle: FocusHandle,
     pending_initial_fit: bool,
@@ -1671,6 +1676,7 @@ impl Editor {
             |this, _, event: &InputStateEvent, cx| {
                 if matches!(event, InputStateEvent::TextChanged) {
                     this.menu_selection = 0;
+                    this.reset_automation_choice_scroll();
                     cx.notify();
                 }
             },
@@ -1707,6 +1713,10 @@ impl Editor {
             canvas_size: (1440.0, 840.0),
             automation_image: None,
             automation_mouse_capture_node: None,
+            automation_choice: None,
+            automation_previews: Default::default(),
+            cv_revision: 0,
+            cv_results: HashMap::new(),
             drag: None,
             space_held: false,
             palette_open: false,
@@ -1721,6 +1731,7 @@ impl Editor {
             color_input: cx.new(|cx| InputState::new_singleline(cx)),
             _property_subscription: property_subscription,
             editing_field: None,
+            automation_edit_before: None,
             color_picker: None,
             focus_handle,
             pending_initial_fit: true,
@@ -2020,6 +2031,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.select_node(id, cx);
+        self.automation_edit_before = self.graph.node(id).and_then(|n| match &n.kind {
+            NodeKind::KMAuto(kind) => Some(kind.clone()),
+            _ => None,
+        });
         self.editing_field = Some((id, field));
         let value = self.field_value(id, field);
         self.property_input.update(cx, |input, cx| {
@@ -2033,6 +2048,29 @@ impl Editor {
             });
         });
         cx.notify();
+    }
+
+    fn cancel_automation_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((id, _)) = self.editing_field else {
+            return false;
+        };
+        let Some(before) = self.automation_edit_before.take() else {
+            return false;
+        };
+        if let Some(Node {
+            kind: NodeKind::KMAuto(kind),
+            ..
+        }) = self.graph.node_mut(id)
+        {
+            *kind = before;
+            self.sync_runtime_graph();
+            self.overlay.update_graph(&self.graph);
+        }
+        self.editing_field = None;
+        self.status = "已取消编辑".into();
+        self.focus_editor(window, cx);
+        cx.notify();
+        true
     }
 
     fn field_value(&self, id: u64, field: NodeField) -> String {
@@ -2286,8 +2324,8 @@ impl Editor {
                         if node.id == id {
                             return true;
                         }
-                        let center_x = node.x + node_width(&node.kind) / 2.0;
-                        let center_y = node.y + node_height(&node.kind) / 2.0;
+                        let center_x = node.x + node.width() / 2.0;
+                        let center_y = node.y + node.height() / 2.0;
                         center_x >= left
                             && center_x <= left + width
                             && center_y >= top
@@ -2367,6 +2405,34 @@ impl Editor {
         cx.notify();
     }
 
+    fn node_at_canvas_point(&self, point: (f32, f32)) -> Option<u64> {
+        let x = (point.0 - self.pan_x) / self.zoom;
+        let y = (point.1 - self.pan_y) / self.zoom;
+        self.graph
+            .nodes
+            .iter()
+            .rev()
+            .find(|node| {
+                !matches!(node.kind, NodeKind::Group { .. })
+                    && (node.x..=node.x + node.width()).contains(&x)
+                    && (node.y..=node.y + node.height()).contains(&y)
+            })
+            .map(|node| node.id)
+    }
+
+    fn pending_output_kind(&self) -> Option<crate::model::PortKind> {
+        let (from, output) = self.pending_connection.as_ref()?;
+        Some(
+            self.graph
+                .node(*from)?
+                .kind
+                .outputs()
+                .into_iter()
+                .find(|port| port.name == *output)?
+                .kind,
+        )
+    }
+
     fn add_node_at(&mut self, kind: NodeKind, position: (f32, f32), cx: &mut Context<Self>) {
         let world = (
             (position.0 - self.pan_x) / self.zoom - node_width(&kind) / 2.0,
@@ -2380,6 +2446,7 @@ impl Editor {
                 .any(|node| automation::is_start(&node.kind))
         {
             self.palette_open = false;
+            self.pending_connection = None;
             self.status = "工作区已有自动化开始节点".to_owned();
             cx.notify();
             return;
@@ -2393,6 +2460,14 @@ impl Editor {
         self.overlay.update_graph(&self.graph);
         self.sync_property_input(cx);
         self.status = "节点已添加".to_owned();
+        if let Some(output) = self.pending_output_kind()
+            && let Some(input) = self.graph.compatible_input(output, id)
+        {
+            self.complete_connection((id, input), cx);
+        } else {
+            self.pending_connection = None;
+            self.sync_runtime_graph();
+        }
         cx.notify();
     }
 
@@ -2427,6 +2502,14 @@ impl Editor {
             return;
         }
         let shared_flow = input_port.kind.is_flow();
+        if !shared_flow
+            && matches!(input_port.kind, crate::model::PortKind::KMAuto(_))
+            && self.graph.automation_cycle(from, target.0)
+        {
+            self.status = "自动化数据连线不能形成循环".into();
+            cx.notify();
+            return;
+        }
         self.graph.edges.retain(|edge| {
             !(edge.from == from && edge.output == output)
                 && (shared_flow || !(edge.to == target.0 && edge.input == target.1))
@@ -2437,26 +2520,22 @@ impl Editor {
             to: target.0,
             input: target.1,
         });
-        self.selected = Some(target.0);
-        self.selected_edge = None;
-        self.sync_property_input(cx);
+        self.select_node(target.0, cx);
+        self.overlay.update_graph(&self.graph);
+        self.sync_runtime_graph();
         self.status = "连线已建立".to_owned();
         cx.notify();
     }
 
     fn connection_target(&self) -> Option<(u64, String)> {
-        let (from, output) = self.pending_connection.as_ref()?;
-        let output_kind = self
-            .graph
-            .node(*from)?
-            .kind
-            .outputs()
-            .into_iter()
-            .find(|port| port.name.as_ref() == output)?
-            .kind;
+        let (from, _) = self.pending_connection.as_ref()?;
+        let output_kind = self.pending_output_kind()?;
         let mut best = None;
         let mut best_distance = PORT_HIT_RADIUS * PORT_HIT_RADIUS;
         for node in &self.graph.nodes {
+            if node.id == *from {
+                continue;
+            }
             for (index, port) in node.kind.inputs().into_iter().enumerate() {
                 if !port.kind.accepts(output_kind) {
                     continue;
@@ -2469,11 +2548,17 @@ impl Editor {
                 }
             }
         }
-        best
+        best.or_else(|| {
+            let id = self.node_at_canvas_point(self.pointer)?;
+            if id == *from {
+                return None;
+            }
+            Some((id, self.graph.compatible_input(output_kind, id)?))
+        })
     }
 
     fn port_screen_position(&self, node: &Node, index: usize, output: bool) -> (f32, f32) {
-        let local_x = if output { NODE_WIDTH - 18.0 } else { 12.0 };
+        let local_x = if output { node.width() - 18.0 } else { 12.0 };
         let local_y =
             NODE_HEADER_HEIGHT + NODE_DIVIDER_HEIGHT + NODE_PORT_ROW_HEIGHT * (index as f32 + 0.5);
         (
@@ -2517,13 +2602,13 @@ impl Editor {
         };
         let mut min_x = first.x;
         let mut min_y = first.y;
-        let mut max_x = first.x + node_width(&first.kind);
-        let mut max_y = first.y + node_height(&first.kind);
+        let mut max_x = first.x + first.width();
+        let mut max_y = first.y + first.height();
         for node in self.graph.nodes.iter().skip(1) {
             min_x = min_x.min(node.x);
             min_y = min_y.min(node.y);
-            max_x = max_x.max(node.x + node_width(&node.kind));
-            max_y = max_y.max(node.y + node_height(&node.kind));
+            max_x = max_x.max(node.x + node.width());
+            max_y = max_y.max(node.y + node.height());
         }
         let graph_width = (max_x - min_x).max(1.0);
         let graph_height = (max_y - min_y).max(1.0);
@@ -2556,6 +2641,7 @@ impl Editor {
         }
         if let Some(runtime) = self.runtime.take() {
             let mut runtime = runtime;
+            runtime.sync_cv_results(&mut self.cv_revision, &mut self.cv_results);
             runtime.stop();
             self.status = "流程已停止".to_owned();
             self.overlay.set_enabled(false);
@@ -2571,6 +2657,8 @@ impl Editor {
         self.overlay.set_shapes(Vec::new());
         self.executed_nodes.clear();
         self.node_errors.clear();
+        self.cv_revision = 0;
+        self.cv_results.clear();
         self.runtime = Some(RuntimeHandle::start(
             self.graph.clone(),
             self.overlay.clone(),
@@ -2596,6 +2684,9 @@ impl Editor {
                         let Some(runtime) = this.runtime.as_ref() else {
                             return false;
                         };
+                        if runtime.sync_cv_results(&mut this.cv_revision, &mut this.cv_results) {
+                            cx.notify();
+                        }
                         if runtime.is_running() {
                             let runtime_status = runtime.status();
                             if this.status != runtime_status {
@@ -2945,6 +3036,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.automation_choice.is_some() {
+            return;
+        }
         if let Some((workspace, _)) = &self.automation_image {
             workspace.update(cx, |workspace, cx| {
                 workspace.handle_image_editor_key(event, window, cx)
@@ -2989,6 +3083,15 @@ impl Editor {
             && canvas_focused
         {
             match key.as_str() {
+                "e" => {
+                    if let Some(id) = self.selected
+                        && matches!(self.graph.node(id).map(|n| &n.kind), Some(NodeKind::KMAuto(kind)) if matches!(**kind, crate::kmauto::model::NodeKind::ImageEdit { .. }))
+                    {
+                        self.open_automation_image(id, window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 "c" => {
                     self.copy_nodes(cx);
                     cx.stop_propagation();
@@ -3048,6 +3151,10 @@ impl Editor {
             return;
         }
         if key == "escape" {
+            if self.cancel_automation_field(window, cx) {
+                cx.stop_propagation();
+                return;
+            }
             self.pending_connection = None;
             self.palette_open = false;
             self.color_picker = None;
@@ -3133,6 +3240,13 @@ impl Editor {
 
         let mut canvas_layer = div()
             .id("infinite-canvas")
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    if let Some(path) = crate::kmauto::ui::first_supported_image(paths.paths()) {
+                        this.place_automation_image(path.clone(), false, window, cx);
+                    }
+                },
+            ))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -3150,13 +3264,23 @@ impl Editor {
                                 last_y: pointer.1,
                             });
                         }
-                        DragMode::ResizeGroup { id, start, size } => {
-                            if let Some(Node {
-                                kind: NodeKind::Group { width, height, .. },
-                                ..
-                            }) = this.graph.node_mut(id)
-                            {
-                                (*width, *height) = resized_group(size, start, pointer, this.zoom);
+                        DragMode::ResizeCard { id, start, size } => {
+                            if let Some(node) = this.graph.node_mut(id) {
+                                match &mut node.kind {
+                                    NodeKind::Group { width, height, .. } => {
+                                        (*width, *height) =
+                                            resized_group(size, start, pointer, this.zoom);
+                                    }
+                                    NodeKind::KMAuto(_) => {
+                                        node.automation_size = Some((
+                                            (size.0 + (pointer.0 - start.0) / this.zoom)
+                                                .clamp(220., 720.),
+                                            (size.1 + (pointer.1 - start.1) / this.zoom)
+                                                .clamp(node_height(&node.kind), 1200.),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         DragMode::MoveSelection {
@@ -3218,6 +3342,7 @@ impl Editor {
                     this.focus_editor(window, cx);
                     let pointer = this.canvas_position(event);
                     this.pointer = pointer;
+                    this.pending_connection = None;
                     this.palette_open = false;
                     this.color_picker = None;
                     this.editing_field = None;
@@ -3271,6 +3396,7 @@ impl Editor {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     let pointer = this.canvas_position(event);
                     this.pointer = pointer;
+                    this.pending_connection = None;
                     this.open_context_menu(pointer, window, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -3278,7 +3404,12 @@ impl Editor {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                    this.pointer = this.canvas_position(event);
+                    // 拖动期间暂停的缩略图需要在松开时重新计算。
+                    if this.drag.is_some() {
+                        cx.notify();
+                    }
                     if let Some(DragMode::Marquee {
                         start_x,
                         start_y,
@@ -3301,8 +3432,8 @@ impl Editor {
                         for node in &this.graph.nodes {
                             let node_left = this.pan_x + node.x * this.zoom;
                             let node_top = this.pan_y + node.y * this.zoom;
-                            let node_right = node_left + node_width(&node.kind) * this.zoom;
-                            let node_bottom = node_top + node_height(&node.kind) * this.zoom;
+                            let node_right = node_left + node.width() * this.zoom;
+                            let node_bottom = node_top + node.height() * this.zoom;
                             let node_rect = (
                                 node_left,
                                 node_top,
@@ -3318,11 +3449,16 @@ impl Editor {
                         this.selected_nodes = selection;
                         this.selected = active;
                     }
-                    if matches!(this.drag, Some(DragMode::ColorPicker { .. })) {
-                        this.drag = None;
+                    if this.palette_open {
+                        return;
                     }
                     if let Some(target) = this.connection_target() {
                         this.complete_connection(target, cx);
+                    } else if this.pending_connection.is_some()
+                        && this.node_at_canvas_point(this.pointer).is_none()
+                    {
+                        this.open_context_menu(this.pointer, window, cx);
+                        cx.notify();
                     } else if this.pending_connection.take().is_some() {
                         this.status = "连线已取消".to_owned();
                         cx.notify();
@@ -3358,8 +3494,8 @@ impl Editor {
         for node in &self.graph.nodes {
             let left = self.pan_x + node.x * self.zoom;
             let top = self.pan_y + node.y * self.zoom;
-            let node_width = node_width(&node.kind) * self.zoom;
-            let node_height = node_height(&node.kind) * self.zoom;
+            let node_width = node.width() * self.zoom;
+            let node_height = node.height() * self.zoom;
             if left + node_width < -margin
                 || left > width + margin
                 || top + node_height < -margin
@@ -3370,6 +3506,14 @@ impl Editor {
             visible_nodes.push((node, left, top, node_width, node_height));
         }
         visible_nodes.sort_by_key(|(node, ..)| !matches!(node.kind, NodeKind::Group { .. }));
+        if self.drag.is_none() {
+            self.automation_previews.update(&self.graph, visible_nodes.iter().filter_map(|(node, x, y, w, h)| {
+                (self.automation_image.is_none()
+                    && *x + *w >= 0. && *y + *h >= 0. && *x < width && *y < height
+                    && matches!(&node.kind, NodeKind::KMAuto(kind) if automation::has_preview(kind)))
+                    .then_some(node.id)
+            }), cx);
+        }
         for (node, left, top, node_width, node_height) in &visible_nodes {
             if matches!(node.kind, NodeKind::Group { .. }) {
                 continue;
@@ -3475,8 +3619,8 @@ impl Editor {
         let zoom = self.zoom;
         let left = self.pan_x + node.x * zoom;
         let top = self.pan_y + node.y * zoom;
-        let width = node_width(&node.kind) * zoom;
-        let height = node_height(&node.kind) * zoom;
+        let width = node.width() * zoom;
+        let height = node.height() * zoom;
         let selected = self.selected_nodes.contains(&id);
         let executing = self.executed_nodes.contains(&id);
         let has_error = self.node_errors.contains_key(&id);
@@ -3591,7 +3735,7 @@ impl Editor {
             let compatible = pending_type.is_some_and(|kind| port.kind.accepts(kind));
             let incompatible = pending_type.is_some() && !compatible;
             let dot_size = (12.0 * zoom).clamp(8.0, 14.0);
-            let hit_size = 32.0;
+            let hit_size = (NODE_PORT_ROW_HEIGHT * zoom).min(32.0);
             let input_name = port.name.to_string();
             card = card.child(
                 div()
@@ -3624,7 +3768,7 @@ impl Editor {
                             .bg(if target {
                                 rgb(COLOR_ACCENT)
                             } else {
-                                rgb(port_color(port.kind))
+                                rgb(port.color())
                             }),
                     )
                     .on_mouse_down(
@@ -3649,7 +3793,7 @@ impl Editor {
                     .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
                     .line_height(px(12.0 * zoom))
                     .whitespace_nowrap()
-                    .text_color(rgb(port_color(port.kind)))
+                    .text_color(rgb(port.color()))
                     .child(port.label),
             );
         }
@@ -3670,7 +3814,7 @@ impl Editor {
                     div()
                         .id(format!("output-{id}-{output}"))
                         .absolute()
-                        .left(px((NODE_WIDTH - 18.0) * zoom - outer_size / 2.0))
+                        .left(px((node.width() - 18.0) * zoom - outer_size / 2.0))
                         .top(px(y * zoom - outer_size / 2.0))
                         .w(px(outer_size))
                         .h(px(outer_size))
@@ -3684,7 +3828,7 @@ impl Editor {
                             if is_pending {
                                 rgb(COLOR_ACCENT)
                             } else {
-                                rgb(port_color(port.kind))
+                                rgb(port.color())
                             },
                         ))
                         .on_mouse_down(
@@ -3709,11 +3853,37 @@ impl Editor {
                     .text_size(px((9.0 * zoom).clamp(7.0, 9.0)))
                     .line_height(px(12.0 * zoom))
                     .whitespace_nowrap()
-                    .text_color(rgb(port_color(port.kind)))
+                    .text_color(rgb(port.color()))
                     .child(port.label),
             );
         }
 
+        if matches!(node.kind, NodeKind::KMAuto(_)) {
+            let size = (node.width(), node.height());
+            card = card.child(
+                div()
+                    .id(format!("km-resize-{id}"))
+                    .absolute()
+                    .right(px(3.))
+                    .bottom(px(3.))
+                    .size(px(12.))
+                    .rounded(px(2.))
+                    .bg(rgb(COLOR_BORDER))
+                    .cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.select_node(id, cx);
+                            this.drag = Some(DragMode::ResizeCard {
+                                id,
+                                size,
+                                start: this.canvas_position(event),
+                            });
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
         card.into_any_element()
     }
 
@@ -3847,7 +4017,7 @@ impl Editor {
                                 return;
                             }
                             this.select_node(id, cx);
-                            this.drag = Some(DragMode::ResizeGroup {
+                            this.drag = Some(DragMode::ResizeCard {
                                 id,
                                 start: this.canvas_position(event),
                                 size,
@@ -3867,8 +4037,8 @@ impl Editor {
         let zoom = self.zoom;
         let left = self.pan_x + node.x * zoom;
         let top = self.pan_y + node.y * zoom;
-        let width = NODE_WIDTH * zoom;
-        let height = node_height(&node.kind) * zoom;
+        let width = node.width() * zoom;
+        let height = node.height() * zoom;
         let selected = self.selected_nodes.contains(&id);
         let executing = self.executed_nodes.contains(&id);
         let has_error = self.node_errors.contains_key(&id);
@@ -3897,6 +4067,7 @@ impl Editor {
                     .map(|port| port.kind)
             });
         let dot_size = (12.0 * zoom).clamp(8.0, 14.0);
+        let inset = (18. * zoom + (dot_size + 4.) / 2. + 1.).max(9.);
         let mut card = div()
             .id(format!("compact-node-{id}"))
             .absolute()
@@ -3954,13 +4125,14 @@ impl Editor {
                     .flex_1()
                     .flex()
                     .items_center()
-                    .px(px((8.0 * zoom).max(3.0)))
+                    .px(px(inset))
                     .overflow_hidden()
                     .child(
                         div()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px((12.0 * zoom).clamp(8.0, 12.0)))
+                            .line_height(px((13. * zoom).max(9.)))
                             .text_color(rgb(if has_error {
                                 COLOR_ERROR
                             } else if selected {
@@ -3972,6 +4144,9 @@ impl Editor {
                     ),
             );
 
+        if let NodeKind::KMAuto(kind) = &node.kind {
+            card = card.child(self.compact_automation(node, kind, inset));
+        }
         for (index, port) in node.kind.inputs().into_iter().enumerate() {
             let y = NODE_HEADER_HEIGHT
                 + NODE_DIVIDER_HEIGHT
@@ -3997,7 +4172,7 @@ impl Editor {
                     .bg(if target {
                         rgb(COLOR_ACCENT)
                     } else {
-                        rgb(port_color(port.kind))
+                        rgb(port.color())
                     })
                     .cursor_pointer()
                     .on_mouse_down(
@@ -4025,7 +4200,7 @@ impl Editor {
             card = card.child(
                 div()
                     .absolute()
-                    .left(px((NODE_WIDTH - 18.0) * zoom - (dot_size + 4.0) / 2.0))
+                    .left(px((node.width() - 18.0) * zoom - (dot_size + 4.0) / 2.0))
                     .top(px(y * zoom - (dot_size + 4.0) / 2.0))
                     .w(px(dot_size + 4.0))
                     .h(px(dot_size + 4.0))
@@ -4049,7 +4224,7 @@ impl Editor {
                         if is_pending {
                             rgb(COLOR_ACCENT)
                         } else {
-                            rgb(port_color(port.kind))
+                            rgb(port.color())
                         },
                     )),
             );
@@ -5375,7 +5550,7 @@ impl Editor {
         let zoom = self.zoom;
         let ratio = ((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0);
         let track_left = self.pan_x + (node.x + 12.0) * zoom;
-        let track_width = (NODE_WIDTH - 24.0) * zoom;
+        let track_width = (node.width() - 24.0) * zoom;
         let id = node.id;
         div()
             .flex()
@@ -8490,7 +8665,7 @@ impl Editor {
     ) -> AnyElement {
         let zoom = self.zoom;
         let node_id = node.id;
-        let left = self.pan_x + (node.x + node_width(&node.kind)) * zoom + 10.0;
+        let left = self.pan_x + (node.x + node.width()) * zoom + 10.0;
         let top = self.pan_y + (node.y + 70.0) * zoom;
         div()
             .flex()
@@ -9529,6 +9704,14 @@ impl Editor {
         }
     }
 
+    fn compatible_catalog(&self) -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
+        let mut catalog = Self::node_menu_catalog();
+        if let Some(output) = self.pending_output_kind() {
+            catalog.retain(|(_, _, _, kind)| kind.inputs().iter().any(|p| p.kind.accepts(output)));
+        }
+        catalog
+    }
+
     fn menu_visible_items(
         &self,
         cx: &mut Context<Self>,
@@ -9539,7 +9722,7 @@ impl Editor {
             .content()
             .trim()
             .to_lowercase();
-        let catalog = Self::node_menu_catalog();
+        let catalog = self.compatible_catalog();
         if !query.is_empty() {
             return catalog
                 .into_iter()
@@ -9613,7 +9796,17 @@ impl Editor {
         self.palette_anchor = anchor;
         self.palette_open = true;
         self.menu_selection = 0;
-        self.menu_category = if self.recent_menu.is_empty() { 1 } else { 0 };
+        self.menu_category = if self.pending_connection.is_some() {
+            let catalog = self.compatible_catalog();
+            Self::menu_categories()
+                .iter()
+                .position(|category| catalog.iter().any(|entry| entry.0 == *category))
+                .unwrap_or(1)
+        } else if self.recent_menu.is_empty() {
+            1
+        } else {
+            0
+        };
         self.menu_search_input
             .update(cx, |input, cx| input.set_content_silent("", cx));
         let search_input = self.menu_search_input.clone();
@@ -9634,7 +9827,7 @@ impl Editor {
             .trim()
             .to_lowercase();
         let query_is_empty = query.is_empty();
-        let catalog = Self::node_menu_catalog();
+        let catalog = self.compatible_catalog();
         let visible = self.menu_visible_items(cx);
         let total = visible.len();
         let selected = self.menu_selection.min(total.saturating_sub(1));
@@ -9655,7 +9848,10 @@ impl Editor {
         for (index, category) in categories.iter().enumerate() {
             let category = *category;
             let count = if category == "最近" {
-                self.recent_menu.len().min(catalog.len())
+                self.recent_menu
+                    .iter()
+                    .filter(|id| catalog.iter().any(|entry| entry.1 == **id))
+                    .count()
             } else {
                 catalog.iter().filter(|entry| entry.0 == category).count()
             };
@@ -10686,8 +10882,8 @@ impl Editor {
         for node in &self.graph.nodes {
             min_x = min_x.min(node.x);
             min_y = min_y.min(node.y);
-            max_x = max_x.max(node.x + node_width(&node.kind));
-            max_y = max_y.max(node.y + node_height(&node.kind));
+            max_x = max_x.max(node.x + node.width());
+            max_y = max_y.max(node.y + node.height());
         }
         let graph_width = (max_x - min_x).max(1.0);
         let graph_height = (max_y - min_y).max(1.0);
@@ -10709,8 +10905,8 @@ impl Editor {
                     .absolute()
                     .left(px((node.x - min_x) * scale))
                     .top(px((node.y - min_y) * scale))
-                    .w(px((node_width(&node.kind) * scale).max(3.0)))
-                    .h(px((node_height(&node.kind) * scale).max(2.0)))
+                    .w(px((node.width() * scale).max(3.0)))
+                    .h(px((node.height() * scale).max(2.0)))
                     .rounded(px(2.0))
                     .bg(rgb(node.kind.accent())),
             );
@@ -10745,6 +10941,9 @@ impl Render for Editor {
             .is_some_and(|runtime| !runtime.is_running())
         {
             if let Some(runtime) = self.runtime.take() {
+                runtime.sync_cv_results(&mut self.cv_revision, &mut self.cv_results);
+                self.executed_nodes = runtime.executed_nodes();
+                self.node_errors = runtime.node_errors();
                 self.status = runtime.status();
                 self.overlay.set_enabled(false);
                 self.overlay.update_graph(&self.graph);
@@ -10846,6 +11045,7 @@ impl Render for Editor {
                                 |this, _, window, cx| {
                                     if this.palette_open {
                                         this.palette_open = false;
+                                        this.pending_connection = None;
                                         window.focus(&this.focus_handle, cx);
                                     } else {
                                         this.open_context_menu(
@@ -10885,6 +11085,9 @@ impl Render for Editor {
                     ),
             )
             .child(body)
+            .when(self.automation_choice.is_some(), |root| {
+                root.child(self.render_automation_choice(cx))
+            })
             .when(self.ai_settings_open, |root| {
                 root.child(self.render_ai_settings(cx))
             })
@@ -10930,6 +11133,7 @@ impl Render for Editor {
                     cx.stop_propagation();
                 } else if this.palette_open {
                     this.palette_open = false;
+                    this.pending_connection = None;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                     cx.stop_propagation();
@@ -10937,6 +11141,8 @@ impl Render for Editor {
                     this.ai_settings_open = false;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
+                    cx.stop_propagation();
+                } else if this.cancel_automation_field(window, cx) {
                     cx.stop_propagation();
                 } else if this.color_picker.is_some() {
                     this.color_picker = None;
@@ -11041,8 +11247,8 @@ fn prepare_edges(
                 + NODE_DIVIDER_HEIGHT
                 + NODE_PORT_ROW_HEIGHT * (input_index as f32 + 0.5);
             let viewport = CanvasViewport { pan_x, pan_y, zoom };
-            let start = viewport.port_position(from.x, from.y, NODE_WIDTH, y_from, true);
-            let end = viewport.port_position(to.x, to.y, NODE_WIDTH, y_to, false);
+            let start = viewport.port_position(from.x, from.y, from.width(), y_from, true);
+            let end = viewport.port_position(to.x, to.y, to.width(), y_to, false);
             let (control_a, control_b) = canvas_core::wire_controls(start, end);
             let min_x = start.0.min(end.0).min(control_a.0).min(control_b.0);
             let max_x = start.0.max(end.0).max(control_a.0).max(control_b.0);
@@ -11060,8 +11266,8 @@ fn prepare_edges(
                 control_a,
                 control_b,
                 end,
-                start_color: port_color(output.kind),
-                end_color: port_color(input.kind),
+                start_color: output.color(),
+                end_color: input.color(),
                 selected: selected_edge == Some(index),
                 hovered: false,
             })
@@ -11472,6 +11678,12 @@ fn resized_group(
 
 trait HasPosition {
     fn position(&self) -> gpui::Point<Pixels>;
+}
+
+impl HasPosition for gpui::MouseUpEvent {
+    fn position(&self) -> gpui::Point<Pixels> {
+        self.position
+    }
 }
 
 impl HasPosition for MouseDownEvent {

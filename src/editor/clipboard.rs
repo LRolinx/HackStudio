@@ -2,6 +2,7 @@ use super::*;
 
 // One in-memory clipboard shared by all editor entities. Leave OS text alone.
 struct NodeClipboard {
+    sequence: u32,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
 }
@@ -13,8 +14,8 @@ impl NodeClipboard {
         for group in graph.nodes.iter().filter(|n| selection.contains(&n.id)) {
             if let NodeKind::Group { width, height, .. } = group.kind {
                 for node in &graph.nodes {
-                    let x = node.x + node_width(&node.kind) * 0.5;
-                    let y = node.y + node_height(&node.kind) * 0.5;
+                    let x = node.x + node.width() * 0.5;
+                    let y = node.y + node.height() * 0.5;
                     if (group.x..=group.x + width).contains(&x)
                         && (group.y..=group.y + height).contains(&y)
                     {
@@ -24,6 +25,9 @@ impl NodeClipboard {
             }
         }
         Self {
+            sequence: unsafe {
+                windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+            },
             nodes: graph
                 .nodes
                 .iter()
@@ -81,6 +85,9 @@ impl NodeClipboard {
         let mut added = Vec::with_capacity(nodes.len());
         for node in nodes {
             let id = graph.add_node(node.kind.clone(), node.x + dx, node.y + dy);
+            if let Some(copy) = graph.nodes.last_mut() {
+                copy.automation_size = node.automation_size;
+            }
             remap.insert(node.id, id);
             added.push(id);
         }
@@ -111,6 +118,27 @@ impl Editor {
         cx.notify();
     }
     pub(super) fn paste_nodes(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // 在应用内复制节点后，系统剪贴板里遗留的旧图片不能抢占粘贴。
+        let sequence =
+            unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        if cx
+            .try_global::<NodeClipboard>()
+            .is_none_or(|data| data.sequence != sequence)
+            && let Some(item) = cx.read_from_clipboard()
+        {
+            match crate::kmauto::ui::clipboard_image_path(item) {
+                Ok(Some(path)) => {
+                    self.place_automation_image(path, true, window, cx);
+                    return;
+                }
+                Err(error) => {
+                    self.status = error;
+                    cx.notify();
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
         let Some(data) = cx.try_global::<NodeClipboard>() else {
             return;
         };

@@ -867,6 +867,14 @@ impl Graph {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_nodes(true)
+    }
+
+    pub(crate) fn validate_embedded(&self) -> Result<(), String> {
+        self.validate_nodes(false)
+    }
+
+    fn validate_nodes(&self, require_start: bool) -> Result<(), String> {
         if self.format_version != FLOW_FORMAT_VERSION {
             return Err(format!("不支持的工作流版本：{}", self.format_version));
         }
@@ -1019,7 +1027,7 @@ impl Graph {
                 _ => {}
             }
         }
-        if start_count != 1 {
+        if start_count > 1 || (require_start && start_count == 0) {
             return Err("工作流必须且只能有一个“开始”节点".to_owned());
         }
 
@@ -1027,17 +1035,15 @@ impl Graph {
         let mut inputs = HashSet::with_capacity(self.edges.len());
         // 节点索引：避免校验连线时反复 O(N) 扫描节点。
         let by_id = self.node_index();
-        // 数据输入索引：用于线性时间的循环检测。
-        let mut data_input = HashMap::with_capacity(self.edges.len());
+        // 图像和逻辑节点各只有一个数据输出。沿输出检查可覆盖所有输入分支。
+        let mut data_next = HashMap::with_capacity(self.edges.len());
         for edge in &self.edges {
-            let Some(&source_index) = by_id.get(&edge.from) else {
+            let Some(source) = self.node_at(&by_id, edge.from) else {
                 return Err(format!("连线引用了不存在的源节点：{}", edge.from));
             };
-            let Some(&target_index) = by_id.get(&edge.to) else {
+            let Some(target) = self.node_at(&by_id, edge.to) else {
                 return Err(format!("连线引用了不存在的目标节点：{}", edge.to));
             };
-            let source = &self.nodes[source_index];
-            let target = &self.nodes[target_index];
             if matches!(&target.kind, NodeKind::Start) {
                 return Err("连线不能连接到“开始”节点".to_owned());
             }
@@ -1065,7 +1071,11 @@ impl Graph {
                         edge.to, edge.input
                     ));
                 }
-                data_input.insert((edge.to, edge.input.as_str()), edge.from);
+                if let Some(kind @ ("image" | "boolean")) =
+                    source.kind.output_port_type(&edge.output)
+                {
+                    data_next.insert((edge.from, kind), edge.to);
+                }
             }
         }
 
@@ -1089,19 +1099,10 @@ impl Graph {
                     if !visited.insert(current) {
                         return Err(format!("{label}数据连线不能形成循环"));
                     }
-                    let Some(current_node) = self.node_at(&by_id, current) else {
+                    let Some(&next) = data_next.get(&(current, data_type)) else {
                         break;
                     };
-                    let source = current_node
-                        .kind
-                        .input_ports()
-                        .iter()
-                        .find(|input| current_node.kind.input_port_type(input) == Some(data_type))
-                        .and_then(|input| data_input.get(&(current, *input)).copied());
-                    let Some(source) = source else {
-                        break;
-                    };
-                    current = source;
+                    current = next;
                 }
                 acyclic.extend(visited.iter().copied());
             }
@@ -2041,6 +2042,14 @@ mod tests {
         assert!(!CompareOperator::Greater.matches(3, 10));
         assert!(CompareOperator::NotEqual.matches(1, 2));
         assert_eq!(CompareOperator::Equal.symbol(), "=");
+    }
+
+    #[test]
+    fn embedded_graph_rejects_cycle_through_second_logic_input() {
+        let mut graph = Graph::new();
+        graph.nodes = vec![node(2, NodeKind::LogicNot), node(3, NodeKind::LogicAnd)];
+        graph.edges = vec![edge(2, "boolean", 3, "b"), edge(3, "boolean", 2, "boolean")];
+        assert!(graph.validate_embedded().unwrap_err().contains("循环"));
     }
 
     #[test]

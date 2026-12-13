@@ -3,6 +3,16 @@ use crate::kmauto::{
     model::{MatchMoveMode, MouseButton as KmButton, NodeKind as Kind, ScrollDirection},
     ui::Workspace,
 };
+use files::{FileAction, ImageTarget};
+
+pub(super) mod choice;
+mod files;
+pub(super) mod preview;
+
+pub(super) fn has_preview(kind: &Kind) -> bool {
+    kind.output_ports().contains(&"image")
+        || matches!(kind, Kind::FindImage { .. } | Kind::SaveImage { .. })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliderField {
@@ -537,12 +547,6 @@ pub(super) fn edit_path(kind: &mut Kind, text: String) -> bool {
 pub(super) fn option_label(kind: &Kind) -> Option<String> {
     Some(match kind {
         Kind::BooleanValue { value } => format!("值 · {}", if *value { "真" } else { "假" }),
-        Kind::Click { button } => format!("按键 · {}", button.label()),
-        Kind::ClickMatch { button } => format!("按键 · {}", button.label()),
-        Kind::MouseDown { button } => format!("按键 · {}", button.label()),
-        Kind::MouseUp { button } => format!("按键 · {}", button.label()),
-        Kind::IfMouseButtonDown { button } => format!("按键 · {}", button.label()),
-        Kind::DragMouse { button, .. } => format!("按键 · {}", button.label()),
         Kind::MatchMoveSettings { mode, .. } => format!(
             "轨迹 · {}",
             match mode {
@@ -564,12 +568,6 @@ pub(super) fn option_label(kind: &Kind) -> Option<String> {
 fn cycle_option(kind: &mut Kind) {
     match kind {
         Kind::BooleanValue { value } => *value = !*value,
-        Kind::Click { button }
-        | Kind::ClickMatch { button }
-        | Kind::MouseDown { button }
-        | Kind::MouseUp { button }
-        | Kind::IfMouseButtonDown { button }
-        | Kind::DragMouse { button, .. } => *button = next_mouse_button(*button),
         Kind::MatchMoveSettings { mode, .. } => {
             *mode = match *mode {
                 MatchMoveMode::Straight => MatchMoveMode::Curve,
@@ -595,16 +593,6 @@ fn cycle_option(kind: &mut Kind) {
         }
         Kind::ImageMorphology { mode, .. } => *mode = mode.next(),
         _ => {}
-    }
-}
-
-fn next_mouse_button(button: KmButton) -> KmButton {
-    match button {
-        KmButton::Left => KmButton::Right,
-        KmButton::Right => KmButton::Middle,
-        KmButton::Middle => KmButton::Back,
-        KmButton::Back => KmButton::Forward,
-        KmButton::Forward => KmButton::Left,
     }
 }
 
@@ -695,7 +683,12 @@ impl Editor {
         .detach();
     }
 
-    fn open_automation_image(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_automation_image(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(graph) = self.graph.kmauto_graph() else {
             return;
         };
@@ -733,6 +726,54 @@ impl Editor {
         cx.notify();
     }
 
+    pub(super) fn compact_automation(&self, node: &Node, kind: &Kind, inset: f32) -> AnyElement {
+        let zoom = self.zoom;
+        let id = node.id;
+        let (label, color) = if let Some(error) = self.node_errors.get(&id) {
+            (error.clone(), COLOR_ERROR)
+        } else if let Kind::FindImage { threshold, .. } = kind {
+            let (result, color) = match self.cv_results.get(&id) {
+                Some(result) if result.matched => ("找到", COLOR_RUNNING),
+                Some(_) => ("未找到", COLOR_ERROR),
+                None => ("待识别", COLOR_MUTED),
+            };
+            (format!("{result} {threshold:.2}"), color)
+        } else {
+            (kind.summary(), COLOR_MUTED)
+        };
+        let line = (13. * zoom).max(9.);
+        let mut content = div()
+            .absolute()
+            .left(px(inset))
+            .right(px(inset))
+            .top(px((16. * zoom).max(6.) + line + 1.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px((11. * zoom).max(7.)))
+            .line_height(px(line))
+            .text_color(rgb(color))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .child(label),
+            );
+        if has_preview(kind) {
+            let height = (node.height() * zoom - 2. * line - (16. * zoom).max(6.) - 8.).max(1.);
+            content = content.child(self.automation_previews.view(
+                id,
+                "image",
+                "无图像",
+                height / zoom,
+                zoom,
+            ));
+        }
+        content.into_any_element()
+    }
+
     pub(super) fn automation_detail(
         &self,
         node: &Node,
@@ -746,6 +787,99 @@ impl Editor {
             .gap(px(6.0 * self.zoom))
             .min_w(px(0.0));
 
+        let zoom = self.zoom;
+        let preview = &self.automation_previews;
+        let extra = node.height() - node_height(&node.kind);
+        if let Kind::FindImage { .. } = kind {
+            let (text, color) = match self.cv_results.get(&id) {
+                Some(result)
+                    if let (Some(score), Some((x, y))) = (result.score, result.position) =>
+                {
+                    let (label, color) = if result.matched {
+                        ("找到", COLOR_RUNNING)
+                    } else {
+                        ("低于阈值", 0xE4AA58)
+                    };
+                    (
+                        format!("上次{label} · {:.1}% · ({x}, {y})", score * 100.),
+                        color,
+                    )
+                }
+                Some(_) => ("上次未找到".to_owned(), COLOR_ERROR),
+                None => ("尚无结果".to_owned(), COLOR_MUTED),
+            };
+            let scene_connected = self.input_node(id, "scene").is_some();
+            let template = preview.source_label(id, "image").unwrap_or_default();
+            body = body
+                .child(
+                    div()
+                        .text_size(px(11. * zoom))
+                        .text_color(rgb(color))
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .text_size(px(10. * zoom))
+                        .text_color(rgb(COLOR_MUTED))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(format!("模板  {template}")),
+                )
+                .child(preview.view(
+                    id,
+                    "image",
+                    "未选择模板",
+                    if scene_connected {
+                        86. + extra / 2.
+                    } else {
+                        172. + extra
+                    },
+                    zoom,
+                ))
+                .child(
+                    div()
+                        .text_size(px(10. * zoom))
+                        .text_color(rgb(COLOR_MUTED))
+                        .child(if scene_connected {
+                            "画面"
+                        } else {
+                            "画面 · 运行时截屏"
+                        }),
+                );
+            if scene_connected {
+                body =
+                    body.child(preview.view(id, "scene", "画面输入未就绪", 86. + extra / 2., zoom));
+            }
+        } else if has_preview(kind) {
+            let (empty, height) = match kind {
+                Kind::ImageInput { .. } => ("未选择图片", 100.),
+                Kind::ScreenView => ("等待截图", 200.),
+                Kind::ImageEdit { .. } => ("未接入图像", 160.),
+                _ => ("未接入图像", 100.),
+            };
+            body = body.child(preview.view(id, "image", empty, height + extra, zoom));
+        }
+        if let Kind::CheckPixelColor {
+            color, tolerance, ..
+        } = kind
+        {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6. * zoom))
+                    .child(
+                        div()
+                            .size(px(16. * zoom))
+                            .rounded(px(3.))
+                            .bg(rgb(*color & 0xFFFFFF)),
+                    )
+                    .child(format!("#{:06X} · 容差 {tolerance}", color & 0xFFFFFF))
+                    .text_size(px(11. * zoom))
+                    .text_color(rgb(COLOR_TEXT)),
+            );
+        }
         let sliders = slider_specs(kind);
         for spec in sliders.iter() {
             body = body.child(self.slider_field_row(
@@ -783,6 +917,9 @@ impl Editor {
             );
         }
 
+        if let Some(control) = self.automation_choice_control(id, kind, cx) {
+            return body.child(control).into_any_element();
+        }
         let option = option_label(kind);
         if sliders.is_empty() && option.is_none() {
             if let Some(value) = kind.property_text() {
@@ -800,7 +937,12 @@ impl Editor {
                         &value,
                         cx,
                     ));
-            } else if path(kind).is_none() {
+            } else if !has_preview(kind)
+                || matches!(
+                    kind,
+                    Kind::ImageInvert | Kind::ImageEqualize | Kind::ImageGrayscale
+                )
+            {
                 body = body.child(
                     div()
                         .text_size(px(11.0))
@@ -809,30 +951,46 @@ impl Editor {
                 );
             }
         }
-        if let Some(path) = path(kind) {
-            body = body
-                .child(self.text_field_row(id, NodeField::AutomationPath, "图片", path, cx))
-                .child(
-                    button(format!("km-image-{id}"), "选择图片").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            this.pick_image(id, window, cx, |kind, text| {
-                                if let NodeKind::KMAuto(kind) = kind {
-                                    edit_path(kind, text);
-                                }
-                            });
-                        },
-                    )),
-                );
-        }
-        if matches!(kind, Kind::ImageEdit { .. }) {
-            body = body.child(
-                button(format!("km-edit-{id}"), "编辑图像").on_click(cx.listener(
-                    move |this, _, window, cx| {
+        if let Some(action) = FileAction::for_kind(kind) {
+            let mut actions = div().flex().gap(px(6. * zoom));
+            if matches!(kind, Kind::ImageEdit { .. }) {
+                actions = actions.child(button(format!("km-edit-{id}"), "编辑图像").on_click(
+                    cx.listener(move |this, _, window, cx| {
                         this.open_automation_image(id, window, cx);
                         cx.stop_propagation();
-                    },
-                )),
-            );
+                    }),
+                ));
+            }
+            let target = matches!(action, FileAction::Image)
+                .then(|| ImageTarget::resolve(&self.graph, id))
+                .flatten();
+            if let Some(path) = path(kind)
+                && target == Some(ImageTarget::Existing(id))
+            {
+                let label = "路径";
+                body =
+                    body.child(self.text_field_row(id, NodeField::AutomationPath, label, path, cx));
+            }
+            if !matches!(action, FileAction::Image) || target.is_some() {
+                let label = match action {
+                    FileAction::Save => "选择保存位置",
+                    FileAction::App => "选择程序",
+                    FileAction::Image if matches!(target, Some(ImageTarget::Insert(_))) => {
+                        "打开图片"
+                    }
+                    FileAction::Image if matches!(target, Some(ImageTarget::Existing(source)) if source != id) => {
+                        "更换上游图片"
+                    }
+                    FileAction::Image if matches!(kind, Kind::FindImage { .. }) => "选择模板",
+                    FileAction::Image => "选择图片",
+                };
+                actions = actions.child(button(format!("km-file-{id}"), label).on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.choose_automation_file(id, action, window, cx)
+                    }),
+                ));
+            }
+            body = body.child(actions);
         }
         if let Some(label) = option {
             body = body.child(button(format!("km-mode-{id}"), label).on_click(cx.listener(
@@ -856,6 +1014,84 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_and_replacement_follow_the_same_filter_chain() {
+        use crate::kmauto::{
+            execution::{ImageSourceRef, RunIndex},
+            vision::ImagePreprocess,
+        };
+        let mut graph = Graph::new();
+        let mut add = |kind| graph.add_node(NodeKind::KMAuto(Box::new(kind)), 0., 0.);
+        let cv = add(Kind::FindImage {
+            template_path: "fallback.png".into(),
+            threshold: 0.9,
+        });
+        let invert = add(Kind::ImageInvert);
+        let threshold = add(Kind::ImageThreshold { level: 91 });
+        let screen = add(Kind::ScreenView);
+        let image = crate::model::PortKind::KMAuto("image");
+        assert_eq!(graph.compatible_input(image, cv).as_deref(), Some("image"));
+        for (from, to, input) in [(invert, threshold, "image"), (threshold, cv, "image")] {
+            graph.edges.push(Edge {
+                from,
+                to,
+                input: input.into(),
+                output: "image".into(),
+            });
+        }
+        assert!(graph.automation_cycle(threshold, invert));
+        assert!(!graph.automation_cycle(screen, cv));
+        assert_eq!(graph.compatible_input(image, cv).as_deref(), Some("scene"));
+        graph.edges.push(Edge {
+            from: screen,
+            to: cv,
+            input: "scene".into(),
+            output: "image".into(),
+        });
+        assert_eq!(graph.compatible_input(image, cv), None);
+        let target = ImageTarget::resolve(&graph, cv).unwrap();
+        assert_eq!(target, ImageTarget::Insert(invert));
+        target.apply(&mut graph, "old.png".into());
+        let target = ImageTarget::resolve(&graph, cv).unwrap();
+        assert!(matches!(target, ImageTarget::Existing(_)));
+        target.apply(&mut graph, "actual.png".into());
+        let projected = graph.kmauto_graph().unwrap();
+        projected.validate_embedded().unwrap();
+        let index = RunIndex::build(&projected);
+        let template = index.preview_chain(cv, "image").unwrap().unwrap();
+        assert_eq!(template.source, ImageSourceRef::File("actual.png".into()));
+        assert_eq!(
+            template.operations,
+            vec![ImagePreprocess::Invert, ImagePreprocess::Threshold(91)]
+        );
+        assert_eq!(
+            index.preview_chain(threshold, "image").unwrap().unwrap(),
+            template
+        );
+        assert_eq!(
+            index.preview_chain(cv, "scene").unwrap().unwrap().source,
+            ImageSourceRef::Screen
+        );
+        assert_eq!(ImageTarget::resolve(&graph, screen), None);
+    }
+
+    #[test]
+    fn automation_validation_allows_native_entry_but_rejects_invalid_filters() {
+        let mut graph = Graph::new();
+        graph.add_node(NodeKind::KMAuto(Box::new(Kind::ImageGrayscale)), 0., 0.);
+        let projection = graph.kmauto_graph().unwrap();
+        assert!(projection.validate().is_err());
+        projection.validate_embedded().unwrap();
+        graph.add_node(
+            NodeKind::KMAuto(Box::new(Kind::ImageConvolve {
+                kernel: "1,2".into(),
+            })),
+            0.,
+            0.,
+        );
+        assert!(graph.kmauto_graph().unwrap().validate_embedded().is_err());
+    }
 
     #[test]
     fn imported_workflow_can_add_normal_start_from_menu() {

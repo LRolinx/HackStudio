@@ -75,16 +75,16 @@ struct LiveScenePreviewRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChoicePickerKind {
+pub(crate) enum ChoicePickerKind {
     MouseButton,
     Key,
 }
 
 #[derive(Clone)]
-struct ChoiceOption {
-    value: String,
-    label: String,
-    search: String,
+pub(crate) struct ChoiceOption {
+    pub(crate) value: String,
+    pub(crate) label: String,
+    pub(crate) search: String,
 }
 
 struct ChoicePickerState {
@@ -147,7 +147,7 @@ fn input_port_color(kind: &NodeKind, port: &str) -> u32 {
         .unwrap_or(COLOR_NEUTRAL)
 }
 
-fn output_port_color(port: &str) -> u32 {
+pub(crate) fn output_port_color(port: &str) -> u32 {
     match port {
         "image" => COLOR_IMAGE,
         "movement" => COLOR_MOVEMENT,
@@ -5502,7 +5502,7 @@ impl Workspace {
         });
     }
 
-    fn choice_picker_options(kind: ChoicePickerKind) -> Vec<ChoiceOption> {
+    pub(crate) fn choice_picker_options(kind: ChoicePickerKind) -> Vec<ChoiceOption> {
         match kind {
             ChoicePickerKind::MouseButton => vec![
                 ChoiceOption {
@@ -10955,7 +10955,7 @@ fn node_height(kind: &NodeKind) -> f32 {
     node_base_height(kind) + NODE_DIVIDER_HEIGHT + NODE_PORT_ROW_HEIGHT * port_rows as f32
 }
 
-fn node_base_height(kind: &NodeKind) -> f32 {
+pub(crate) fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
         NodeKind::Start | NodeKind::Stop => 132.0,
         NodeKind::ImageInput { .. } => 226.0,
@@ -12163,7 +12163,7 @@ fn screen_preview_box_with_height(
         .into_any_element()
 }
 
-fn first_supported_image(paths: &[PathBuf]) -> Option<&PathBuf> {
+pub(crate) fn first_supported_image(paths: &[PathBuf]) -> Option<&PathBuf> {
     paths.iter().find(|path| {
         path.extension()
             .and_then(|extension| extension.to_str())
@@ -12176,7 +12176,7 @@ fn first_supported_image(paths: &[PathBuf]) -> Option<&PathBuf> {
     })
 }
 
-fn clipboard_image_path(item: ClipboardItem) -> Result<Option<PathBuf>, String> {
+pub(crate) fn clipboard_image_path(item: ClipboardItem) -> Result<Option<PathBuf>, String> {
     for entry in item.into_entries() {
         match entry {
             ClipboardEntry::Image(image) => {

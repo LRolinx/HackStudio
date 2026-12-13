@@ -88,6 +88,9 @@ impl Editor {
         self.space_held = false;
         self.pending_connection = None;
         self.palette_open = false;
+        self.automation_choice = None;
+        self.automation_previews
+            .update(&self.graph, std::iter::empty(), cx);
         self.ai_job = None;
         self.ai_thinking = false;
         self.executed_nodes.clear();

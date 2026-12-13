@@ -7,6 +7,7 @@ static TRANSIENT: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn paths_survive_process_restart_and_drop_transient_matches() {
+    let _exclusive = crate::TEST_EXE_LOCK.lock().unwrap();
     const FIXTURE: &str = "HACK_STUDIO_LOCATOR_FIXTURE";
     if let Ok(stage) = std::env::var(FIXTURE) {
         let xyz = Box::new([0usize, 42]);

@@ -58,7 +58,7 @@ pub type SharedProgress = Arc<Mutex<RunProgress>>;
 /// `Graph::node` / `Graph::next_node` / `Graph::input_source` 都是线性扫描，
 /// 而执行循环最多走 10,000 步，因此每步查找是主要热点。建立索引后
 /// 单步查找为 O(1)，构建成本为 O(N + E)。
-struct RunIndex<'a> {
+pub(crate) struct RunIndex<'a> {
     /// 按 `nodes` 顺序遇到的第一个“开始”节点。
     start: Option<&'a Node>,
     /// 节点 ID → 节点；重复 ID 时保留第一个，与 `Graph::node` 一致。
@@ -70,7 +70,7 @@ struct RunIndex<'a> {
 }
 
 impl<'a> RunIndex<'a> {
-    fn build(graph: &'a Graph) -> Self {
+    pub(crate) fn build(graph: &'a Graph) -> Self {
         let mut start = None;
         let mut nodes = HashMap::with_capacity(graph.nodes.len());
         for node in &graph.nodes {
@@ -261,7 +261,7 @@ fn run_graph_steps(
         .0;
     let mut repeat_state = RepeatState::default();
     let mut last_match: Option<crate::kmauto::vision::ImageMatch> = None;
-    // 同一轮运行内模板不变，缓存解码和预处理结果；场景画面仍在每次执行识图时重新抓取。
+    // 缓存本轮的文件模板，实时模板与场景画面每次重新获取。
     let mut template_cache = HashMap::<u64, image::GrayImage>::new();
     // 复用布尔求值的访问集合，避免每次逻辑分支判断都分配一个新 HashSet。
     let mut condition_visited = HashSet::new();
@@ -488,47 +488,50 @@ fn run_graph_steps(
                 template_path,
                 threshold,
             } => {
-                // 模板链：仍使用 “image” 输入端口；File 直接作为模板文件，
-                // Screen 走旧版临时 PNG 截图以保持向后兼容。
                 let template_chain = image_preprocessing_chain(&index, node.id, "image")?;
                 let template_operations = template_chain
                     .as_ref()
-                    .map(|chain| chain.operations.clone())
-                    .unwrap_or_default();
-                let template_file = template_chain
-                    .as_ref()
-                    .map(|chain| resolve_image_source_path(&chain.source))
-                    .transpose()?;
-                let template_path = template_file.as_deref().unwrap_or(template_path.as_str());
-                if template_path.trim().is_empty() {
-                    return Err(if template_file.is_some() {
-                        "请先为图像输入节点选择图片".to_owned()
-                    } else {
-                        "请先选择识图模板或连接图像输入".to_owned()
-                    });
-                }
-                // 画面链：可选 “scene” 输入端口。连接后识图在给定画面上进行，
-                // 不再实时截屏；未连接时沿用旧行为（vision 回退到逐显示器截图）。
+                    .map_or(&[][..], |chain| chain.operations.as_slice());
+                // 文件模板按节点缓存。屏幕模板必须在每次执行时重新采集，不能复用首帧。
+                let live_template;
+                let template = match template_chain.as_ref().map(|chain| &chain.source) {
+                    Some(ImageSourceRef::Screen) => {
+                        live_template = crate::kmauto::vision::capture_preprocessed_screen(
+                            template_operations,
+                        )?
+                        .image;
+                        &live_template
+                    }
+                    file => {
+                        let path = match file {
+                            Some(ImageSourceRef::File(path)) => path,
+                            _ => template_path,
+                        };
+                        if path.trim().is_empty() {
+                            return Err(if file.is_some() {
+                                "请先为图像输入节点选择图片".to_owned()
+                            } else {
+                                "请先选择识图模板或连接图像输入".to_owned()
+                            });
+                        }
+                        match template_cache.entry(node.id) {
+                            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(crate::kmauto::vision::load_preprocessed_image(
+                                    path,
+                                    template_operations,
+                                )?)
+                            }
+                        }
+                    }
+                };
                 let scene_chain = image_preprocessing_chain(&index, node.id, "scene")
                     .map_err(|error| format!("画面输入无效：{error}"))?;
                 let scene = scene_chain.as_ref().map(resolve_scene_chain).transpose()?;
-                let template = match template_cache.get(&node.id) {
-                    Some(template) => template,
-                    None => {
-                        let template = crate::kmauto::vision::load_preprocessed_image(
-                            template_path,
-                            &template_operations,
-                        )?;
-                        template_cache.insert(node.id, template);
-                        template_cache
-                            .get(&node.id)
-                            .expect("template cache insert must be readable")
-                    }
-                };
                 match crate::kmauto::vision::find_prepared_image_in_scene(
                     template,
                     scene.as_ref(),
-                    &template_operations,
+                    template_operations,
                 )? {
                     Some(found) => {
                         let matched = found.score >= *threshold;
@@ -702,17 +705,52 @@ fn run_graph_steps(
 ///
 /// `Screen` 只是标记来源，真正截图由调用方按需执行（`resolve_image_source_path` /
 /// `resolve_scene_chain`），因此回溯连线本身不会触发屏幕采集，便于单元测试。
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ImageSourceRef {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ImageSourceRef {
     File(String),
     Screen,
 }
 
 /// 从某个输入端口回溯得到的完整图像来源与按执行顺序排列的预处理操作。
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ImageChain {
-    source: ImageSourceRef,
-    operations: Vec<ImagePreprocess>,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImageChain {
+    pub(crate) source: ImageSourceRef,
+    pub(crate) operations: Vec<ImagePreprocess>,
+}
+
+impl RunIndex<'_> {
+    /// 预览与运行共用上游解析。处理节点展示自身输出，识图的两个输入分开解析。
+    pub(crate) fn preview_chain(
+        &self,
+        id: u64,
+        port: &'static str,
+    ) -> Result<Option<ImageChain>, String> {
+        let Some(node) = self.node(id) else {
+            return Ok(None);
+        };
+        let source = match &node.kind {
+            NodeKind::ImageInput { path } => ImageSourceRef::File(path.clone()),
+            NodeKind::ScreenView => ImageSourceRef::Screen,
+            kind => {
+                if let Some(mut chain) = image_preprocessing_chain(self, id, port)? {
+                    if let Some(op) = image_preprocess_operation(kind) {
+                        chain.operations.push(op);
+                    }
+                    return Ok(Some(chain));
+                }
+                match kind {
+                    NodeKind::FindImage { template_path, .. } if port == "image" => {
+                        ImageSourceRef::File(template_path.clone())
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(ImageChain {
+            source,
+            operations: Vec::new(),
+        }))
+    }
 }
 
 /// 从 `target_id` 节点的 `input_port` 输入端口向上回溯，得到图像来源与预处理链。

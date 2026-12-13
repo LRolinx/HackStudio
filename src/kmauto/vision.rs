@@ -470,7 +470,11 @@ fn match_gray_template(screen: &GrayImage, template: &GrayImage) -> Option<(i32,
             let mut run = 0;
             for (x, (height, pixel)) in heights.iter_mut().zip(row).enumerate() {
                 *height = if pixel[0] == gray { *height + 1 } else { 0 };
-                run = if *height >= template.height() { run + 1 } else { 0 };
+                run = if *height >= template.height() {
+                    run + 1
+                } else {
+                    0
+                };
                 if run == template.width() {
                     return Some((
                         (x as u32 + 1 - run) as i32,
@@ -545,7 +549,10 @@ fn match_gray_template(screen: &GrayImage, template: &GrayImage) -> Option<(i32,
     Some((x as i32, y as i32, score))
 }
 
-fn preprocess_image(mut image: GrayImage, preprocessors: &[ImagePreprocess]) -> GrayImage {
+pub(crate) fn preprocess_image(
+    mut image: GrayImage,
+    preprocessors: &[ImagePreprocess],
+) -> GrayImage {
     for operation in preprocessors {
         image = match operation {
             ImagePreprocess::Grayscale => image,
@@ -1615,7 +1622,10 @@ mod tests {
         let template = GrayImage::from_raw(2, 2, vec![0, 255, 255, 0]).unwrap();
         image::imageops::replace(&mut screen, &template, 19, 15);
         assert_eq!(match_gray_template(&screen, &template), Some((19, 15, 1.0)));
-        assert_eq!(match_gray_template(&GrayImage::new(21, 17), &template), None);
+        assert_eq!(
+            match_gray_template(&GrayImage::new(21, 17), &template),
+            None
+        );
     }
     #[test]
     fn screen_preview_render_image_resizes_and_converts_to_bgra() {
