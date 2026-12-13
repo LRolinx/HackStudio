@@ -3392,9 +3392,6 @@ impl Editor {
             );
         }
 
-        if self.palette_open {
-            canvas_layer = canvas_layer.child(self.render_context_menu(cx));
-        }
         if self.color_picker.is_some() {
             canvas_layer = canvas_layer.child(self.render_color_picker(cx));
         }
@@ -3417,6 +3414,9 @@ impl Editor {
                         self.status
                     )),
             )
+            .when(self.palette_open, |layer| {
+                layer.child(self.render_context_menu(cx))
+            })
             .into_any_element()
     }
 
@@ -9569,15 +9569,7 @@ impl Editor {
     }
 
     fn render_context_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let width = 552.0;
-        let left = self
-            .palette_anchor
-            .0
-            .clamp(8.0, (self.canvas_size.0 - width - 8.0).max(8.0));
-        let top = self
-            .palette_anchor
-            .1
-            .clamp(8.0, (self.canvas_size.1 - 420.0).max(8.0));
+        let (left, top, width, height) = context_menu_bounds(self.palette_anchor, self.canvas_size);
         let query = self
             .menu_search_input
             .read(cx)
@@ -9788,7 +9780,8 @@ impl Editor {
             .left(px(left))
             .top(px(top))
             .w(px(width))
-            .max_h(px(560.0))
+            .h(px(height))
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(5.0))
@@ -9842,7 +9835,8 @@ impl Editor {
             .child(
                 div()
                     .w_full()
-                    .max_h(px(420.0))
+                    .flex_1()
+                    .min_h(px(0.0))
                     .flex()
                     .gap(px(6.0))
                     .child(
@@ -9850,7 +9844,7 @@ impl Editor {
                             .id("editor-menu-category-scroll")
                             .flex_none()
                             .w(px(150.0))
-                            .max_h(px(420.0))
+                            .min_h(px(0.0))
                             .overflow_y_scroll()
                             .child(category_rows),
                     )
@@ -9859,7 +9853,7 @@ impl Editor {
                         div()
                             .id("editor-menu-submenu-scroll")
                             .flex_1()
-                            .max_h(px(420.0))
+                            .min_h(px(0.0))
                             .overflow_y_scroll()
                             .child(submenu),
                     ),
@@ -9887,6 +9881,7 @@ impl Editor {
                             .child("Esc 关闭 · 输入可搜索"),
                     ),
             )
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -11414,6 +11409,23 @@ fn ai_thinking_bubble() -> AnyElement {
         .into_any_element()
 }
 
+fn context_menu_bounds((x, y): (f32, f32), (cw, ch): (f32, f32)) -> (f32, f32, f32, f32) {
+    let margin = 8.0_f32.min(cw / 2.0).min(ch / 2.0);
+    let width = (cw - 2.0 * margin).min(552.0);
+    let height = (ch - 2.0 * margin).min(544.0);
+    let left = x.clamp(margin, (cw - margin - width).max(margin));
+    let bottom = ch - margin;
+    let top = if y + height <= bottom {
+        y.max(margin)
+    } else if y - height >= margin {
+        (y - height).min(bottom - height).max(margin)
+    } else {
+        // Neither side fits. Keep the full menu inside the canvas.
+        (bottom - height).max(margin)
+    };
+    (left, top, width, height)
+}
+
 fn resized_group(
     size: (f32, f32),
     start: (f32, f32),
@@ -11757,6 +11769,21 @@ mod tests {
         assert_eq!(shift_address_value(0x1000, 4, 1), 0x1004);
         assert_eq!(shift_address_value(0x1000, 8, -1), 0x0FF8);
         assert_eq!(shift_address_value(0, 4, -1), 0);
+    }
+
+    #[test]
+    fn context_menu_fits_above_bottom_clicks_and_inside_small_canvases() {
+        let bounds = super::context_menu_bounds;
+        assert_eq!(bounds((30., 40.), (1100., 800.)).1, 40.);
+        let (x, y, w, h) = bounds((1098., 790.), (1100., 800.));
+        assert_eq!(y + h, 790.);
+        assert_eq!(x + w, 1092.);
+        for (cw, ch) in [(1100., 800.), (440., 588.), (360., 420.)] {
+            for click in [0., ch / 2., ch - 1.] {
+                let (x, y, w, h) = bounds((cw - 1., click), (cw, ch));
+                assert!(x >= 8. && y >= 8. && x + w <= cw - 8. && y + h <= ch - 8.);
+            }
+        }
     }
 
     #[test]
