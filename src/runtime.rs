@@ -187,6 +187,9 @@ pub struct RuntimeHandle {
 
 impl RuntimeHandle {
     pub fn start(graph: Graph, overlay: Arc<SharedOverlay>) -> Self {
+        if has_mixed_flow(&graph) {
+            return Self::start_mixed(graph, overlay);
+        }
         let running = Arc::new(AtomicBool::new(true));
         let status = Arc::new(Mutex::new("运行中".to_owned()));
         let reads = Arc::new(Mutex::new(HashMap::new()));
@@ -399,6 +402,152 @@ impl RuntimeHandle {
         }
     }
 
+    fn start_mixed(graph: Graph, overlay: Arc<SharedOverlay>) -> Self {
+        let running = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new("运行中".to_owned()));
+        let reads = Arc::new(Mutex::new(HashMap::new()));
+        let read_revision = Arc::new(AtomicU64::new(0));
+        let executed = Arc::new(Mutex::new(HashSet::new()));
+        let node_errors = Arc::new(Mutex::new(HashMap::new()));
+        let execution_revision = Arc::new(AtomicU64::new(0));
+        let control = Arc::new(AtomicU8::new(automation::CONTROL_RUNNING));
+        let progress = Arc::new(Mutex::new(automation::RunProgress {
+            finished: false,
+            ..Default::default()
+        }));
+        let (graph_tx, _graph_rx) = mpsc::channel();
+        let worker_control = control.clone();
+        let worker_progress = progress.clone();
+        let worker_reads = reads.clone();
+        let worker_read_revision = read_revision.clone();
+        let worker_executed = executed.clone();
+        let worker_errors = node_errors.clone();
+        let worker_revision = execution_revision.clone();
+        let worker_status = status.clone();
+        let finish_control = control.clone();
+        let worker = thread::spawn(move || {
+            let result = (|| {
+                graph.validate()?;
+                let projection = mixed_automation_graph(&graph);
+                let roots = graph.nodes.iter().filter(|node| {
+                    matches!(node.kind, NodeKind::Start)
+                        || matches!(&node.kind, NodeKind::KMAuto(kind) if matches!(kind.as_ref(), km::NodeKind::Start))
+                }).map(|node| node.id).collect();
+                let mut cache = RuntimeCache {
+                    processes: HashMap::new(),
+                    modules: HashMap::new(),
+                };
+                let mut evaluator = RuntimeEvaluator {
+                    graph: &graph,
+                    cache: &mut cache,
+                    values: HashMap::new(),
+                    evaluating: HashSet::new(),
+                    written: HashSet::new(),
+                    shapes: Vec::new(),
+                    reads: HashMap::new(),
+                    executed: HashSet::new(),
+                    errors: HashMap::new(),
+                };
+                let mut node_shapes = HashMap::new();
+                let callback_control = worker_control.clone();
+                automation::run_graph_linked(
+                    projection,
+                    worker_control,
+                    worker_progress.clone(),
+                    |id| {
+                        if let Ok(mut nodes) = worker_executed.lock() {
+                            nodes.insert(id);
+                        }
+                        worker_revision.fetch_add(1, Ordering::Release);
+                    },
+                    Some(roots),
+                    |id| {
+                        let node = graph.node(id).ok_or_else(|| format!("节点 {id} 不存在"))?;
+                        if matches!(node.kind, NodeKind::KMAuto(_)) {
+                            return Ok(None);
+                        }
+                        // Re-evaluate data and writes on each visit, including automation repeats.
+                        evaluator.values.clear();
+                        evaluator.written.clear();
+                        let result = evaluator.execute_phase(&[id], true, true);
+                        if let Ok(mut errors) = worker_errors.lock() {
+                            errors.clone_from(&evaluator.errors);
+                        }
+                        worker_revision.fetch_add(1, Ordering::Release);
+                        result?;
+                        if node.kind.is_overlay() {
+                            node_shapes.insert(id, std::mem::take(&mut evaluator.shapes));
+                        }
+                        overlay.set_shapes(
+                            graph
+                                .nodes
+                                .iter()
+                                .filter_map(|node| node_shapes.get(&node.id))
+                                .flatten()
+                                .cloned()
+                                .collect(),
+                        );
+                        if let Ok(mut reads) = worker_reads.lock() {
+                            if *reads != evaluator.reads {
+                                reads.clone_from(&evaluator.reads);
+                                worker_read_revision.fetch_add(1, Ordering::Release);
+                            }
+                        }
+                        let mut targets = flow_targets(&graph, id);
+                        if matches!(node.kind, NodeKind::Loop { .. }) {
+                            // Schedule the next iteration behind all complete branches.
+                            let (iteration, _) = collect_flow_order(&graph, targets.clone(), false);
+                            for id in iteration {
+                                node_shapes.remove(&id);
+                            }
+                            for _ in 0..4 {
+                                if callback_control.load(Ordering::Acquire)
+                                    == automation::CONTROL_STOPPED
+                                {
+                                    return Err("流程已停止".to_owned());
+                                }
+                                thread::sleep(Duration::from_millis(4));
+                            }
+                            targets.push(id);
+                        }
+                        Ok(Some(targets))
+                    },
+                )
+            })();
+            if let Ok(mut state) = worker_progress.lock() {
+                state.finished = true;
+                let stopped = finish_control.load(Ordering::Acquire) == automation::CONTROL_STOPPED;
+                state.failed = result.is_err() && !stopped;
+                state.message = if stopped {
+                    "已停止".to_owned()
+                } else {
+                    result.err().unwrap_or_else(|| "流程执行完成".to_owned())
+                };
+                if let Ok(mut status) = worker_status.lock() {
+                    *status = state.message.clone();
+                }
+            }
+            worker_revision.fetch_add(1, Ordering::Release);
+        });
+        Self {
+            automation: Some(AutomationRun {
+                control,
+                progress,
+                executed: executed.clone(),
+                worker: Some(worker),
+            }),
+            running,
+            status,
+            reads,
+            read_revision,
+            executed,
+            node_errors,
+            execution_revision,
+            graph_tx,
+            thread: None,
+        }
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
             || self.automation.as_ref().is_some_and(AutomationRun::running)
@@ -413,7 +562,7 @@ impl RuntimeHandle {
         if let Some(run) = &self.automation {
             if let Ok(progress) = run.progress.lock() {
                 if progress.failed || !progress.finished {
-                    if status == "流程执行完成" {
+                    if status == "流程执行完成" || status == progress.message {
                         status.clear();
                     }
                     if !status.is_empty() {
@@ -490,6 +639,52 @@ impl RuntimeHandle {
 impl Drop for RuntimeHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+fn has_mixed_flow(graph: &Graph) -> bool {
+    graph.edges.iter().any(|edge| {
+        edge.input == "flow"
+            && graph
+                .node(edge.from)
+                .zip(graph.node(edge.to))
+                .is_some_and(|(from, to)| {
+                    matches!(from.kind, NodeKind::KMAuto(_))
+                        != matches!(to.kind, NodeKind::KMAuto(_))
+                })
+    })
+}
+
+fn mixed_automation_graph(graph: &Graph) -> km::Graph {
+    km::Graph {
+        format_version: km::FLOW_FORMAT_VERSION,
+        name: graph.name.clone(),
+        next_id: graph.next_id,
+        nodes: graph
+            .nodes
+            .iter()
+            .map(|node| km::Node {
+                id: node.id,
+                x: node.x,
+                y: node.y,
+                width: 0.,
+                height: 0.,
+                kind: match &node.kind {
+                    NodeKind::KMAuto(kind) => (**kind).clone(),
+                    _ => km::NodeKind::Wait { milliseconds: 0 },
+                },
+            })
+            .collect(),
+        edges: graph
+            .edges
+            .iter()
+            .map(|edge| km::Edge {
+                from: edge.from,
+                to: edge.to,
+                input: edge.input.clone(),
+                output: edge.output.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -1249,6 +1444,231 @@ mod tests {
             "{}",
             runtime.status()
         );
+        assert!(runtime.node_errors().is_empty());
+    }
+
+    fn connect_flow(graph: &mut Graph, from: u64, output: &str, to: u64) {
+        graph.edges.push(crate::model::Edge {
+            from,
+            to,
+            output: output.into(),
+            input: "flow".into(),
+        });
+    }
+
+    fn await_completion(runtime: &RuntimeHandle) {
+        let before = Instant::now();
+        while runtime.is_running() && before.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!runtime.is_running(), "{}", runtime.status());
+        assert!(
+            runtime.node_errors().is_empty(),
+            "{:?}",
+            runtime.node_errors()
+        );
+    }
+
+    #[test]
+    fn mixed_flow_waits_then_writes_and_reads_own_process_memory() {
+        let mut memory = Box::new([7u32; 16]);
+        let address = memory.as_mut_ptr() as u64;
+        let mut graph = Graph::new();
+        let process = graph.add_node(
+            NodeKind::Process {
+                name: std::env::current_exe()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                handle_outputs: 1,
+            },
+            0.,
+            0.,
+        );
+        let wait = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 100 })),
+            0.,
+            0.,
+        );
+        let write = graph.add_node(
+            NodeKind::WriteMemory {
+                address,
+                offsets: String::new(),
+                value_type: ValueType::U32,
+                value: "42".into(),
+            },
+            0.,
+            0.,
+        );
+        let wait_after = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 1 })),
+            0.,
+            0.,
+        );
+        let read = graph.add_node(
+            NodeKind::ReadMemory {
+                address,
+                offsets: String::new(),
+                size: 4,
+                value_type: ValueType::U32,
+                count: 1,
+            },
+            0.,
+            0.,
+        );
+        for (from, to) in [
+            (1, process),
+            (process, wait),
+            (wait, write),
+            (write, wait_after),
+            (wait_after, read),
+        ] {
+            connect_flow(&mut graph, from, "next", to);
+        }
+        for to in [write, read] {
+            graph.edges.push(crate::model::Edge {
+                from: process,
+                to,
+                output: "process".into(),
+                input: "base".into(),
+            });
+        }
+        graph.validate().unwrap();
+        let loaded: Graph = serde_json::from_slice(&serde_json::to_vec(&graph).unwrap()).unwrap();
+        assert_eq!(loaded, graph);
+        let mut runtime = RuntimeHandle::start(graph.clone(), SharedOverlay::new(&graph));
+        let before = Instant::now();
+        while !runtime.executed_nodes().contains(&wait) && before.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!runtime.executed_nodes().contains(&write));
+        await_completion(&runtime);
+        assert_eq!(
+            &runtime.read_bytes(read).unwrap()[..4],
+            &42u32.to_le_bytes()
+        );
+        runtime.stop();
+        assert_eq!(memory[0], 42);
+    }
+
+    #[test]
+    fn mixed_dispatch_finishes_repeat_body_before_next_branch() {
+        let mut graph = Graph::new();
+        let dispatch = graph.add_node(NodeKind::FlowDispatch { outputs: 2 }, 0., 0.);
+        let repeat = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Repeat { count: 2 })),
+            0.,
+            0.,
+        );
+        let body = graph.add_node(NodeKind::FlowDispatch { outputs: 2 }, 0., 0.);
+        let wait = || NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 0 }));
+        let a = graph.add_node(wait(), 0., 0.);
+        let b = graph.add_node(wait(), 0., 0.);
+        let done = graph.add_node(wait(), 0., 0.);
+        let tail = graph.add_node(wait(), 0., 0.);
+        for (from, output, to) in [
+            (1, "next", dispatch),
+            (dispatch, "next", repeat),
+            (dispatch, "next_2", tail),
+            (repeat, "body", body),
+            (repeat, "done", done),
+            (body, "next", a),
+            (body, "next_2", b),
+        ] {
+            connect_flow(&mut graph, from, output, to);
+        }
+        graph.validate().unwrap();
+        let mut trace = Vec::new();
+        automation::run_graph_linked(
+            mixed_automation_graph(&graph),
+            Arc::new(AtomicU8::new(automation::CONTROL_RUNNING)),
+            Arc::new(Mutex::new(Default::default())),
+            |id| trace.push(id),
+            Some(vec![1]),
+            |id| {
+                Ok(
+                    if matches!(graph.node(id).unwrap().kind, NodeKind::KMAuto(_)) {
+                        None
+                    } else {
+                        Some(flow_targets(&graph, id))
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            trace,
+            vec![
+                1, dispatch, repeat, body, a, b, repeat, body, a, b, repeat, done, tail
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_repeat_replaces_overlay_instead_of_accumulating_shapes() {
+        let mut graph = Graph::new();
+        let repeat = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Repeat { count: 3 })),
+            0.,
+            0.,
+        );
+        let draw = graph.add_node(
+            NodeKind::Crosshair {
+                size: 8.,
+                color: 0xffffff,
+            },
+            0.,
+            0.,
+        );
+        let done = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 0 })),
+            0.,
+            0.,
+        );
+        connect_flow(&mut graph, 1, "next", repeat);
+        connect_flow(&mut graph, repeat, "body", draw);
+        connect_flow(&mut graph, repeat, "done", done);
+        let overlay = SharedOverlay::new(&graph);
+        let runtime = RuntimeHandle::start(graph, overlay.clone());
+        await_completion(&runtime);
+        assert!(runtime.executed_nodes().contains(&done));
+        assert_eq!(overlay.shapes().len(), 1);
+    }
+
+    #[test]
+    fn mixed_native_loop_runs_other_start_and_stops_interruptibly() {
+        let mut graph = Graph::new();
+        let loop_id = graph.add_node(NodeKind::Loop { outputs: 1 }, 0., 0.);
+        let wait = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 5 })),
+            0.,
+            0.,
+        );
+        let start = graph.add_node(NodeKind::KMAuto(Box::new(km::NodeKind::Start)), 0., 0.);
+        let other = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 0 })),
+            0.,
+            0.,
+        );
+        connect_flow(&mut graph, 1, "next", loop_id);
+        connect_flow(&mut graph, loop_id, "next", wait);
+        connect_flow(&mut graph, start, "next", other);
+        let mut runtime = RuntimeHandle::start(graph.clone(), SharedOverlay::new(&graph));
+        let before = Instant::now();
+        while !runtime.executed_nodes().contains(&other)
+            && before.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(runtime.executed_nodes().contains(&other));
+        assert!(runtime.is_running());
+        let stop = Instant::now();
+        runtime.stop();
+        assert!(stop.elapsed() < Duration::from_secs(1));
+        assert!(!runtime.is_running());
         assert!(runtime.node_errors().is_empty());
     }
 

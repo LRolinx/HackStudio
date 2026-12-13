@@ -2418,11 +2418,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        let shared_flow = target.1 == "flow"
-            && self
-                .graph
-                .node(target.0)
-                .is_some_and(|node| matches!(node.kind, NodeKind::KMAuto(_)));
+        let shared_flow = input_port.kind.is_flow();
         self.graph.edges.retain(|edge| {
             !(edge.from == from && edge.output == output)
                 && (shared_flow || !(edge.to == target.0 && edge.input == target.1))

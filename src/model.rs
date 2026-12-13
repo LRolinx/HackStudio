@@ -47,8 +47,14 @@ pub enum PortKind {
 }
 
 impl PortKind {
+    pub fn is_flow(self) -> bool {
+        matches!(self, Self::Flow | Self::KMAuto("flow"))
+    }
+
     pub fn accepts(self, output: Self) -> bool {
-        self == output || (self == Self::Base && matches!(output, Self::Process | Self::Location))
+        self == output
+            || (self.is_flow() && output.is_flow())
+            || (self == Self::Base && matches!(output, Self::Process | Self::Location))
     }
 }
 
@@ -1994,10 +2000,10 @@ mod tests {
     }
 
     #[test]
-    fn automation_ports_do_not_cross_engine_or_data_types() {
+    fn automation_flow_ports_cross_engines_but_data_types_stay_checked() {
         use super::PortKind::*;
-        assert!(!Flow.accepts(KMAuto("flow")));
-        assert!(!KMAuto("flow").accepts(Flow));
+        assert!(Flow.accepts(KMAuto("flow")));
+        assert!(KMAuto("flow").accepts(Flow));
         assert!(!KMAuto("image").accepts(KMAuto("boolean")));
         assert!(KMAuto("image").accepts(KMAuto("image")));
     }

@@ -152,6 +152,7 @@ impl RepeatState {
     }
 }
 
+#[cfg(test)]
 fn next_flow_or_repeat_return(
     index: &RunIndex<'_>,
     node_id: u64,
@@ -161,6 +162,19 @@ fn next_flow_or_repeat_return(
     index
         .next_flow(node_id, output)
         .or_else(|| repeat_state.implicit_return())
+}
+
+fn linked_fallback(pending: &mut Vec<(u64, usize)>, repeats: &RepeatState) -> Option<u64> {
+    if pending
+        .last()
+        .is_some_and(|(_, depth)| *depth >= repeats.active_bodies.len())
+    {
+        pending.pop().map(|(id, _)| id)
+    } else {
+        repeats
+            .implicit_return()
+            .or_else(|| pending.pop().map(|(id, _)| id))
+    }
 }
 
 pub fn run_graph(
@@ -178,6 +192,19 @@ pub(crate) fn run_graph_observed(
     on_node: impl FnMut(u64),
 ) -> Result<(), String> {
     graph.validate()?;
+    run_graph_linked(graph, control, progress, on_node, None, |_| Ok(None))
+}
+
+// The shared canvas validates its own ports before projecting foreign nodes.
+// A foreign step supplies ordered successors; native actions keep their run state.
+pub(crate) fn run_graph_linked(
+    graph: Graph,
+    control: Arc<AtomicU8>,
+    progress: SharedProgress,
+    on_node: impl FnMut(u64),
+    roots: Option<Vec<u64>>,
+    foreign_step: impl FnMut(u64) -> Result<Option<Vec<u64>>, String>,
+) -> Result<(), String> {
     let mut enigo =
         Enigo::new(&Settings::default()).map_err(|error| format!("无法初始化键鼠输入：{error}"))?;
     let mut held_keys = HashSet::new();
@@ -190,6 +217,8 @@ pub(crate) fn run_graph_observed(
         &mut held_keys,
         &mut held_buttons,
         on_node,
+        roots,
+        foreign_step,
     );
     let mut cleanup_error = None;
     for button in held_buttons.drain() {
@@ -218,13 +247,18 @@ fn run_graph_steps(
     held_keys: &mut HashSet<Key>,
     held_buttons: &mut HashSet<Button>,
     mut on_node: impl FnMut(u64),
+    roots: Option<Vec<u64>>,
+    mut foreign_step: impl FnMut(u64) -> Result<Option<Vec<u64>>, String>,
 ) -> Result<(), String> {
     // 索引只构建一次：循环内每步的节点/连线查找由 O(N) 降为 O(1)。
     let index = RunIndex::build(graph);
-    let start = index
-        .start
-        .ok_or_else(|| "工作流缺少“开始”节点".to_owned())?;
-    let mut current = start.id;
+    let mut pending = roots.unwrap_or_else(|| index.start.iter().map(|node| node.id).collect());
+    pending.reverse();
+    let mut pending = pending.into_iter().map(|id| (id, 0)).collect::<Vec<_>>();
+    let mut current = pending
+        .pop()
+        .ok_or_else(|| "工作流缺少“开始”节点".to_owned())?
+        .0;
     let mut repeat_state = RepeatState::default();
     let mut last_match: Option<crate::kmauto::vision::ImageMatch> = None;
     // 同一轮运行内模板不变，缓存解码和预处理结果；场景画面仍在每次执行识图时重新抓取。
@@ -232,13 +266,39 @@ fn run_graph_steps(
     // 复用布尔求值的访问集合，避免每次逻辑分支判断都分配一个新 HashSet。
     let mut condition_visited = HashSet::new();
 
-    for _ in 0..MAX_STEPS {
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > MAX_STEPS {
+            return Err("流程超过 10,000 步，已停止执行".to_owned());
+        }
         wait_while_paused(&control)?;
         let node = index
             .node(current)
             .ok_or_else(|| format!("找不到节点 {current}"))?;
         on_node(node.id);
         set_active_progress(&progress, node.id, format!("执行：{}", node.kind.title()));
+        if let Some(mut targets) = foreign_step(node.id)? {
+            // Explicit canvas loops may run until stopped; ordinary cycles retain the step limit.
+            if targets.last() == Some(&node.id) {
+                steps = 0;
+                targets.pop();
+                pending.retain(|(id, _)| *id != node.id);
+                pending.insert(0, (node.id, repeat_state.active_bodies.len()));
+            }
+            targets.reverse();
+            pending.extend(
+                targets
+                    .into_iter()
+                    .map(|id| (id, repeat_state.active_bodies.len())),
+            );
+            let next = linked_fallback(&mut pending, &repeat_state);
+            if let Some(next) = next {
+                current = next;
+                continue;
+            }
+            return Ok(());
+        }
         let output = match &node.kind {
             NodeKind::Start => "next",
             NodeKind::Wait { milliseconds } => {
@@ -627,14 +687,15 @@ fn run_graph_steps(
             }
         };
 
-        let Some(next) = next_flow_or_repeat_return(&index, node.id, output, &repeat_state) else {
+        let Some(next) = index
+            .next_flow(node.id, output)
+            .or_else(|| linked_fallback(&mut pending, &repeat_state))
+        else {
             set_progress(&progress, "流程结束".to_owned(), true, false);
             return Ok(());
         };
         current = next;
     }
-
-    Err("流程超过 10,000 步，已停止执行".to_owned())
 }
 
 /// 图像预处理链的起点：磁盘图片或实时屏幕。
