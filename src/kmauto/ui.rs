@@ -585,6 +585,7 @@ struct ImageEditorState {
 }
 
 pub struct Workspace {
+    image_origin: (f32, f32),
     document_id: u64,
     next_document_id: u64,
     graph: Graph,
@@ -652,10 +653,6 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn focus_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
-    }
-
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -694,6 +691,7 @@ impl Workspace {
             },
         );
         let mut workspace = Self {
+            image_origin: (EMBEDDED_SIDEBAR_WIDTH, HEADER_HEIGHT),
             document_id: 1,
             next_document_id: 2,
             graph: graph.clone(),
@@ -847,27 +845,6 @@ impl Workspace {
         let dirty = self.graph != *self.saved_graph;
         self.dirty_cache.set(Some((self.graph_revision, dirty)));
         dirty
-    }
-
-    pub(crate) fn save_for_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.has_unsaved_changes() {
-            return true;
-        }
-        if let Some(path) = self.current_path.clone() {
-            return self.write_graph_to_path(path, cx);
-        }
-        let path = {
-            let _dialog = crate::ui_dialog::DialogGuard::new();
-            rfd::FileDialog::new()
-                .add_filter("KMAuto 工作流", &["kmflow"])
-                .set_file_name("workflow.kmflow")
-                .set_title("保存工作流")
-                .save_file()
-        };
-        let Some(path) = path else {
-            return false;
-        };
-        self.write_graph_to_path(path, cx)
     }
 
     fn push_undo_snapshot(&mut self, snapshot: WorkflowSnapshot) {
@@ -1451,7 +1428,20 @@ impl Workspace {
         let Some(node) = self.graph.node_mut(id) else {
             return;
         };
-        match &mut node.kind {
+        Self::edit_property(&mut node.kind, value);
+        let next_value = self
+            .graph
+            .node(id)
+            .and_then(|node| node.kind.property_text());
+        if previous_value != next_value {
+            self.push_undo_snapshot(previous);
+            self.mark_graph_changed();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn edit_property(kind: &mut NodeKind, value: String) {
+        match kind {
             NodeKind::Wait { milliseconds } => {
                 if let Ok(value) = value.trim().parse() {
                     *milliseconds = value;
@@ -1739,15 +1729,6 @@ impl Workspace {
             | NodeKind::MoveToMatch
             | NodeKind::Stop => return,
         }
-        let next_value = self
-            .graph
-            .node(id)
-            .and_then(|node| node.kind.property_text());
-        if previous_value != next_value {
-            self.push_undo_snapshot(previous);
-            self.mark_graph_changed();
-        }
-        cx.notify();
     }
 
     fn begin_slider_edit(
@@ -4980,7 +4961,7 @@ impl Workspace {
             )
     }
 
-    fn context_menu_choices() -> Vec<ContextMenuChoice> {
+    pub(crate) fn context_menu_choices() -> Vec<ContextMenuChoice> {
         vec![
             (
                 "流程",
@@ -6244,7 +6225,7 @@ impl Workspace {
         &["流程", "鼠标", "键盘", "逻辑", "图像", "CV 识图", "系统"]
     }
 
-    fn menu_category_color(category: &str) -> u32 {
+    pub(crate) fn menu_category_color(category: &str) -> u32 {
         match category {
             "流程" => COLOR_FLOW,
             "鼠标" => COLOR_MOVEMENT,
@@ -9348,6 +9329,50 @@ impl Workspace {
         }
     }
 
+    // The unified editor mounts only the image tools. The legacy workflow toolbar,
+    // file commands and close handler are never rendered inside the canvas.
+    pub(crate) fn begin_image_edit(
+        &mut self,
+        graph: Graph,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.graph = graph;
+        self.open_image_editor(id, window, cx);
+        self.image_editor
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| self.status.clone())
+    }
+
+    pub(crate) fn image_edit_result(&self, id: u64) -> Option<NodeKind> {
+        if self.image_editor.is_some() {
+            return None;
+        }
+        self.graph.node(id).map(|node| node.kind.clone())
+    }
+
+    pub(crate) fn image_tools(
+        &mut self,
+        left: f32,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.image_origin = (left, 0.0);
+        self.canvas_viewport = (width, height);
+        self.render_image_editor(width, height, cx)
+    }
+
+    fn image_pointer(&self, event: &impl HasPosition) -> (f32, f32) {
+        let position = event.position();
+        (
+            f32::from(position.x) - self.image_origin.0,
+            f32::from(position.y) - self.image_origin.1,
+        )
+    }
+
     fn open_image_editor(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node) = self.graph.node(id) else {
             return;
@@ -9422,7 +9447,9 @@ impl Workspace {
         if self.image_editor.take().is_some() {
             self.status = "图像编辑已取消".to_owned();
         }
-        window.focus(&self.focus_handle, cx);
+        if self.image_origin.1 != 0.0 {
+            window.focus(&self.focus_handle, cx);
+        }
         cx.notify();
     }
 
@@ -9440,7 +9467,9 @@ impl Workspace {
         }
         self.clear_preview_caches();
         self.sync_property_input(cx);
-        window.focus(&self.focus_handle, cx);
+        if self.image_origin.1 != 0.0 {
+            window.focus(&self.focus_handle, cx);
+        }
         self.status = "图像编辑已应用".to_owned();
         cx.notify();
     }
@@ -9456,7 +9485,7 @@ impl Workspace {
             return;
         };
         let layout = self.image_editor_layout(editor, canvas_width, canvas_height);
-        let (x, y) = canvas_position(event);
+        let (x, y) = self.image_pointer(event);
         let inside = x >= layout.image.0 - 8.0
             && x <= layout.image.0 + layout.image.2 + 8.0
             && y >= layout.image.1 - 8.0
@@ -9520,7 +9549,7 @@ impl Workspace {
             return;
         };
         let layout = self.image_editor_layout(editor, canvas_width, canvas_height);
-        let (x, y) = canvas_position(event);
+        let (x, y) = self.image_pointer(event);
         let point = self.image_editor_norm(&layout, x, y);
         let inside = x >= layout.area.0
             && x <= layout.area.0 + layout.area.2
@@ -9656,7 +9685,7 @@ impl Workspace {
         }
     }
 
-    fn handle_image_editor_key(
+    pub(crate) fn handle_image_editor_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -10164,8 +10193,8 @@ impl Workspace {
             .on_mouse_down(
                 UiMouseButton::Middle,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let (x, y) = this.image_pointer(event);
                     if let Some(editor) = this.image_editor.as_mut() {
-                        let (x, y) = canvas_position(event);
                         editor.drag = Some(ImageEditorDrag::Pan { last: (x, y) });
                     }
                     cx.stop_propagation();

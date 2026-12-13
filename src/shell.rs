@@ -1,30 +1,46 @@
-use crate::editor::Editor;
-use crate::kmauto::ui::Workspace as KMAutoWorkspace;
-use crate::overlay::SharedOverlay;
-use gpui::{
-    AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, Role, Styled, Window, div, prelude::FluentBuilder, px, rgb,
+use crate::{
+    app_state::AppState,
+    editor::{Editor, HEADER_HEIGHT, WorkspaceEvent, WorkspaceFile},
+    overlay::SharedOverlay,
 };
-use gpuikit::a11y::{A11y, Announce};
+use gpui::{
+    AnyWindowHandle, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, prelude::FluentBuilder, px, rgb,
+};
+use gpuikit::{
+    elements::{button::button, input::input},
+    input::{
+        InputState,
+        bindings::{Enter, Escape, SelectAll},
+    },
+};
+use std::{path::PathBuf, sync::Arc};
 
-pub const SIDEBAR_WIDTH: f32 = 172.0;
-const COLOR_BG: u32 = 0x0C1016;
-const COLOR_PANEL: u32 = 0x111720;
-const COLOR_BORDER: u32 = 0x283344;
-const COLOR_TEXT: u32 = 0xE6ECF5;
-const COLOR_MUTED: u32 = 0x8C98AA;
-const COLOR_ACCENT: u32 = 0x79B8FF;
+pub const SIDEBAR_WIDTH: f32 = 196.;
+const PANEL: u32 = 0x111720;
+const BORDER: u32 = 0x283344;
+const MUTED: u32 = 0x99A9BD;
+const ACCENT: u32 = 0x79B8FF;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    HackCanvas,
-    KMAuto,
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Menu,
+    Name,
+    Note,
+    Delete,
 }
-
-pub struct Shell {
-    page: Page,
+struct Tab {
     editor: Entity<Editor>,
-    kmauto: Option<Entity<KMAutoWorkspace>>,
+    _subscription: Subscription,
+}
+pub struct Shell {
+    tabs: Vec<Tab>,
+    active: usize,
+    edit: Option<(usize, Edit)>,
+    text: Entity<InputState>,
+    dialog_focus: gpui::FocusHandle,
+    overlay: Arc<SharedOverlay>,
     overlay_window: AnyWindowHandle,
     close_confirm_open: bool,
 }
@@ -32,75 +48,263 @@ pub struct Shell {
 impl Shell {
     pub fn new(
         overlay_window: AnyWindowHandle,
-        overlay: std::sync::Arc<SharedOverlay>,
+        overlay: Arc<SharedOverlay>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self {
-            page: Page::HackCanvas,
-            editor: cx.new(|cx| Editor::new(overlay, window, cx)),
-            kmauto: None,
+        let mut shell = Self {
+            tabs: vec![],
+            active: 0,
+            edit: None,
+            text: cx.new(|cx| InputState::new_singleline(cx)),
+            dialog_focus: cx.focus_handle(),
+            overlay,
             overlay_window,
             close_confirm_open: false,
+        };
+        let state = AppState::load();
+        let mut paths = state.workspace_paths;
+        if let Some(last) = &state.last_graph_path
+            && !paths.contains(last)
+        {
+            paths.push(last.clone());
+        }
+        let mut active = 0;
+        let mut failures = vec![];
+        for path in paths {
+            match WorkspaceFile::read(&path) {
+                Ok(file) => {
+                    if state.last_graph_path.as_ref() == Some(&path) {
+                        active = shell.tabs.len();
+                    }
+                    shell.append(file, Some(path), window, cx);
+                }
+                Err(e) => failures.push(format!("{}：{e}", path.display())),
+            }
+        }
+        if shell.tabs.is_empty() {
+            shell.append(WorkspaceFile::new("工作区 1".into()), None, window, cx);
+        }
+        shell.activate(active, window, cx);
+        if !failures.is_empty() {
+            Self::alert(&failures.join("\n"));
+        }
+        shell
+    }
+    fn alert(text: &str) {
+        let _guard = crate::ui_dialog::DialogGuard::new();
+        rfd::MessageDialog::new()
+            .set_title("工作区")
+            .set_description(text)
+            .set_level(rfd::MessageLevel::Warning)
+            .show();
+    }
+    fn current(&self) -> &Entity<Editor> {
+        &self.tabs[self.active].editor
+    }
+    fn remember(&self, cx: &Context<Self>) {
+        let paths = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.editor.read(cx).current_path.clone())
+            .collect();
+        if let Err(error) =
+            AppState::record_workspaces(paths, self.current().read(cx).current_path.clone())
+        {
+            Self::alert(&error);
         }
     }
-
+    fn append(
+        &mut self,
+        file: WorkspaceFile,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| Editor::new(self.overlay.clone(), file, path, window, cx));
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, event: &WorkspaceEvent, window, cx| {
+                match event {
+                    WorkspaceEvent::New => this.create(window, cx),
+                    WorkspaceEvent::Open(path) => this.open(path.clone(), window, cx),
+                    WorkspaceEvent::ToggleLeft => {
+                        this.edit = None;
+                        this.current().update(cx, |editor, cx| {
+                            editor.sidebar_visible = !editor.sidebar_visible;
+                            editor.focus_editor(window, cx);
+                            cx.notify();
+                        });
+                    }
+                    WorkspaceEvent::Saved => this.remember(cx),
+                }
+                cx.notify();
+            },
+        );
+        self.tabs.push(Tab {
+            editor,
+            _subscription: sub,
+        });
+    }
+    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.current().read(cx);
+        let (left, right) = (old.sidebar_visible, old.ai_panel_open);
+        if self.active != index {
+            self.current().update(cx, |e, cx| e.suspend_workspace(cx));
+        }
+        self.active = index;
+        self.edit = None;
+        self.current()
+            .update(cx, |e, cx| e.activate_workspace(left, right, window, cx));
+        self.remember(cx);
+        cx.notify();
+    }
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut n = 1;
+        while self
+            .tabs
+            .iter()
+            .any(|t| t.editor.read(cx).workspace_name() == format!("工作区 {n}"))
+        {
+            n += 1;
+        }
+        self.append(WorkspaceFile::new(format!("工作区 {n}")), None, window, cx);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+    fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| {
+            t.editor.read(cx).current_path.as_ref().is_some_and(|p| {
+                p == &path
+                    || path
+                        .canonicalize()
+                        .is_ok_and(|a| p.canonicalize().ok() == Some(a))
+            })
+        }) {
+            self.activate(i, window, cx);
+            return;
+        }
+        match WorkspaceFile::read(&path) {
+            Ok(file) => {
+                self.append(file, Some(path), window, cx);
+                self.activate(self.tabs.len() - 1, window, cx);
+            }
+            Err(e) => Self::alert(&format!("打开失败：{e}")),
+        }
+    }
+    fn begin_edit(
+        &mut self,
+        index: usize,
+        mode: Edit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit = Some((index, mode));
+        if mode == Edit::Delete {
+            window.focus(&self.dialog_focus, cx);
+        }
+        if matches!(mode, Edit::Name | Edit::Note) {
+            let e = self.tabs[index].editor.read(cx);
+            let value = if mode == Edit::Name {
+                e.workspace_name().to_owned()
+            } else {
+                e.note.clone()
+            };
+            self.text.update(cx, |input, cx| {
+                input.set_content_silent(value, cx);
+                input.focus_handle(cx).focus(window, cx);
+                input.select_all(&SelectAll, window, cx);
+            });
+        }
+        cx.notify();
+    }
+    fn finish_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((index, mode)) = self.edit else {
+            return;
+        };
+        let value = self.text.read(cx).content().trim().to_owned();
+        match mode {
+            Edit::Name if value.is_empty() => return,
+            Edit::Name => self.tabs[index]
+                .editor
+                .update(cx, |e, cx| e.set_workspace_name(value, cx)),
+            Edit::Note => self.tabs[index].editor.update(cx, |e, cx| {
+                e.note = value;
+                cx.notify();
+            }),
+            Edit::Delete => {
+                let active = self.current().read(cx);
+                let (left, right) = (active.sidebar_visible, active.ai_panel_open);
+                let removing_current = index == self.active;
+                if removing_current {
+                    self.current().update(cx, |e, cx| e.suspend_workspace(cx));
+                }
+                self.tabs.remove(index);
+                if self.tabs.is_empty() {
+                    self.append(WorkspaceFile::new("工作区 1".into()), None, window, cx);
+                }
+                self.active = if index < self.active {
+                    self.active - 1
+                } else {
+                    self.active.min(self.tabs.len() - 1)
+                };
+                if removing_current {
+                    self.current()
+                        .update(cx, |e, cx| e.activate_workspace(left, right, window, cx));
+                }
+                self.remember(cx);
+            }
+            Edit::Menu => return,
+        }
+        self.cancel_edit(window, cx);
+    }
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit = None;
+        self.current()
+            .update(cx, |e, cx| e.focus_editor(window, cx));
+        cx.notify();
+    }
     fn confirm_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let editor_dirty = self.editor.read(cx).has_unsaved_changes();
-        let kmauto_dirty = self
-            .kmauto
-            .as_ref()
-            .is_some_and(|workspace| workspace.read(cx).has_unsaved_changes());
-        if !editor_dirty && !kmauto_dirty {
+        let dirty = self
+            .tabs
+            .iter()
+            .filter(|t| t.editor.read(cx).has_unsaved_changes())
+            .count();
+        if dirty == 0 {
             return true;
         }
         if self.close_confirm_open {
             return false;
         }
         self.close_confirm_open = true;
-        let changed = match (editor_dirty, kmauto_dirty) {
-            (true, true) => "透视画布和 KMAuto",
-            (true, false) => "透视画布",
-            (false, true) => "KMAuto",
-            (false, false) => unreachable!(),
-        };
-        let window_handle = window.window_handle();
+        let handle = window.window_handle();
         let overlay_window = self.overlay_window;
-        let dialog = rfd::AsyncMessageDialog::new()
+        let prompt = rfd::AsyncMessageDialog::new()
             .set_parent(window)
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("未保存的更改")
+            .set_title("未保存的工作区")
             .set_description(format!(
-                "{changed} 中有未保存的修改。\n是：保存并退出；否：放弃修改；取消：返回编辑。"
+                "有 {dirty} 个工作区尚未保存。是否逐个保存后退出？选择“否”会放弃未保存的修改。"
             ))
             .set_buttons(rfd::MessageButtons::YesNoCancel);
         cx.spawn(async move |this, cx| {
-            let result = dialog.show().await;
-            let should_close = match result {
+            let close = match prompt.show().await {
                 rfd::MessageDialogResult::Yes => this
                     .update(cx, |this, cx| {
-                        let editor_saved = !this.editor.read(cx).has_unsaved_changes()
-                            || this
-                                .editor
-                                .update(cx, |editor, cx| editor.save_for_close(cx));
-                        if !editor_saved {
-                            return false;
+                        for tab in &this.tabs {
+                            if !tab.editor.update(cx, |e, cx| e.save_for_close(cx)) {
+                                return false;
+                            }
+                            this.remember(cx);
                         }
-                        this.kmauto.as_ref().is_none_or(|workspace| {
-                            !workspace.read(cx).has_unsaved_changes()
-                                || workspace
-                                    .update(cx, |workspace, cx| workspace.save_for_close(cx))
-                        })
+                        true
                     })
                     .unwrap_or(false),
                 rfd::MessageDialogResult::No => true,
-                rfd::MessageDialogResult::Cancel
-                | rfd::MessageDialogResult::Ok
-                | rfd::MessageDialogResult::Custom(_) => false,
+                _ => false,
             };
-            if should_close {
-                let _ = overlay_window.update(cx, |_, window, _| window.remove_window());
-                let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+            if close {
+                let _ = overlay_window.update(cx, |_, w, _| w.remove_window());
+                let _ = handle.update(cx, |_, w, _| w.remove_window());
             } else {
                 let _ = this.update(cx, |this, cx| {
                     this.close_confirm_open = false;
@@ -112,178 +316,256 @@ impl Shell {
         false
     }
 
-    fn ensure_kmauto(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<KMAutoWorkspace> {
-        let workspace = self
-            .kmauto
-            .get_or_insert_with(|| cx.new(|cx| KMAutoWorkspace::new(window, cx)))
-            .clone();
-        workspace.update(cx, |workspace, cx| {
-            workspace.focus_workspace(window, cx);
-        });
-        workspace
-    }
-
-    fn select_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page == page {
-            return;
-        }
-        self.page = page;
-        match page {
-            Page::HackCanvas => {
-                self.editor.update(cx, |editor, cx| {
-                    editor.focus_editor(window, cx);
-                });
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("workspace-list")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(8.));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let e = tab.editor.read(cx);
+            let selected = i == self.active;
+            let mut row = div()
+                .id(("workspace", i))
+                .rounded(px(6.))
+                .mb(px(4.))
+                .cursor_pointer()
+                .when(selected, |r| r.bg(rgb(0x1C3047)))
+                .hover(|r| r.bg(rgb(0x223449)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| this.activate(i, window, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, window, cx| {
+                        this.begin_edit(i, Edit::Menu, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(9.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(rgb(if selected { ACCENT } else { 0x57677D })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .min_w(px(0.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(e.workspace_name().to_owned()),
+                                ),
+                        )
+                        .when(!e.note.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .mt(px(4.))
+                                    .pl(px(16.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(e.note.clone()),
+                            )
+                        }),
+                );
+            if self.edit == Some((i, Edit::Menu)) {
+                let mut menu = div()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(6.))
+                    .p(px(4.))
+                    .bg(rgb(PANEL));
+                for (mode, label) in [
+                    (Edit::Name, "重命名"),
+                    (
+                        Edit::Note,
+                        if e.note.is_empty() {
+                            "添加备注"
+                        } else {
+                            "编辑备注"
+                        },
+                    ),
+                    (Edit::Delete, "删除工作区"),
+                ] {
+                    menu = menu.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(4.))
+                            .text_size(px(12.))
+                            .when(mode == Edit::Delete, |r| r.text_color(rgb(0xFF8888)))
+                            .hover(|r| r.bg(rgb(0x273548)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.begin_edit(i, mode, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(label),
+                    );
+                }
+                row = row
+                    .child(menu)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.edit = None;
+                        cx.notify();
+                    }));
             }
-            Page::KMAuto => {
-                self.ensure_kmauto(window, cx);
-            }
+            list = list.child(row);
         }
-        cx.notify();
-    }
-
-    fn navigation_item(
-        &self,
-        page: Page,
-        title: &'static str,
-        accent: u32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let selected = self.page == page;
         div()
-            .id(match page {
-                Page::HackCanvas => "nav-hack-canvas",
-                Page::KMAuto => "nav-kmauto",
-            })
-            .announce(A11y::new(Role::Button).name(title).focusable())
-            .w_full()
-            .h(px(42.0))
-            .px(px(10.0))
+            .w(px(SIDEBAR_WIDTH))
+            .flex_none()
+            .h_full()
             .flex()
-            .items_center()
-            .gap(px(10.0))
-            .rounded(px(7.0))
-            .when(selected, |item| item.bg(rgb(0x1C2633)))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_page(page, window, cx);
-                    cx.stop_propagation();
-                }),
-            )
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
             .child(
                 div()
-                    .w(px(18.0))
-                    .h(px(18.0))
-                    .rounded(px(5.0))
+                    .h(px(HEADER_HEIGHT))
+                    .flex_none()
+                    .px(px(14.))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .bg(rgb(accent).opacity(if selected { 1.0 } else { 0.72 }))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x091018))),
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(div().text_size(px(15.)).child("工作区"))
+                    .child(
+                        button("new-workspace", "＋")
+                            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+                    ),
             )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(rgb(if selected { COLOR_TEXT } else { 0xC6D0DE }))
-                    .child(title),
-            )
+            .child(list)
     }
 }
-
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let overlay_window = self.overlay_window;
         let shell = cx.weak_entity();
         window.on_window_should_close(cx, move |window, app| {
-            let should_close = shell
+            let close = shell
                 .update(app, |this, cx| this.confirm_close(window, cx))
                 .unwrap_or(false);
-            if should_close {
-                let _ = overlay_window.update(app, |_, window, _| {
-                    window.remove_window();
-                });
+            if close {
+                let _ = overlay_window.update(app, |_, window, _| window.remove_window());
             }
-            should_close
+            close
         });
-        let page = match self.page {
-            Page::HackCanvas => self.editor.clone().into_any_element(),
-            Page::KMAuto => self
-                .kmauto
-                .as_ref()
-                .map(|workspace| workspace.clone().into_any_element())
-                .unwrap_or_else(|| {
-                    self.ensure_kmauto(window, cx);
-                    self.kmauto
-                        .as_ref()
-                        .expect("KMAuto workspace should exist")
-                        .clone()
-                        .into_any_element()
-                }),
-        };
-
-        div()
+        let left = self.current().read(cx).sidebar_visible;
+        let mut root = div()
+            .relative()
             .flex()
             .size_full()
-            .bg(rgb(COLOR_BG))
-            .text_color(rgb(COLOR_TEXT))
-            .child(
-                div()
-                    .w(px(SIDEBAR_WIDTH))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .border_r_1()
-                    .border_color(rgb(COLOR_BORDER))
-                    .bg(rgb(COLOR_PANEL))
-                    .child(
-                        div()
-                            .h(px(64.0))
-                            .px(px(14.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .border_b_1()
-                            .border_color(rgb(COLOR_BORDER))
-                            .child(
-                                div()
-                                    .w(px(9.0))
-                                    .h(px(9.0))
-                                    .rounded_full()
-                                    .bg(rgb(COLOR_ACCENT)),
-                            )
-                            .child(div().text_size(px(15.0)).child("HackStudio")),
-                    )
-                    .child(
-                        div()
-                            .p(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(self.navigation_item(Page::HackCanvas, "透视画布", 0x59C98E, cx))
-                            .child(self.navigation_item(Page::KMAuto, "KMAuto", 0xA970FF, cx)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .py(px(12.0))
-                            .text_size(px(10.0))
-                            .text_color(rgb(COLOR_MUTED))
-                            .child("Rust · GPUI"),
-                    ),
-            )
+            .bg(rgb(0x0C1016))
+            .text_color(rgb(0xE6ECF5))
+            .when(left, |r| r.child(self.sidebar(cx)))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(px(0.))
                     .h_full()
                     .overflow_hidden()
-                    .child(page),
-            )
+                    .child(self.current().clone()),
+            );
+        if let Some((i, mode)) = self.edit
+            && mode != Edit::Menu
+        {
+            let title = match mode {
+                Edit::Name => "重命名工作区",
+                Edit::Note => "工作区备注",
+                _ => "删除工作区",
+            };
+            let mut dialog = div()
+                .track_focus(&self.dialog_focus)
+                .w(px(370.))
+                .p(px(18.))
+                .rounded(px(10.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(title);
+            if mode == Edit::Delete {
+                dialog = dialog.child(div().text_size(px(13.)).child(format!(
+                    "从列表移除“{}”？未保存的修改将丢失，磁盘文件保留。",
+                    self.tabs[i].editor.read(cx).workspace_name()
+                )));
+            } else {
+                dialog = dialog.child(
+                    input(&self.text, cx)
+                        .w_full()
+                        .h(px(34.))
+                        .px(px(8.))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .rounded(px(5.))
+                        .bg(rgb(0x0C1016)),
+                );
+            }
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgb(0).opacity(0.52))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        dialog.child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(button("cancel-workspace", "取消").on_click(
+                                    cx.listener(|this, _, w, cx| this.cancel_edit(w, cx)),
+                                ))
+                                .child(
+                                    button(
+                                        "confirm-workspace",
+                                        if mode == Edit::Delete {
+                                            "删除"
+                                        } else {
+                                            "确定"
+                                        },
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.finish_edit(w, cx)),
+                                    ),
+                                ),
+                        ),
+                    ),
+            );
+        }
+        root.capture_action::<Escape>(cx.listener(|this, _, w, cx| {
+            if this.edit.is_some() {
+                this.cancel_edit(w, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action::<Enter>(cx.listener(|this, _, w, cx| {
+            if matches!(this.edit, Some((_, Edit::Name | Edit::Note))) {
+                this.finish_edit(w, cx);
+                cx.stop_propagation();
+            }
+        }))
     }
 }

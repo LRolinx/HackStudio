@@ -1,10 +1,11 @@
 use crate::hack;
+use crate::kmauto::{execution as automation, model as km};
 use crate::model::{Graph, NodeKind, ValueType};
 use crate::overlay::{OverlayShape, SharedOverlay, parse_curve_points, sample_catmull_rom};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -107,7 +108,72 @@ struct RuntimeEvaluator<'a> {
     errors: HashMap<u64, String>,
 }
 
+// Automation owns held keys and mouse buttons for one run. Editing the canvas
+// must not restart this worker and replay actions that have already executed.
+struct AutomationRun {
+    control: Arc<AtomicU8>,
+    progress: automation::SharedProgress,
+    executed: Arc<Mutex<HashSet<u64>>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AutomationRun {
+    fn start(graph: km::Graph, revision: Arc<AtomicU64>) -> Self {
+        let control = Arc::new(AtomicU8::new(automation::CONTROL_RUNNING));
+        let progress = Arc::new(Mutex::new(automation::RunProgress {
+            message: "启动中".to_owned(),
+            finished: false,
+            ..Default::default()
+        }));
+        let executed = Arc::new(Mutex::new(HashSet::new()));
+        let worker_control = control.clone();
+        let worker_progress = progress.clone();
+        let worker_executed = executed.clone();
+        let worker = thread::spawn(move || {
+            let result = automation::run_graph_observed(
+                graph,
+                worker_control,
+                worker_progress.clone(),
+                |id| {
+                    if let Ok(mut visited) = worker_executed.lock()
+                        && visited.insert(id)
+                    {
+                        revision.fetch_add(1, Ordering::Release);
+                    }
+                },
+            );
+            if let Ok(mut state) = worker_progress.lock() {
+                state.finished = true;
+                state.failed = result.is_err();
+                state.message = result.err().unwrap_or_else(|| "已完成".to_owned());
+            }
+            revision.fetch_add(1, Ordering::Release);
+        });
+        Self {
+            control,
+            progress,
+            executed,
+            worker: Some(worker),
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
+    fn stop(&mut self) {
+        self.control
+            .store(automation::CONTROL_STOPPED, Ordering::Release);
+        if let Some(thread) = self.worker.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct RuntimeHandle {
+    automation: Option<AutomationRun>,
     running: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
     reads: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
@@ -135,6 +201,10 @@ impl RuntimeHandle {
         let executed_worker = executed.clone();
         let node_errors_worker = node_errors.clone();
         let execution_revision_worker = execution_revision.clone();
+        let automation = graph
+            .kmauto_graph()
+            .filter(|_| graph.validate().is_ok())
+            .map(|flow| AutomationRun::start(flow, execution_revision.clone()));
         let (graph_tx, graph_rx) = mpsc::channel();
         let thread = thread::spawn(move || {
             let mut graph = graph;
@@ -316,6 +386,7 @@ impl RuntimeHandle {
             }
         });
         Self {
+            automation,
             running,
             status,
             reads,
@@ -330,13 +401,30 @@ impl RuntimeHandle {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+            || self.automation.as_ref().is_some_and(AutomationRun::running)
     }
 
     pub fn status(&self) -> String {
-        self.status
+        let mut status = self
+            .status
             .lock()
             .map(|status| status.clone())
-            .unwrap_or_else(|_| "运行状态不可用".to_owned())
+            .unwrap_or_else(|_| "运行状态不可用".to_owned());
+        if let Some(run) = &self.automation {
+            if let Ok(progress) = run.progress.lock() {
+                if progress.failed || !progress.finished {
+                    if status == "流程执行完成" {
+                        status.clear();
+                    }
+                    if !status.is_empty() {
+                        status.push_str(" · ");
+                    }
+                    status.push_str("自动化：");
+                    status.push_str(&progress.message);
+                }
+            }
+        }
+        status
     }
 
     pub fn read_bytes(&self, node_id: u64) -> Option<Vec<u8>> {
@@ -355,17 +443,33 @@ impl RuntimeHandle {
     }
 
     pub fn executed_nodes(&self) -> HashSet<u64> {
-        self.executed
+        let mut executed = self
+            .executed
             .lock()
             .map(|nodes| nodes.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(run) = &self.automation
+            && let Ok(visited) = run.executed.lock()
+        {
+            executed.extend(visited.iter().copied());
+        }
+        executed
     }
 
     pub fn node_errors(&self) -> HashMap<u64, String> {
-        self.node_errors
+        let mut errors = self
+            .node_errors
             .lock()
             .map(|errors| errors.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(run) = &self.automation
+            && let Ok(progress) = run.progress.lock()
+            && progress.failed
+            && let Some(id) = progress.active_node
+        {
+            errors.insert(id, progress.message.clone());
+        }
+        errors
     }
 
     pub fn update_graph(&self, graph: Graph) -> bool {
@@ -374,6 +478,9 @@ impl RuntimeHandle {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(mut run) = self.automation.take() {
+            run.stop();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -594,6 +701,7 @@ impl RuntimeEvaluator<'_> {
     ) -> Result<Option<RuntimeValue>, String> {
         let result = match node.kind {
             NodeKind::Start
+            | NodeKind::KMAuto(_)
             | NodeKind::Loop { .. }
             | NodeKind::FlowDispatch { .. }
             | NodeKind::Group { .. }
@@ -1111,6 +1219,38 @@ pub fn stop(runtime: &mut Option<RuntimeHandle>) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn automation_runs_once_alongside_native_start_and_reports_visited_nodes() {
+        let mut graph = Graph::new();
+        let start = graph.add_node(NodeKind::KMAuto(Box::new(km::NodeKind::Start)), 0., 0.);
+        let wait = graph.add_node(
+            NodeKind::KMAuto(Box::new(km::NodeKind::Wait { milliseconds: 5 })),
+            300.,
+            0.,
+        );
+        graph.edges.push(crate::model::Edge {
+            from: start,
+            to: wait,
+            output: "next".into(),
+            input: "flow".into(),
+        });
+        let overlay = SharedOverlay::new(&graph);
+        let runtime = RuntimeHandle::start(graph, overlay);
+        let before = Instant::now();
+        while runtime.is_running() && before.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!runtime.is_running(), "{}", runtime.status());
+        assert!(
+            runtime
+                .executed_nodes()
+                .is_superset(&HashSet::from([start, wait])),
+            "{}",
+            runtime.status()
+        );
+        assert!(runtime.node_errors().is_empty());
+    }
 
     #[test]
     fn parses_hex_offsets_and_values() {

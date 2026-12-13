@@ -9,9 +9,13 @@ use crate::overlay::{OverlayShape, SharedOverlay};
 use crate::runtime::{RuntimeHandle, stop as stop_runtime};
 use crate::shell::SIDEBAR_WIDTH;
 use crate::voice;
+mod workspace;
+pub(crate) use workspace::{WorkspaceEvent, WorkspaceFile};
+mod automation;
 mod base_finder;
 mod pointer_list;
 mod self_finder;
+use automation::import_kmflow;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -39,7 +43,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ADD, VK_DIVIDE, VK_MULTIPLY, VK_SUBTRACT,
 };
 
-const HEADER_HEIGHT: f32 = 52.0;
+pub(crate) const HEADER_HEIGHT: f32 = 52.0;
 const AI_PANEL_WIDTH: f32 = 344.0;
 
 // 颜色选择器（参考 HDR Color）布局常量：坐标都相对于选择器面板左上角。
@@ -113,6 +117,8 @@ enum DragMode {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NodeField {
+    AutomationProperty,
+    AutomationPath,
     ProcessName,
     ModuleName,
     BaseAddress,
@@ -1541,7 +1547,10 @@ pub struct Editor {
     graph: Graph,
     saved_graph: Arc<Graph>,
     overlay: Arc<SharedOverlay>,
-    current_path: Option<PathBuf>,
+    pub(crate) current_path: Option<PathBuf>,
+    pub(crate) note: String,
+    saved_note: String,
+    pub(crate) sidebar_visible: bool,
     selected: Option<u64>,
     selected_nodes: HashSet<u64>,
     selected_edge: Option<usize>,
@@ -1551,6 +1560,7 @@ pub struct Editor {
     zoom: f32,
     pointer: (f32, f32),
     canvas_size: (f32, f32),
+    automation_image: Option<(Entity<crate::kmauto::ui::Workspace>, Subscription)>,
     drag: Option<DragMode>,
     space_held: bool,
     palette_open: bool,
@@ -1587,7 +1597,7 @@ pub struct Editor {
     process_picker_scroll: ScrollHandle,
     _process_picker_subscription: Subscription,
     ai_settings: AiSettings,
-    ai_panel_open: bool,
+    pub(crate) ai_panel_open: bool,
     ai_settings_open: bool,
     ai_messages: Vec<ChatMessage>,
     ai_prompt_input: Entity<InputState>,
@@ -1613,7 +1623,7 @@ impl Editor {
     }
 
     pub(crate) fn has_unsaved_changes(&self) -> bool {
-        self.graph != *self.saved_graph
+        self.graph != *self.saved_graph || self.note != self.saved_note
     }
 
     pub(crate) fn save_for_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1626,15 +1636,15 @@ impl Editor {
         }
     }
 
-    pub fn new(overlay: Arc<SharedOverlay>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (graph, current_path, startup_status) =
-            match crate::app_state::AppState::load().last_graph_path {
-                Some(path) => match load_graph_file(&path) {
-                    Ok(graph) => (graph, Some(path), "已恢复上次流程".to_owned()),
-                    Err(error) => (Graph::demo(), None, format!("上次流程打开失败：{error}")),
-                },
-                None => (Graph::demo(), None, "就绪".to_owned()),
-            };
+    pub(crate) fn new(
+        overlay: Arc<SharedOverlay>,
+        document: WorkspaceFile,
+        current_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (graph, note) = document.split();
+        let startup_status = "就绪".to_owned();
         let selected = graph.nodes.first().map(|node| node.id);
         overlay.update_graph(&graph);
         let property_input = cx.new(|cx| InputState::new_singleline(cx));
@@ -1681,6 +1691,9 @@ impl Editor {
         let ai_auto_apply = ai_settings.auto_apply;
         let mut editor = Self {
             saved_graph: Arc::new(graph.clone()),
+            saved_note: note.clone(),
+            note,
+            sidebar_visible: true,
             graph,
             overlay,
             current_path,
@@ -1693,6 +1706,7 @@ impl Editor {
             zoom: 0.9,
             pointer: (0.0, 0.0),
             canvas_size: (1440.0, 840.0),
+            automation_image: None,
             drag: None,
             space_held: false,
             palette_open: false,
@@ -1765,6 +1779,12 @@ impl Editor {
             return;
         };
         let valid = match (&mut node.kind, field) {
+            (NodeKind::KMAuto(kind), NodeField::AutomationProperty) => {
+                automation::edit_property(kind, text)
+            }
+            (NodeKind::KMAuto(kind), NodeField::AutomationPath) => {
+                automation::edit_path(kind, text)
+            }
             (NodeKind::Process { name, .. }, NodeField::ProcessName) => {
                 *name = text.trim().to_owned();
                 true
@@ -2017,6 +2037,12 @@ impl Editor {
             return String::new();
         };
         match (&node.kind, field) {
+            (NodeKind::KMAuto(kind), NodeField::AutomationProperty) => {
+                kind.property_text().unwrap_or_default()
+            }
+            (NodeKind::KMAuto(kind), NodeField::AutomationPath) => {
+                automation::path(kind).unwrap_or_default().to_owned()
+            }
             (NodeKind::Process { name, .. }, NodeField::ProcessName) => name.clone(),
             (NodeKind::Module { module }, NodeField::ModuleName) => module.clone(),
             (NodeKind::BaseFinder { settings }, NodeField::BaseAddress) => {
@@ -2219,7 +2245,7 @@ impl Editor {
         allow_drag: bool,
         cx: &mut Context<Self>,
     ) {
-        let pointer = canvas_position(event);
+        let pointer = self.canvas_position(event);
         self.pointer = pointer;
         if self.space_held {
             self.drag = Some(DragMode::Pan {
@@ -2337,6 +2363,18 @@ impl Editor {
             (position.0 - self.pan_x) / self.zoom - node_width(&kind) / 2.0,
             (position.1 - self.pan_y) / self.zoom - 50.0,
         );
+        if automation::is_start(&kind)
+            && self
+                .graph
+                .nodes
+                .iter()
+                .any(|node| automation::is_start(&node.kind))
+        {
+            self.palette_open = false;
+            self.status = "工作区已有自动化开始节点".to_owned();
+            cx.notify();
+            return;
+        }
         let id = self.graph.add_node(kind, world.0, world.1);
         self.selected = Some(id);
         self.selected_nodes.clear();
@@ -2379,9 +2417,14 @@ impl Editor {
             cx.notify();
             return;
         }
+        let shared_flow = target.1 == "flow"
+            && self
+                .graph
+                .node(target.0)
+                .is_some_and(|node| matches!(node.kind, NodeKind::KMAuto(_)));
         self.graph.edges.retain(|edge| {
             !(edge.from == from && edge.output == output)
-                && !(edge.to == target.0 && edge.input == target.1)
+                && (shared_flow || !(edge.to == target.0 && edge.input == target.1))
         });
         self.graph.edges.push(Edge {
             from,
@@ -2498,98 +2541,6 @@ impl Editor {
         self.zoom = zoom;
         self.pan_x = pan_x;
         self.pan_y = pan_y;
-    }
-
-    fn new_graph(&mut self, cx: &mut Context<Self>) {
-        self.stop_finder_sessions(cx);
-        stop_runtime(&mut self.runtime);
-        self.executed_nodes.clear();
-        self.node_errors.clear();
-        self.overlay.set_enabled(false);
-        self.graph = Graph::new();
-        self.saved_graph = Arc::new(self.graph.clone());
-        self.current_path = None;
-        self.selected = Some(1);
-        self.selected_edge = None;
-        self.pending_connection = None;
-        self.overlay.update_graph(&self.graph);
-        self.pending_initial_fit = true;
-        self.sync_property_input(cx);
-        self.status = "已新建流程".to_owned();
-        cx.notify();
-    }
-
-    fn save_graph(&mut self, cx: &mut Context<Self>) {
-        let _ = self.save_graph_with_dialog(cx);
-    }
-
-    fn save_graph_with_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        let path = if let Some(path) = self.current_path.clone() {
-            Some(path)
-        } else {
-            let _dialog = crate::ui_dialog::DialogGuard::new();
-            rfd::FileDialog::new()
-                .add_filter("HackStudio", &["hackflow", "json"])
-                .set_file_name("hackflow.hackflow")
-                .save_file()
-        };
-        let Some(path) = path else {
-            return false;
-        };
-        let path = ensure_flow_extension(path);
-        match serde_json::to_vec_pretty(&self.graph)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| fs::write(&path, bytes).map_err(|error| error.to_string()))
-        {
-            Ok(()) => {
-                let _ = crate::app_state::AppState::record_last_graph(&path);
-                self.current_path = Some(path);
-                self.saved_graph = Arc::new(self.graph.clone());
-                self.status = "流程已保存".to_owned();
-                cx.notify();
-                true
-            }
-            Err(error) => {
-                self.status = format!("保存失败：{error}");
-                cx.notify();
-                false
-            }
-        }
-    }
-
-    fn open_graph(&mut self, cx: &mut Context<Self>) {
-        let path = {
-            let _dialog = crate::ui_dialog::DialogGuard::new();
-            rfd::FileDialog::new()
-                .add_filter("HackStudio", &["hackflow", "json"])
-                .pick_file()
-        };
-        let Some(path) = path else {
-            return;
-        };
-        let graph = load_graph_file(&path);
-        match graph {
-            Ok(graph) => {
-                self.stop_finder_sessions(cx);
-                stop_runtime(&mut self.runtime);
-                self.overlay.set_enabled(false);
-                self.graph = graph;
-                self.executed_nodes.clear();
-                self.node_errors.clear();
-                let _ = crate::app_state::AppState::record_last_graph(&path);
-                self.current_path = Some(path);
-                self.saved_graph = Arc::new(self.graph.clone());
-                self.selected = self.graph.nodes.first().map(|node| node.id);
-                self.selected_edge = None;
-                self.pending_connection = None;
-                self.overlay.update_graph(&self.graph);
-                self.pending_initial_fit = true;
-                self.sync_property_input(cx);
-                self.status = "流程已打开".to_owned();
-            }
-            Err(error) => self.status = format!("打开失败：{error}"),
-        }
-        cx.notify();
     }
 
     fn toggle_runtime(&mut self, cx: &mut Context<Self>) {
@@ -2989,6 +2940,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((workspace, _)) = &self.automation_image {
+            workspace.update(cx, |workspace, cx| {
+                workspace.handle_image_editor_key(event, window, cx)
+            });
+            cx.stop_propagation();
+            return;
+        }
         let key = event.keystroke.key.to_ascii_lowercase();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if self.pointer_list.is_some() {
@@ -3134,7 +3092,7 @@ impl Editor {
             .overflow_hidden()
             .bg(rgb(COLOR_BG))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                let pointer = canvas_position(event);
+                let pointer = this.canvas_position(event);
                 this.pointer = pointer;
                 if let Some(drag) = this.drag.clone() {
                     match drag {
@@ -3211,7 +3169,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let pointer = canvas_position(event);
+                    let pointer = this.canvas_position(event);
                     this.pointer = pointer;
                     this.palette_open = false;
                     this.color_picker = None;
@@ -3252,7 +3210,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let pointer = canvas_position(event);
+                    let pointer = this.canvas_position(event);
                     this.pointer = pointer;
                     this.drag = Some(DragMode::Pan {
                         last_x: pointer.0,
@@ -3264,7 +3222,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    let pointer = canvas_position(event);
+                    let pointer = this.canvas_position(event);
                     this.pointer = pointer;
                     this.open_context_menu(pointer, window, cx);
                     cx.stop_propagation();
@@ -3337,7 +3295,7 @@ impl Editor {
                     this.pan_x += f32::from(delta.x);
                     this.pan_y += f32::from(delta.y);
                 } else if delta.y != px(0.0) {
-                    let pointer = canvas_position(event);
+                    let pointer = this.canvas_position(event);
                     this.zoom_to(
                         this.zoom * 1.1_f32.powf(f32::from(delta.y) / 54.0),
                         pointer.0,
@@ -3545,7 +3503,7 @@ impl Editor {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.selected = Some(id);
+                                        this.select_node(id, cx);
                                         this.delete_selected(cx);
                                         cx.stop_propagation();
                                     }),
@@ -3685,7 +3643,7 @@ impl Editor {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.pointer = canvas_position(event);
+                                this.pointer = this.canvas_position(event);
                                 this.pending_connection = Some((id, output.to_string()));
                                 this.status = format!("连接 {}", port.label);
                                 cx.stop_propagation();
@@ -3749,7 +3707,7 @@ impl Editor {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     // Let the canvas handle panning and wire selection through the group.
-                    if this.space_held || this.edge_at(canvas_position(event)).is_some() {
+                    if this.space_held || this.edge_at(this.canvas_position(event)).is_some() {
                         return;
                     }
                     this.select_node(id, cx);
@@ -3782,7 +3740,7 @@ impl Editor {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.selected = Some(id);
+                                    this.select_node(id, cx);
                                     this.delete_selected(cx);
                                     cx.stop_propagation();
                                 }),
@@ -3842,7 +3800,7 @@ impl Editor {
                             this.select_node(id, cx);
                             this.drag = Some(DragMode::ResizeGroup {
                                 id,
-                                start: canvas_position(event),
+                                start: this.canvas_position(event),
                                 size,
                             });
                             cx.stop_propagation();
@@ -3934,7 +3892,7 @@ impl Editor {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.selected = Some(id);
+                                        this.select_node(id, cx);
                                         this.delete_selected(cx);
                                         cx.stop_propagation();
                                     }),
@@ -4031,7 +3989,7 @@ impl Editor {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.pointer = canvas_position(event);
+                            this.pointer = this.canvas_position(event);
                             this.pending_connection = Some((id, output.to_string()));
                             this.status = format!("连接 {}", port.label);
                             cx.stop_propagation();
@@ -5125,6 +5083,9 @@ impl Editor {
                         cx,
                     ));
             }
+            NodeKind::KMAuto(kind) => {
+                detail = detail.child(self.automation_detail(node.id, kind, cx));
+            }
             NodeKind::Group { title, color, .. } => {
                 detail = detail
                     .child(self.text_field_row(node.id, NodeField::GroupTitle, "分组", title, cx))
@@ -5462,7 +5423,7 @@ impl Editor {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            let pointer = canvas_position(event);
+                            let pointer = this.canvas_position(event);
                             let ratio = ((pointer.0 - track_left) / track_width).clamp(0.0, 1.0);
                             this.select_node(id, cx);
                             this.set_numeric_field(
@@ -8768,7 +8729,7 @@ impl Editor {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event, _, cx| {
-                            let pointer = canvas_position(event);
+                            let pointer = this.canvas_position(event);
                             this.drag = Some(DragMode::ColorPicker { area });
                             this.picker_drag_update(area, pointer, cx);
                             cx.stop_propagation();
@@ -8861,7 +8822,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event, _, cx| {
-                    let pointer = canvas_position(event);
+                    let pointer = this.canvas_position(event);
                     let Some(picker) = this.color_picker else {
                         return;
                     };
@@ -9235,7 +9196,7 @@ impl Editor {
     }
 
     fn node_menu_catalog() -> Vec<(&'static str, &'static str, &'static str, NodeKind)> {
-        vec![
+        let mut catalog = vec![
             ("流程", "start", "开始", NodeKind::Start),
             ("流程", "loop", "循环", NodeKind::Loop { outputs: 1 }),
             (
@@ -9471,10 +9432,12 @@ impl Editor {
                     text: "说明".to_owned(),
                 },
             ),
-        ]
+        ];
+        automation::append_catalog(&mut catalog);
+        catalog
     }
 
-    fn menu_categories() -> [&'static str; 7] {
+    fn menu_categories() -> [&'static str; 14] {
         [
             "最近",
             "流程",
@@ -9483,6 +9446,13 @@ impl Editor {
             "内存",
             "绘制图形",
             "文字与图片",
+            "自动化",
+            "鼠标",
+            "键盘",
+            "逻辑",
+            "图像",
+            "CV 识图",
+            "系统",
         ]
     }
 
@@ -9494,6 +9464,10 @@ impl Editor {
             "内存" => 0x34D4E5,
             "绘制图形" => 0xE8C46A,
             "文字与图片" => 0xA970FF,
+            "自动化" => 0x59C98E,
+            "鼠标" | "键盘" | "逻辑" | "图像" | "CV 识图" | "系统" => {
+                crate::kmauto::ui::Workspace::menu_category_color(category)
+            }
             _ => 0x79B8FF,
         }
     }
@@ -9512,11 +9486,12 @@ impl Editor {
         if !query.is_empty() {
             return catalog
                 .into_iter()
-                .filter(|(category, id, label, _)| {
+                .filter(|(category, id, label, kind)| {
                     label.to_lowercase().contains(&query)
+                        || (matches!(kind, NodeKind::KMAuto(_)) && "kmauto".contains(&query))
                         || id.contains(&query)
                         || (*id == "base_finder" && "找基本地址".contains(&query))
-                        || category.contains(&query)
+                        || category.to_lowercase().contains(&query)
                 })
                 .collect();
         }
@@ -10733,7 +10708,7 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - SIDEBAR_WIDTH).max(1.0);
+        let width = (f32::from(viewport.width) - self.sidebar_width()).max(1.0);
         let height = (f32::from(viewport.height) - HEADER_HEIGHT).max(1.0);
         if self
             .runtime
@@ -10749,7 +10724,7 @@ impl Render for Editor {
         let runtime_label = if self.runtime.is_some() {
             "F5 停止"
         } else {
-            "F5 绘制"
+            "F5 运行"
         };
         let ai_width = if self.ai_panel_open {
             AI_PANEL_WIDTH
@@ -10794,19 +10769,27 @@ impl Render for Editor {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
+                            .min_w(px(0.))
+                            .overflow_hidden()
                             .child(
-                                div()
-                                    .w(px(9.0))
-                                    .h(px(9.0))
-                                    .rounded_full()
-                                    .bg(rgb(COLOR_ACCENT)),
+                                button(
+                                    "workspace-toggle",
+                                    if self.sidebar_visible {
+                                        "收起左侧"
+                                    } else {
+                                        "工作区"
+                                    },
+                                )
+                                .on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::ToggleLeft)),
+                                ),
                             )
-                            .child(div().text_size(px(16.0)).child("HackStudio"))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(COLOR_MUTED))
-                                    .child("原生 GPU 流程"),
+                                    .text_size(px(16.0))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(self.graph.name.clone()),
                             ),
                     )
                     .child(
@@ -10884,6 +10867,11 @@ impl Render for Editor {
             .when(self.pointer_list.is_some(), |root| {
                 root.child(self.render_pointer_list(width, height + HEADER_HEIGHT, cx))
             })
+            .when_some(self.automation_image.as_ref(), |root, (workspace, _)| {
+                root.child(workspace.update(cx, |workspace, cx| {
+                    workspace.image_tools(self.sidebar_width(), width, height + HEADER_HEIGHT, cx)
+                }))
+            })
             .capture_action::<Up>(cx.listener(|this, _: &Up, _, cx| {
                 if this.move_pointer_row(-1, cx) {
                     cx.stop_propagation();
@@ -10942,28 +10930,12 @@ impl Render for Editor {
     }
 }
 
-fn load_graph_file(path: &PathBuf) -> Result<Graph, String> {
-    fs::read(path)
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| {
-            serde_json::from_slice::<Graph>(&bytes).map_err(|error| error.to_string())
-        })
-        .and_then(|graph| graph.validate().map(|()| graph))
-}
-
 fn shift_address_value(address: u64, step: u64, direction: i32) -> u64 {
     if direction < 0 {
         address.saturating_sub(step)
     } else {
         address.saturating_add(step)
     }
-}
-
-fn ensure_flow_extension(mut path: PathBuf) -> PathBuf {
-    if path.extension().is_none() {
-        path.set_extension("hackflow");
-    }
-    path
 }
 
 fn process_icon_to_render_image(icon: &ProcessIcon) -> Option<Arc<RenderImage>> {
@@ -11451,14 +11423,6 @@ fn resized_group(
     (
         (size.0 + (pointer.0 - start.0) / zoom).clamp(280.0, 3000.0),
         (size.1 + (pointer.1 - start.1) / zoom).clamp(180.0, 3000.0),
-    )
-}
-
-fn canvas_position<P: HasPosition>(event: &P) -> (f32, f32) {
-    let position = event.position();
-    (
-        f32::from(position.x) - SIDEBAR_WIDTH,
-        f32::from(position.y) - HEADER_HEIGHT,
     )
 }
 

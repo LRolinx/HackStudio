@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
     pub last_graph_path: Option<PathBuf>,
+    pub workspace_paths: Vec<PathBuf>,
     pub pointer_type: crate::base_scan::rescan::DataType,
 }
 
@@ -16,9 +17,10 @@ impl AppState {
             .unwrap_or_default()
     }
 
-    pub fn record_last_graph(path: &Path) -> Result<(), String> {
+    pub fn record_workspaces(paths: Vec<PathBuf>, active: Option<PathBuf>) -> Result<(), String> {
         let mut state = Self::load();
-        state.last_graph_path = Some(path.to_path_buf());
+        state.last_graph_path = active;
+        state.workspace_paths = paths;
         state.save()
     }
 

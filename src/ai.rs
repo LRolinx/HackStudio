@@ -640,7 +640,7 @@ fn gemini_text(value: &Value) -> String {
 pub fn build_system_prompt(settings: &AiSettings, graph: &Graph, selected: Option<u64>) -> String {
     let mut prompt = String::new();
     prompt.push_str(
-        "你是 HackStudio「透视画布」内置的 AI 助手。HackStudio 是一个 Windows 内存读取与 GPU 叠加绘制工具，\
+        "你是 HackStudio 工作区内置的 AI 助手。HackStudio 是一个 Windows 内存读取与 GPU 叠加绘制工具，\
 用户通过节点图搭建流程：开始 → 查找进程 → 获取模块 → 读取/写入内存链 → 在屏幕上绘制方框/矩形/线条/曲线/圆形/文字/图片/准星。\n\n\
 你的职责：\n\
 1. 用简洁中文回答用户关于内存、偏移链、绘制节点的问题；\n\
@@ -1382,6 +1382,7 @@ pub fn apply_node_props(kind: &mut NodeKind, props: &Value) -> Result<(), String
         return Err("props 必须是对象".to_owned());
     }
     match kind {
+        NodeKind::KMAuto(_) => Err("请在画布中编辑自动化节点参数".to_owned()),
         NodeKind::Start | NodeKind::GameWindow => Ok(()),
         NodeKind::Loop { outputs } => {
             if props.get("outputs").is_some() {

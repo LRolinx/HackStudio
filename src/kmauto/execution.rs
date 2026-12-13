@@ -168,6 +168,15 @@ pub fn run_graph(
     control: Arc<AtomicU8>,
     progress: SharedProgress,
 ) -> Result<(), String> {
+    run_graph_observed(graph, control, progress, |_| {})
+}
+
+pub(crate) fn run_graph_observed(
+    graph: Graph,
+    control: Arc<AtomicU8>,
+    progress: SharedProgress,
+    on_node: impl FnMut(u64),
+) -> Result<(), String> {
     graph.validate()?;
     let mut enigo =
         Enigo::new(&Settings::default()).map_err(|error| format!("无法初始化键鼠输入：{error}"))?;
@@ -180,6 +189,7 @@ pub fn run_graph(
         &mut enigo,
         &mut held_keys,
         &mut held_buttons,
+        on_node,
     );
     let mut cleanup_error = None;
     for button in held_buttons.drain() {
@@ -207,6 +217,7 @@ fn run_graph_steps(
     enigo: &mut Enigo,
     held_keys: &mut HashSet<Key>,
     held_buttons: &mut HashSet<Button>,
+    mut on_node: impl FnMut(u64),
 ) -> Result<(), String> {
     // 索引只构建一次：循环内每步的节点/连线查找由 O(N) 降为 O(1)。
     let index = RunIndex::build(graph);
@@ -226,6 +237,7 @@ fn run_graph_steps(
         let node = index
             .node(current)
             .ok_or_else(|| format!("找不到节点 {current}"))?;
+        on_node(node.id);
         set_active_progress(&progress, node.id, format!("执行：{}", node.kind.title()));
         let output = match &node.kind {
             NodeKind::Start => "next",

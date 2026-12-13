@@ -1,3 +1,4 @@
+use crate::kmauto::model as km;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -36,6 +37,7 @@ pub struct Edge {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortKind {
+    KMAuto(&'static str),
     Flow,
     Process,
     Window,
@@ -283,6 +285,8 @@ impl BaseFinderSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeKind {
+    #[serde(rename = "kmauto")]
+    KMAuto(Box<km::NodeKind>),
     Start,
     Loop {
         #[serde(default = "default_output_count")]
@@ -606,9 +610,39 @@ fn format_preview_number(value: f64) -> String {
     text
 }
 
+fn automation_port(name: &'static str, kind: Option<&'static str>) -> Port {
+    let label = match name {
+        "flow" => "执行",
+        "next" => "下一步",
+        "body" => "循环体",
+        "done" => "结束",
+        "image" => "图像",
+        "movement" => "移动设置",
+        "scene" => "场景",
+        "boolean" => "布尔值",
+        "condition" => "条件",
+        "true" => "真",
+        "false" => "假",
+        "found" => "找到",
+        "not_found" => "未找到",
+        "a" => "A",
+        "b" => "B",
+        _ => name,
+    };
+    Port {
+        name: Cow::Borrowed(name),
+        label,
+        kind: PortKind::KMAuto(kind.expect("automation port must declare a type")),
+    }
+}
+
 impl NodeKind {
     pub fn title(&self) -> &'static str {
         match self {
+            Self::KMAuto(node) => match **node {
+                km::NodeKind::Start => "自动化开始",
+                _ => node.title(),
+            },
             Self::Start => "开始",
             Self::Loop { .. } => "循环",
             Self::FlowDispatch { .. } => "流程分发",
@@ -640,6 +674,7 @@ impl NodeKind {
 
     pub fn accent(&self) -> u32 {
         match self {
+            Self::KMAuto(node) => node.accent(),
             Self::Start => 0x59C98E,
             Self::Loop { .. } => 0x52D6A3,
             Self::FlowDispatch { .. } => 0x38BDF8,
@@ -668,6 +703,11 @@ impl NodeKind {
 
     pub fn inputs(&self) -> Vec<Port> {
         match self {
+            Self::KMAuto(node) => node
+                .input_ports()
+                .iter()
+                .map(|&port| automation_port(port, node.input_port_type(port)))
+                .collect(),
             Self::Start | Self::Constant { .. } | Self::Group { .. } | Self::Comment { .. } => {
                 Vec::new()
             }
@@ -699,6 +739,11 @@ impl NodeKind {
 
     pub fn outputs(&self) -> Vec<Port> {
         match self {
+            Self::KMAuto(node) => node
+                .output_ports()
+                .iter()
+                .map(|&port| automation_port(port, node.output_port_type(port)))
+                .collect(),
             Self::Start => vec![FLOW_OUT],
             Self::Constant { .. } => vec![VALUE_OUT],
             Self::Loop { outputs } => LOOP_OUTPUTS[..(*outputs).clamp(1, 8) as usize].to_vec(),
@@ -750,6 +795,7 @@ impl NodeKind {
 
     pub fn property_text(&self) -> Option<String> {
         match self {
+            Self::KMAuto(node) => node.property_text(),
             Self::Start
             | Self::Loop { .. }
             | Self::FlowDispatch { .. }
@@ -882,6 +928,7 @@ impl NodeKind {
 
     pub fn property_hint(&self) -> &'static str {
         match self {
+            Self::KMAuto(node) => node.property_hint(),
             Self::Start => "流程入口",
             Self::Loop { .. } => "持续循环执行后续节点",
             Self::FlowDispatch { .. } => "依次连接多个执行输出",
@@ -914,6 +961,7 @@ impl NodeKind {
     #[allow(dead_code)]
     pub fn summary(&self) -> String {
         match self {
+            Self::KMAuto(node) => node.summary(),
             Self::Start => "流程入口".to_owned(),
             Self::Loop { outputs } => format!("持续循环 · {outputs} 个输出"),
             Self::FlowDispatch { outputs } => format!("流程分发 · {outputs} 个输出"),
@@ -1033,6 +1081,7 @@ impl NodeKind {
     #[allow(dead_code)]
     pub fn apply_property(&mut self, text: &str) -> bool {
         match self {
+            Self::KMAuto(_) => false,
             Self::Start
             | Self::Loop { .. }
             | Self::FlowDispatch { .. }
@@ -1514,6 +1563,83 @@ fn parse_bool_property(value: &str) -> Option<bool> {
 }
 
 impl Graph {
+    pub fn from_kmauto(source: km::Graph) -> Result<Self, String> {
+        source.validate()?;
+        let mut graph = Self {
+            format_version: GRAPH_FORMAT_VERSION,
+            name: source.name,
+            next_id: source.next_id,
+            nodes: source
+                .nodes
+                .into_iter()
+                .map(|n| Node {
+                    id: n.id,
+                    x: n.x,
+                    y: n.y,
+                    kind: NodeKind::KMAuto(Box::new(n.kind)),
+                })
+                .collect(),
+            edges: source
+                .edges
+                .into_iter()
+                .map(|e| Edge {
+                    from: e.from,
+                    to: e.to,
+                    input: e.input,
+                    output: e.output,
+                })
+                .collect(),
+        };
+        let max_id = graph.nodes.iter().map(|node| node.id).max().unwrap_or(0);
+        graph.next_id = graph
+            .next_id
+            .max(max_id.checked_add(1).ok_or("节点编号已耗尽")?);
+        graph.validate()?;
+        Ok(graph)
+    }
+
+    // Keep original IDs so progress and errors map directly onto the shared canvas.
+    pub fn kmauto_graph(&self) -> Option<km::Graph> {
+        let nodes = self
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                let NodeKind::KMAuto(kind) = &node.kind else {
+                    return None;
+                };
+                Some(km::Node {
+                    id: node.id,
+                    x: node.x,
+                    y: node.y,
+                    width: 0.,
+                    height: 0.,
+                    kind: (**kind).clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        if nodes.is_empty() {
+            return None;
+        }
+        let ids = nodes.iter().map(|node| node.id).collect::<HashSet<_>>();
+        Some(km::Graph {
+            format_version: km::FLOW_FORMAT_VERSION,
+            next_id: self.next_id,
+            name: self.name.clone(),
+            nodes,
+            edges: self
+                .edges
+                .iter()
+                .filter(|edge| ids.contains(&edge.from) && ids.contains(&edge.to))
+                .map(|e| km::Edge {
+                    from: e.from,
+                    to: e.to,
+                    input: e.input.clone(),
+                    output: e.output.clone(),
+                })
+                .collect(),
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             format_version: GRAPH_FORMAT_VERSION,
@@ -1786,6 +1912,7 @@ pub fn node_width(kind: &NodeKind) -> f32 {
 
 fn node_base_height(kind: &NodeKind) -> f32 {
     match kind {
+        NodeKind::KMAuto(_) => 200.0,
         NodeKind::Start => 132.0,
         NodeKind::Loop { .. } => 160.0,
         NodeKind::FlowDispatch { .. }
@@ -1821,6 +1948,10 @@ fn node_base_height(kind: &NodeKind) -> f32 {
 
 pub fn port_color(kind: PortKind) -> u32 {
     match kind {
+        PortKind::KMAuto("flow") => 0x79B8FF,
+        PortKind::KMAuto("image") => 0x4FD1A5,
+        PortKind::KMAuto("boolean") => 0xFFAD5E,
+        PortKind::KMAuto(_) => 0xBE95FF,
         PortKind::Flow => 0x4C9AFF,
         PortKind::Process => 0xFF8A3D,
         PortKind::Window => 0x4FD1A5,
@@ -1831,6 +1962,30 @@ pub fn port_color(kind: PortKind) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mixed_workspace_preserves_automation_nodes_edges_and_properties() {
+        let original = super::km::Graph::showcase();
+        let mut mixed = super::Graph::from_kmauto(original.clone()).unwrap();
+        mixed.add_node(super::NodeKind::Start, 10., 30.);
+        let json = serde_json::to_string(&mixed).unwrap();
+        let loaded: super::Graph = serde_json::from_str(&json).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(mixed, loaded);
+        let automation = loaded.kmauto_graph().unwrap();
+        assert_eq!(automation.nodes, original.nodes);
+        assert_eq!(automation.edges, original.edges);
+        automation.validate().unwrap();
+    }
+
+    #[test]
+    fn automation_ports_do_not_cross_engine_or_data_types() {
+        use super::PortKind::*;
+        assert!(!Flow.accepts(KMAuto("flow")));
+        assert!(!KMAuto("flow").accepts(Flow));
+        assert!(!KMAuto("image").accepts(KMAuto("boolean")));
+        assert!(KMAuto("image").accepts(KMAuto("image")));
+    }
+
     #[test]
     fn self_finder_round_trips_address_and_exposes_xyz_value_port() {
         let mut node = super::NodeKind::SelfFinder {
