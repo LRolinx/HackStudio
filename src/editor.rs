@@ -3527,26 +3527,24 @@ impl Editor {
                             this.handle_node_pointer_down(id, event, true, cx);
                         }),
                     )
-                    .when(!matches!(node.kind, NodeKind::Start), |header| {
-                        header.child(
-                            div()
-                                .id(format!("node-close-{id}"))
-                                .w(px(13.0 * zoom))
-                                .h(px(13.0 * zoom))
-                                .rounded_full()
-                                .bg(rgb(0xE37676))
-                                .flex_none()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.select_node(id, cx);
-                                        this.delete_selected(cx);
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id(format!("node-close-{id}"))
+                            .w(px(13.0 * zoom))
+                            .h(px(13.0 * zoom))
+                            .rounded_full()
+                            .bg(rgb(0xE37676))
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_node(id, cx);
+                                    this.delete_selected(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -3921,25 +3919,23 @@ impl Editor {
                             this.handle_node_pointer_down(id, event, true, cx);
                         }),
                     )
-                    .when(!matches!(node.kind, NodeKind::Start), |strip| {
-                        strip.child(
-                            div()
-                                .w(px((7.0 * zoom).max(4.0)))
-                                .h(px((7.0 * zoom).max(4.0)))
-                                .rounded_full()
-                                .bg(rgb(0xE37676))
-                                .flex_none()
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.select_node(id, cx);
-                                        this.delete_selected(cx);
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .w(px((7.0 * zoom).max(4.0)))
+                            .h(px((7.0 * zoom).max(4.0)))
+                            .rounded_full()
+                            .bg(rgb(0xE37676))
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select_node(id, cx);
+                                    this.delete_selected(cx);
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    ),
             )
             .child(
                 div()

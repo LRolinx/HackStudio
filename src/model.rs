@@ -1798,10 +1798,7 @@ impl Graph {
     }
 
     pub fn remove_node(&mut self, id: u64) -> bool {
-        if self
-            .node(id)
-            .is_none_or(|node| matches!(node.kind, NodeKind::Start))
-        {
+        if self.node(id).is_none() {
             return false;
         }
         self.nodes.retain(|node| node.id != id);
@@ -1962,6 +1959,25 @@ pub fn port_color(kind: PortKind) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn removing_start_clears_its_edges_and_allows_replacement() {
+        let mut graph = super::Graph::demo();
+        let start = graph.nodes[0].id;
+        assert!(graph.edges.iter().any(|edge| edge.from == start));
+        let mut remaining = graph.edges.clone();
+        remaining.retain(|edge| edge.from != start);
+        assert!(graph.remove_node(start));
+        assert_eq!(graph.edges, remaining);
+        assert!(!graph.remove_node(start));
+
+        let mut empty = super::Graph::new();
+        assert!(empty.remove_node(1));
+        assert!(empty.nodes.is_empty());
+        empty.validate().unwrap();
+        empty.add_node(super::NodeKind::Start, 0., 0.);
+        empty.validate().unwrap();
+    }
+
     #[test]
     fn mixed_workspace_preserves_automation_nodes_edges_and_properties() {
         let original = super::km::Graph::showcase();
