@@ -744,7 +744,7 @@ value 为方框 X、Y、宽、高对应的屏幕百分比，可直接连接 box_
 - text：绘制文字 {\"x\":42,\"y\":20,\"size\":18,\"text\":\"敌人\",\"color\":\"#FFFFFF\"}。输入 flow。\n\
 - image：绘制图片 {\"x\":40,\"y\":20,\"width\":20,\"height\":20,\"path\":\"C:\\\\img\\\\logo.png\",\"alpha\":100}。输入 flow。\n\
 - crosshair：绘制准星 {\"size\":18,\"color\":\"#59C98E\"}。输入 flow。\n\
-- group：分组备注 {\"title\":\"目标读取\",\"width\":760,\"height\":520,\"color\":\"#7E8CE0\"}，用于框住并移动一组节点。\n\
+- group：分组备注 {\"title\":\"目标读取\",\"width\":760,\"height\":520,\"color\":\"#7E8CE0\"}，拖动标题栏移动组内节点，拖动右下角调整宽高，框内连线可直接点选。\n\
 - comment：画布注释 {\"text\":\"说明文字\"}，不参与运行。\n\
 端口：flow 输入名为 flow；第一个流程输出名为 next，后续为 next_2、next_3…。句柄输入/输出：第一个叫 process，后续为 process_2、process_3…。窗口输入/输出都叫 window；基址输入/输出都叫 base；普通数值输入/输出都叫 value。matrix_finder 的输入为 handle、camera，输出为 matrix；world_to_screen 的数值输入为 world、matrix。\n";
 

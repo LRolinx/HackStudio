@@ -80,6 +80,11 @@ enum DragMode {
         last_x: f32,
         last_y: f32,
     },
+    ResizeGroup {
+        id: u64,
+        start: (f32, f32),
+        size: (f32, f32),
+    },
     MoveSelection {
         nodes: Vec<(u64, f32, f32)>,
         start_x: f32,
@@ -147,8 +152,6 @@ enum NodeField {
     ImagePath,
     ImageAlpha,
     GroupTitle,
-    GroupWidth,
-    GroupHeight,
     Comment,
 }
 
@@ -1970,12 +1973,6 @@ impl Editor {
                 *title = text.trim().to_owned();
                 true
             }
-            (NodeKind::Group { width, .. }, NodeField::GroupWidth) => {
-                set_f32_field(&text, 280.0, 3000.0, width)
-            }
-            (NodeKind::Group { height, .. }, NodeField::GroupHeight) => {
-                set_f32_field(&text, 180.0, 3000.0, height)
-            }
             (NodeKind::Comment { text: comment }, NodeField::Comment) => {
                 *comment = text;
                 true
@@ -2100,8 +2097,6 @@ impl Editor {
             (NodeKind::ImageOverlay { path, .. }, NodeField::ImagePath) => path.clone(),
             (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => format!("{alpha:.0}"),
             (NodeKind::Group { title, .. }, NodeField::GroupTitle) => title.clone(),
-            (NodeKind::Group { width, .. }, NodeField::GroupWidth) => format!("{width:.0}"),
-            (NodeKind::Group { height, .. }, NodeField::GroupHeight) => format!("{height:.0}"),
             (NodeKind::Comment { text }, NodeField::Comment) => text.clone(),
             _ => String::new(),
         }
@@ -2199,12 +2194,6 @@ impl Editor {
             }
             (NodeKind::ImageOverlay { alpha, .. }, NodeField::ImageAlpha) => {
                 *alpha = value.clamp(0.0, 100.0);
-            }
-            (NodeKind::Group { width, .. }, NodeField::GroupWidth) => {
-                *width = value.clamp(280.0, 3000.0);
-            }
-            (NodeKind::Group { height, .. }, NodeField::GroupHeight) => {
-                *height = value.clamp(180.0, 3000.0);
             }
             _ => {}
         }
@@ -3157,6 +3146,15 @@ impl Editor {
                                 last_y: pointer.1,
                             });
                         }
+                        DragMode::ResizeGroup { id, start, size } => {
+                            if let Some(Node {
+                                kind: NodeKind::Group { width, height, .. },
+                                ..
+                            }) = this.graph.node_mut(id)
+                            {
+                                (*width, *height) = resized_group(size, start, pointer, this.zoom);
+                            }
+                        }
                         DragMode::MoveSelection {
                             nodes,
                             start_x,
@@ -3749,10 +3747,13 @@ impl Editor {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    // Let the canvas handle panning and wire selection through the group.
+                    if this.space_held || this.edge_at(canvas_position(event)).is_some() {
+                        return;
+                    }
                     this.select_node(id, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }),
             )
             .child(
@@ -3812,7 +3813,43 @@ impl Editor {
                     .child(self.render_node_detail(node, true, cx)),
             );
         }
-        group.into_any_element()
+        let size = (*width, *height);
+        group
+            .child(
+                div()
+                    .id(format!("group-resize-{id}"))
+                    .absolute()
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .size(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
+                    .text_color(rgb(if selected {
+                        COLOR_ACCENT
+                    } else {
+                        color & 0xFF_FFFF
+                    }))
+                    .text_size(px(16.0))
+                    .child("◢")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            if this.space_held {
+                                return;
+                            }
+                            this.select_node(id, cx);
+                            this.drag = Some(DragMode::ResizeGroup {
+                                id,
+                                start: canvas_position(event),
+                                size,
+                            });
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_node_compact(&self, node: &Node, cx: &mut Context<Self>) -> AnyElement {
@@ -5088,34 +5125,9 @@ impl Editor {
                         cx,
                     ));
             }
-            NodeKind::Group {
-                title,
-                width,
-                height,
-                color,
-            } => {
+            NodeKind::Group { title, color, .. } => {
                 detail = detail
                     .child(self.text_field_row(node.id, NodeField::GroupTitle, "分组", title, cx))
-                    .child(self.slider_field_row(
-                        node,
-                        NodeField::GroupWidth,
-                        "宽",
-                        *width,
-                        280.0,
-                        3000.0,
-                        &format!("{width:.0}"),
-                        cx,
-                    ))
-                    .child(self.slider_field_row(
-                        node,
-                        NodeField::GroupHeight,
-                        "高",
-                        *height,
-                        180.0,
-                        3000.0,
-                        &format!("{height:.0}"),
-                        cx,
-                    ))
                     .child(self.color_field_row(node, *color, ColorTarget::Group, cx));
             }
             NodeKind::Comment { text } => {
@@ -11430,6 +11442,18 @@ fn ai_thinking_bubble() -> AnyElement {
         .into_any_element()
 }
 
+fn resized_group(
+    size: (f32, f32),
+    start: (f32, f32),
+    pointer: (f32, f32),
+    zoom: f32,
+) -> (f32, f32) {
+    (
+        (size.0 + (pointer.0 - start.0) / zoom).clamp(280.0, 3000.0),
+        (size.1 + (pointer.1 - start.1) / zoom).clamp(180.0, 3000.0),
+    )
+}
+
 fn canvas_position<P: HasPosition>(event: &P) -> (f32, f32) {
     let position = event.position();
     (
@@ -11462,6 +11486,14 @@ impl HasPosition for ScrollWheelEvent {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn group_resize_accounts_for_zoom_and_limits_each_axis() {
+        let resize = |p| super::resized_group((760., 520.), (100., 80.), p, 0.5);
+        assert_eq!(resize((100., 80.)), (760., 520.));
+        assert_eq!(resize((120., 70.)), (800., 500.));
+        assert_eq!(resize((-500., 2000.)), (280., 3000.));
+        assert_eq!(resize((2000., -500.)), (3000., 180.));
+    }
     use super::{Editor, parse_color, resolve_value_source, set_f32_field, shift_address_value};
     use crate::model::{Edge, Graph, NodeKind, ValueType};
     use std::collections::HashSet;
